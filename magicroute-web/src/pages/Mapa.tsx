@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { buscarEntregasPorLote, buscarPontosGPS } from '../services/api';
 import { Map as MapIcon, Loader2, List, ExternalLink, ArrowLeft, Truck } from 'lucide-react';
-import { GoogleMap, useJsApiLoader, DirectionsRenderer, MarkerF, InfoWindowF, PolylineF } from '@react-google-maps/api';
+import { GoogleMap, useJsApiLoader, MarkerF, InfoWindowF, PolylineF } from '@react-google-maps/api';
 
 const libraries: ("places" | "geometry" | "drawing" | "visualization")[] = ['places'];
 
@@ -19,7 +19,8 @@ export default function Mapa() {
   const idLote = searchParams.get('idLote') || '';
   const [entregas, setEntregas] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [directionsResponses, setDirectionsResponses] = useState<google.maps.DirectionsResult[]>([]);
+  const [routePath, setRoutePath] = useState<Array<{ lat: number; lng: number }>>([]);
+  const lastRouteSigRef = useRef<string>('');
   const [activeMarker, setActiveMarker] = useState<string | null>(null);
   const [gpsPoints, setGpsPoints] = useState<any[]>([]);
   const [showRealPath, setShowRealPath] = useState(true);
@@ -76,56 +77,82 @@ export default function Mapa() {
   useEffect(() => {
     if (!isLoaded || entregas.length === 0) return;
 
+    const e = entregas[0];
+    const latSaida = Number(e.LatitudeLocalSaida);
+    const lngSaida = Number(e.LongitudeLocalSaida);
+    const latChegada = Number(e.LatitudeLocalChegada) || latSaida;
+    const lngChegada = Number(e.LongitudeLocalChegada) || lngSaida;
+
+    if (isNaN(latSaida) || isNaN(lngSaida) || latSaida === 0 || lngSaida === 0) return;
+
+    const coords = entregas.map(ent => {
+      const lat = Number(ent.LatitudeEntrega || ent.Latitude);
+      const lng = Number(ent.LongitudeEntrega || ent.Longitude);
+      return { lat, lng };
+    }).filter(c => !isNaN(c.lat) && !isNaN(c.lng) && c.lat !== 0 && c.lng !== 0);
+
+    if (coords.length === 0) return;
+
+    // Deduplica pontos idênticos consecutivos e evita recalcular no polling de 5s se a rota não mudou
+    const uniqueCoords = coords.filter((c, i) => {
+      if (i === 0) return true;
+      return Math.abs(c.lat - coords[i - 1].lat) > 0.0001 || Math.abs(c.lng - coords[i - 1].lng) > 0.0001;
+    });
+
+    const routeSig = `${latSaida.toFixed(5)},${lngSaida.toFixed(5)}|${latChegada.toFixed(5)},${lngChegada.toFixed(5)}|${uniqueCoords.map(c => `${c.lat.toFixed(5)},${c.lng.toFixed(5)}`).join(';')}`;
+    if (routeSig === lastRouteSigRef.current) return;
+
+    let cancelled = false;
+
     const fetchRoute = async () => {
-      const e = entregas[0];
-      const latSaida = Number(e.LatitudeLocalSaida);
-      const lngSaida = Number(e.LongitudeLocalSaida);
-      const latChegada = Number(e.LatitudeLocalChegada) || latSaida;
-      const lngChegada = Number(e.LongitudeLocalChegada) || lngSaida;
-      
-      if (isNaN(latSaida) || isNaN(lngSaida) || latSaida === 0 || lngSaida === 0) return;
-
-      const coords = entregas.map(ent => {
-        const lat = Number(ent.LatitudeEntrega || ent.Latitude);
-        const lng = Number(ent.LongitudeEntrega || ent.Longitude);
-        return { lat, lng };
-      }).filter(c => !isNaN(c.lat) && !isNaN(c.lng) && c.lat !== 0 && c.lng !== 0);
-
-      if (coords.length === 0) return;
-
-      // Deduplica pontos idênticos consecutivos e divide em blocos de até 23 waypoints (limite Google Maps = 25)
-      const uniqueCoords = coords.filter((c, i) => {
-        if (i === 0) return true;
-        return Math.abs(c.lat - coords[i - 1].lat) > 0.0001 || Math.abs(c.lng - coords[i - 1].lng) > 0.0001;
-      });
-
       const directionsService = new window.google.maps.DirectionsService();
       const CHUNK_SIZE = 23;
-      const results: google.maps.DirectionsResult[] = [];
-      let cursorOrigin = new window.google.maps.LatLng(latSaida, lngSaida);
-      const finalDest = new window.google.maps.LatLng(latChegada, lngChegada);
+      const fullPath: Array<{ lat: number; lng: number }> = [];
+      let cursorOrigin = { lat: latSaida, lng: lngSaida };
+      const finalDest = { lat: latChegada, lng: lngChegada };
 
       for (let start = 0; start < uniqueCoords.length; start += CHUNK_SIZE) {
+        if (cancelled) return;
+        if (start > 0) {
+          await new Promise(r => setTimeout(r, 250));
+        }
+
         const slice = uniqueCoords.slice(start, start + CHUNK_SIZE);
         const isLast = start + CHUNK_SIZE >= uniqueCoords.length;
-        const destPoint = isLast
-          ? finalDest
-          : new window.google.maps.LatLng(slice[slice.length - 1].lat, slice[slice.length - 1].lng);
-        const wps = (isLast ? slice : slice.slice(0, slice.length - 1)).map(c => ({
+        const destCoord = isLast ? finalDest : slice[slice.length - 1];
+        const wpsCoords = isLast ? slice : slice.slice(0, slice.length - 1);
+
+        const wps = wpsCoords.map(c => ({
           location: new window.google.maps.LatLng(c.lat, c.lng),
           stopover: true
         }));
 
-        const chunkRes = await new Promise<google.maps.DirectionsResult | null>((resolve) => {
+        const chunkPoints = await new Promise<Array<{ lat: number; lng: number }> | null>((resolve) => {
           directionsService.route({
-            origin: cursorOrigin,
-            destination: destPoint,
+            origin: new window.google.maps.LatLng(cursorOrigin.lat, cursorOrigin.lng),
+            destination: new window.google.maps.LatLng(destCoord.lat, destCoord.lng),
             waypoints: wps,
             optimizeWaypoints: false,
             travelMode: window.google.maps.TravelMode.DRIVING
           }, (result, status) => {
-            if (status === window.google.maps.DirectionsStatus.OK && result) {
-              resolve(result);
+            if (status === window.google.maps.DirectionsStatus.OK && result && result.routes && result.routes[0]) {
+              const route = result.routes[0];
+              const pts: Array<{ lat: number; lng: number }> = [];
+              if (route.legs && route.legs.length > 0) {
+                for (const leg of route.legs) {
+                  for (const step of leg.steps || []) {
+                    for (const pt of step.path || []) {
+                      pts.push({ lat: pt.lat(), lng: pt.lng() });
+                    }
+                  }
+                }
+              }
+              if (pts.length === 0 && route.overview_path) {
+                for (const pt of route.overview_path) {
+                  pts.push({ lat: pt.lat(), lng: pt.lng() });
+                }
+              }
+              resolve(pts);
             } else {
               console.error(`Erro ao traçar rota (bloco ${start}) no Google Maps: ${status}`);
               resolve(null);
@@ -133,19 +160,35 @@ export default function Mapa() {
           });
         });
 
-        if (chunkRes) results.push(chunkRes);
-        const lastCoord = slice[slice.length - 1];
-        cursorOrigin = new window.google.maps.LatLng(lastCoord.lat, lastCoord.lng);
+        if (chunkPoints && chunkPoints.length > 0) {
+          fullPath.push(...chunkPoints);
+        } else {
+          // Fallback para não deixar o mapa sem traçado caso algum bloco falhe
+          fullPath.push(cursorOrigin, ...wpsCoords, destCoord);
+        }
+
+        cursorOrigin = slice[slice.length - 1];
       }
 
-      if (results.length > 0) {
-        setDirectionsResponses(results);
-        setTimeout(() => setPreserveViewport(true), 1500);
+      if (!cancelled && fullPath.length > 0) {
+        lastRouteSigRef.current = routeSig;
+        setRoutePath(fullPath);
       }
     };
 
     fetchRoute();
+    return () => { cancelled = true; };
   }, [isLoaded, entregas]);
+
+  // Ajusta o zoom inicial uma única vez quando o mapa e a rota estiverem prontos
+  useEffect(() => {
+    if (!map || !isLoaded || routePath.length === 0 || preserveViewport) return;
+    const bounds = new window.google.maps.LatLngBounds();
+    routePath.forEach(p => bounds.extend(p));
+    map.fitBounds(bounds, 40);
+    const t = setTimeout(() => setPreserveViewport(true), 800);
+    return () => clearTimeout(t);
+  }, [map, isLoaded, routePath, preserveViewport]);
 
   const googleMapsEmbedUrl = () => {
     if (entregas.length === 0) return '';
@@ -459,17 +502,17 @@ export default function Mapa() {
             streetViewControl: false,
           }}
         >
-          {directionsResponses.map((dirRes, dirIdx) => (
-            <DirectionsRenderer
-              key={`dir-${dirIdx}`}
-              directions={dirRes}
+          {routePath.length > 1 && (
+            <PolylineF
+              path={routePath}
               options={{
-                suppressMarkers: true,
-                preserveViewport: preserveViewport || dirIdx > 0,
-                polylineOptions: { strokeColor: '#8c2cf5', strokeWeight: 5, strokeOpacity: 0.8 }
+                strokeColor: '#8c2cf5',
+                strokeWeight: 5,
+                strokeOpacity: 0.85,
+                zIndex: 2,
               }}
             />
-          ))}
+          )}
 
           {hasSaida && (
             <MarkerF 
