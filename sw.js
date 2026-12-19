@@ -1,4 +1,4 @@
-const CACHE_NAME = 'magicroute-v1.2.0';
+const CACHE_NAME = 'magicroute-v1.2.1';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -93,6 +93,7 @@ self.addEventListener('fetch', (event) => {
     reqUrl.hostname.includes('ngrok') ||
     reqUrl.hostname.includes('loca.lt') ||
     reqUrl.hostname.includes('trycloudflare.com') ||
+    reqUrl.hostname.includes('api.startapp.net.br') ||
     reqUrl.hostname.includes('google') ||
     reqUrl.pathname.includes('UrlCliente') ||
     reqUrl.pathname.includes('BuscaUsuario')
