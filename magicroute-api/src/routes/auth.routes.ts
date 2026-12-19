@@ -43,7 +43,7 @@ router.get('/busca-usuario', async (req: Request, res: Response) => {
   if (!requireParam(senha, 'Senha', res)) return;
 
   const query = `SELECT * FROM startapp_magicroute..Usuarios
-    WHERE idempresa = '${idEmpresa}' AND tipopessoa = '${tipoPessoa}' AND codigo = '${codigo}' AND senha = '${senha}'`;
+    WHERE idempresa = '${idEmpresa}' AND tipopessoa IN ('${tipoPessoa}', 'A/M') AND codigo = '${codigo}' AND senha = '${senha}'`;
   await execAndRespond(query, res);
 });
 

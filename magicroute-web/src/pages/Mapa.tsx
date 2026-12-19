@@ -19,7 +19,7 @@ export default function Mapa() {
   const idLote = searchParams.get('idLote') || '';
   const [entregas, setEntregas] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [directionsResponse, setDirectionsResponse] = useState<google.maps.DirectionsResult | null>(null);
+  const [directionsResponses, setDirectionsResponses] = useState<google.maps.DirectionsResult[]>([]);
   const [activeMarker, setActiveMarker] = useState<string | null>(null);
   const [gpsPoints, setGpsPoints] = useState<any[]>([]);
   const [showRealPath, setShowRealPath] = useState(true);
@@ -93,28 +93,55 @@ export default function Mapa() {
 
       if (coords.length === 0) return;
 
-      const waypoints = coords.map(c => ({
-        location: new window.google.maps.LatLng(c.lat, c.lng),
-        stopover: true
-      }));
+      // Deduplica pontos idênticos consecutivos e divide em blocos de até 23 waypoints (limite Google Maps = 25)
+      const uniqueCoords = coords.filter((c, i) => {
+        if (i === 0) return true;
+        return Math.abs(c.lat - coords[i - 1].lat) > 0.0001 || Math.abs(c.lng - coords[i - 1].lng) > 0.0001;
+      });
 
       const directionsService = new window.google.maps.DirectionsService();
-      
-      directionsService.route({
-        origin: new window.google.maps.LatLng(latSaida, lngSaida),
-        destination: new window.google.maps.LatLng(latChegada, lngChegada),
-        waypoints: waypoints,
-        optimizeWaypoints: false,
-        travelMode: window.google.maps.TravelMode.DRIVING
-      }, (result, status) => {
-        if (status === window.google.maps.DirectionsStatus.OK && result) {
-          setDirectionsResponse(result);
-          // Trava a recentralização após o primeiro carregamento bem sucedido
-          setTimeout(() => setPreserveViewport(true), 1500);
-        } else {
-          console.error(`Erro ao traçar rota no Google Maps: ${status}`);
-        }
-      });
+      const CHUNK_SIZE = 23;
+      const results: google.maps.DirectionsResult[] = [];
+      let cursorOrigin = new window.google.maps.LatLng(latSaida, lngSaida);
+      const finalDest = new window.google.maps.LatLng(latChegada, lngChegada);
+
+      for (let start = 0; start < uniqueCoords.length; start += CHUNK_SIZE) {
+        const slice = uniqueCoords.slice(start, start + CHUNK_SIZE);
+        const isLast = start + CHUNK_SIZE >= uniqueCoords.length;
+        const destPoint = isLast
+          ? finalDest
+          : new window.google.maps.LatLng(slice[slice.length - 1].lat, slice[slice.length - 1].lng);
+        const wps = (isLast ? slice : slice.slice(0, slice.length - 1)).map(c => ({
+          location: new window.google.maps.LatLng(c.lat, c.lng),
+          stopover: true
+        }));
+
+        const chunkRes = await new Promise<google.maps.DirectionsResult | null>((resolve) => {
+          directionsService.route({
+            origin: cursorOrigin,
+            destination: destPoint,
+            waypoints: wps,
+            optimizeWaypoints: false,
+            travelMode: window.google.maps.TravelMode.DRIVING
+          }, (result, status) => {
+            if (status === window.google.maps.DirectionsStatus.OK && result) {
+              resolve(result);
+            } else {
+              console.error(`Erro ao traçar rota (bloco ${start}) no Google Maps: ${status}`);
+              resolve(null);
+            }
+          });
+        });
+
+        if (chunkRes) results.push(chunkRes);
+        const lastCoord = slice[slice.length - 1];
+        cursorOrigin = new window.google.maps.LatLng(lastCoord.lat, lastCoord.lng);
+      }
+
+      if (results.length > 0) {
+        setDirectionsResponses(results);
+        setTimeout(() => setPreserveViewport(true), 1500);
+      }
     };
 
     fetchRoute();
@@ -432,16 +459,17 @@ export default function Mapa() {
             streetViewControl: false,
           }}
         >
-          {directionsResponse && (
-            <DirectionsRenderer 
-               directions={directionsResponse}
+          {directionsResponses.map((dirRes, dirIdx) => (
+            <DirectionsRenderer
+              key={`dir-${dirIdx}`}
+              directions={dirRes}
               options={{
                 suppressMarkers: true,
-                preserveViewport: preserveViewport,
+                preserveViewport: preserveViewport || dirIdx > 0,
                 polylineOptions: { strokeColor: '#8c2cf5', strokeWeight: 5, strokeOpacity: 0.8 }
               }}
             />
-          )}
+          ))}
 
           {hasSaida && (
             <MarkerF 

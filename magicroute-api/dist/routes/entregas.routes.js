@@ -328,23 +328,46 @@ router.post('/roteirizar', async (req, res) => {
                         mensagemSucesso = 'Roteirizado por ordem padrão (sem coordenadas suficientes).';
                     }
                     else {
-                        // ═══ ROTEIRIZAÇÃO NATIVA GOOGLE MAPS (DIRECTIONS API TSP) ═══
+                        // ═══ ROTEIRIZAÇÃO: DEDUPLICAÇÃO DE MESMA COORDENADA + SUPORTE > 25 PARADAS ═══
                         let rotaOtimizada = [];
+                        // Agrupa entregas no mesmo ponto físico (4 casas decimais ~11m) para economizar waypoints e mantê-las juntas
+                        const gruposMap = new Map();
+                        for (const p of pontosParaRoteirizar) {
+                            const key = `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`;
+                            if (!gruposMap.has(key))
+                                gruposMap.set(key, []);
+                            gruposMap.get(key).push(p);
+                        }
+                        const representantes = Array.from(gruposMap.values()).map(g => g[0]);
                         const origin = { lat: origemLat, lng: origemLng };
                         const destination = { lat: origemLat, lng: origemLng };
-                        const waypoints = pontosParaRoteirizar.map(p => ({ lat: p.lat, lng: p.lng }));
-                        try {
-                            const resGoogleTSP = await (0, google_service_1.getDirectionsETA)(origin, destination, waypoints, true);
-                            if (resGoogleTSP && resGoogleTSP.waypoint_order && resGoogleTSP.waypoint_order.length > 0) {
-                                rotaOtimizada = resGoogleTSP.waypoint_order.map((idx) => pontosParaRoteirizar[idx]);
-                                console.log('[GOOGLE MAPS TSP] Rota ordenada com sucesso via Google Maps API:', resGoogleTSP.waypoint_order);
+                        // Google Directions API TSP aceita no máximo 25 waypoints
+                        if (representantes.length <= 25) {
+                            const waypoints = representantes.map(p => ({ lat: p.lat, lng: p.lng }));
+                            try {
+                                const resGoogleTSP = await (0, google_service_1.getDirectionsETA)(origin, destination, waypoints, true);
+                                if (resGoogleTSP && resGoogleTSP.waypoint_order && resGoogleTSP.waypoint_order.length > 0) {
+                                    const repsOrdenados = resGoogleTSP.waypoint_order.map((idx) => representantes[idx]);
+                                    for (const rep of repsOrdenados) {
+                                        const key = `${rep.lat.toFixed(4)},${rep.lng.toFixed(4)}`;
+                                        rotaOtimizada.push(...(gruposMap.get(key) || [rep]));
+                                    }
+                                    console.log(`[GOOGLE MAPS TSP] Rota ordenada (${representantes.length} paradas únicas / ${rotaOtimizada.length} entregas).`);
+                                }
+                            }
+                            catch (gErr) {
+                                console.warn('[GOOGLE MAPS TSP] Erro ao chamar Google TSP, executando fallback local:', gErr.message);
                             }
                         }
-                        catch (gErr) {
-                            console.warn('[GOOGLE MAPS TSP] Erro ao chamar Google TSP, executando fallback local:', gErr.message);
+                        else {
+                            console.log(`[ROTEIRIZAÇÃO] Lote com ${representantes.length} paradas únicas (> 25 limite Google TSP). Usando otimizador 2-Opt com janelas e velocidade rodoviária.`);
                         }
                         if (rotaOtimizada.length === 0) {
-                            rotaOtimizada = (0, routing_service_1.ordenarPorJanelasDeTempo)(pontosParaRoteirizar, horaSaidaConfig, tempoAtendimentoMin, origemLat, origemLng);
+                            const repsOtimizados = (0, routing_service_1.ordenarPorJanelasDeTempo)(representantes, horaSaidaConfig, tempoAtendimentoMin, origemLat, origemLng);
+                            for (const rep of repsOtimizados) {
+                                const key = `${rep.lat.toFixed(4)},${rep.lng.toFixed(4)}`;
+                                rotaOtimizada.push(...(gruposMap.get(key) || [rep]));
+                            }
                         }
                         // Gravar sequências das entregas otimizadas
                         let seq = 1;
@@ -353,17 +376,17 @@ router.post('/roteirizar', async (req, res) => {
                             const ped = p.NumeroPedido || '';
                             const seqOrig = p.SequenciaOriginal ? Number(p.SequenciaOriginal) : null;
                             let whereMatch = `IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}`;
-                            if (seqOrig !== null && seqOrig > 0) {
-                                whereMatch += ` AND SequenciaOriginal = ${seqOrig}`;
-                            }
-                            else if (nf && ped) {
-                                whereMatch += ` AND NrNotaFiscal = '${nf}' AND NumeroPedido = '${ped}'`;
-                            }
-                            else if (nf) {
-                                whereMatch += ` AND NrNotaFiscal = '${nf}'`;
+                            if (ped && seqOrig !== null && seqOrig > 0) {
+                                whereMatch += ` AND NumeroPedido = '${ped}' AND SequenciaOriginal = ${seqOrig}`;
                             }
                             else if (ped) {
                                 whereMatch += ` AND NumeroPedido = '${ped}'`;
+                            }
+                            else if (seqOrig !== null && seqOrig > 0) {
+                                whereMatch += ` AND SequenciaOriginal = ${seqOrig}`;
+                            }
+                            else if (nf) {
+                                whereMatch += ` AND NrNotaFiscal = '${nf}'`;
                             }
                             await (0, database_1.executeQuery)(`UPDATE startapp_magicroute..LotesEntregas 
                                   SET SequenciaRoteirizada = ${seq++} 
@@ -411,7 +434,7 @@ router.post('/roteirizar', async (req, res) => {
             }
         }
     }
-    // --- CÁLCULO DE ETA (Tempo Estimado) COM GOOGLE MAPS ---
+    // --- CÁLCULO DE ETA (Tempo Estimado) COM GOOGLE MAPS (COM CHUNKING PARA > 25 PARADAS) ---
     try {
         const entregasOrdenadas = await (0, database_1.executeQuery)(`
       SELECT e.NrNotaFiscal, e.NumeroPedido, e.SequenciaOriginal, e.LatitudeEntrega, e.LongitudeEntrega, 
@@ -419,7 +442,7 @@ router.post('/roteirizar', async (req, res) => {
              e.HoraRecebimentoInicio2, e.HoraRecebimentoFim2,
              loc.Latitude as LatitudeLocalSaida, loc.Longitude as LongitudeLocalSaida, 
              locCheg.Latitude as LatitudeLocalChegada, locCheg.Longitude as LongitudeLocalChegada, 
-             l.HoraSaidaPrevista 
+             l.HoraSaidaPrevista, l.DataLote
       FROM startapp_magicroute..LotesEntregas e
       INNER JOIN startapp_magicroute..Lotes l ON l.IDLote = e.IDLote AND l.IDEmpresa = e.IDEmpresa
       LEFT JOIN startapp_magicroute..Locais loc ON loc.CodigoLocal = l.CodigoLocalSaida AND loc.IDEmpresa = l.IDEmpresa
@@ -431,11 +454,14 @@ router.post('/roteirizar', async (req, res) => {
             const e = entregasOrdenadas[0];
             let latSaida = parseFloat(e.LatitudeLocalSaida);
             let lngSaida = parseFloat(e.LongitudeLocalSaida);
-            const paradas = entregasOrdenadas.map((ent) => ({
+            const paradas = entregasOrdenadas.map((ent, origIdx) => ({
                 lat: parseFloat(ent.LatitudeEntrega),
                 lng: parseFloat(ent.LongitudeEntrega),
-                nf: ent.NrNotaFiscal || ent.NumeroPedido || '',
-                seqOrig: ent.SequenciaOriginal
+                nf: ent.NrNotaFiscal || '',
+                ped: ent.NumeroPedido || '',
+                seqOrig: ent.SequenciaOriginal,
+                entOrd: ent,
+                origIdx,
             })).filter((c) => !isNaN(c.lat) && !isNaN(c.lng) && c.lat !== 0 && c.lng !== 0);
             if (isNaN(latSaida) || isNaN(lngSaida) || latSaida === 0 || lngSaida === 0) {
                 if (paradas.length > 0) {
@@ -450,44 +476,69 @@ router.post('/roteirizar', async (req, res) => {
             const latChegada = parseFloat(e.LatitudeLocalChegada) || latSaida;
             const lngChegada = parseFloat(e.LongitudeLocalChegada) || lngSaida;
             if (paradas.length > 0) {
-                const waypointsChunk = paradas.slice(0, 25);
-                const origin = { lat: latSaida, lng: lngSaida };
-                const destination = paradas.length > 25
-                    ? waypointsChunk[waypointsChunk.length - 1]
-                    : { lat: latChegada, lng: lngChegada };
-                let legs = [];
-                try {
-                    const resGoogle = await (0, google_service_1.getDirectionsETA)(origin, destination, waypointsChunk);
-                    legs = resGoogle?.legs || [];
-                }
-                catch (gErr) {
-                    console.warn('[ETA Google] Usando cálculo local de distância e tempo (Haversine):', gErr.message);
-                }
-                if (!legs || legs.length === 0) {
-                    const points = [origin, ...waypointsChunk, destination];
-                    legs = [];
-                    const calcDist = (lat1, lon1, lat2, lon2) => {
-                        const R = 6371;
-                        const dLat = (lat2 - lat1) * Math.PI / 180;
-                        const dLon = (lon2 - lon1) * Math.PI / 180;
-                        const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-                            Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-                                Math.sin(dLon / 2) * Math.sin(dLon / 2);
-                        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-                    };
-                    for (let i = 0; i < waypointsChunk.length; i++) {
-                        const p1 = points[i];
-                        const p2 = points[i + 1];
-                        const distKm = calcDist(p1.lat, p1.lng, p2.lat, p2.lng) * 1.3;
-                        const durationSec = Math.max(180, Math.round((distKm / 30) * 3600));
-                        legs.push({
-                            duration: { value: durationSec },
-                            distance: { value: Math.round(distKm * 1000) }
-                        });
+                const origemFinal = { lat: latSaida, lng: lngSaida };
+                const destinoFinal = { lat: latChegada, lng: lngChegada };
+                // Helper Haversine com velocidade adaptativa (urbana 35 km/h vs rodoviária 65 km/h)
+                const calcDist = (lat1, lon1, lat2, lon2) => {
+                    const R = 6371;
+                    const dLat = (lat2 - lat1) * Math.PI / 180;
+                    const dLon = (lon2 - lon1) * Math.PI / 180;
+                    const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                        Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+                            Math.sin(dLon / 2) * Math.sin(dLon / 2);
+                    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+                };
+                const buildFallbackLeg = (p1, p2) => {
+                    const distLinhaReta = calcDist(p1.lat, p1.lng, p2.lat, p2.lng);
+                    if (distLinhaReta < 0.05) {
+                        return { duration: { value: 0 }, distance: { value: 0 } };
                     }
+                    const isRodoviario = distLinhaReta > 15;
+                    const distKm = distLinhaReta * (isRodoviario ? 1.2 : 1.3);
+                    const velKmH = isRodoviario ? 65 : 35;
+                    const durationSec = Math.max(120, Math.round((distKm / velKmH) * 3600));
+                    return {
+                        duration: { value: durationSec },
+                        distance: { value: Math.round(distKm * 1000) }
+                    };
+                };
+                // Divide as paradas em blocos de até 23 waypoints intermediários para nunca estourar o limite de 25 do Google
+                const CHUNK_SIZE = 23;
+                const legs = [];
+                let cursorOrigem = origemFinal;
+                for (let start = 0; start < paradas.length; start += CHUNK_SIZE) {
+                    const slice = paradas.slice(start, start + CHUNK_SIZE);
+                    const isUltimoBloco = start + CHUNK_SIZE >= paradas.length;
+                    const chunkDest = isUltimoBloco ? destinoFinal : slice[slice.length - 1];
+                    const chunkWaypoints = isUltimoBloco ? slice : slice.slice(0, slice.length - 1);
+                    let chunkLegs = [];
+                    try {
+                        const resGoogle = await (0, google_service_1.getDirectionsETA)(cursorOrigem, chunkDest, chunkWaypoints);
+                        if (resGoogle && Array.isArray(resGoogle.legs) && resGoogle.legs.length === chunkWaypoints.length + 1) {
+                            chunkLegs = resGoogle.legs;
+                        }
+                    }
+                    catch (gErr) {
+                        console.warn('[ETA Google] Bloco falhou, usando Haversine:', gErr.message);
+                    }
+                    if (chunkLegs.length === 0) {
+                        const pts = [cursorOrigem, ...chunkWaypoints, chunkDest];
+                        for (let k = 0; k < pts.length - 1; k++) {
+                            chunkLegs.push(buildFallbackLeg(pts[k], pts[k + 1]));
+                        }
+                    }
+                    legs.push(...chunkLegs);
+                    cursorOrigem = slice[slice.length - 1];
                 }
                 if (legs && legs.length > 0) {
                     let dataBase = new Date();
+                    if (e.DataLote) {
+                        const dRaw = new Date(e.DataLote);
+                        if (!isNaN(dRaw.getTime())) {
+                            // Usa componentes UTC do campo DATE do SQL Server para não recuar 1 dia no fuso UTC-3
+                            dataBase = new Date(dRaw.getUTCFullYear(), dRaw.getUTCMonth(), dRaw.getUTCDate(), 0, 0, 0, 0);
+                        }
+                    }
                     const horaInicioRaw = req.body.HoraSaida || e.HoraSaidaPrevista || '08:00';
                     if (horaInicioRaw) {
                         const [h, m] = horaInicioRaw.split(':');
@@ -513,20 +564,16 @@ router.post('/roteirizar', async (req, res) => {
                         }
                     }
                     const tempoAtendimentoSegundos = tempoAtendimentoMinutos * 60;
-                    for (let i = 0; i < waypointsChunk.length; i++) {
+                    for (let i = 0; i < paradas.length; i++) {
                         if (legs[i]) {
                             const duracaoSegundos = legs[i].duration.value;
                             const distanciaMetros = legs[i].distance.value;
                             const distanciaKm = (distanciaMetros / 1000).toFixed(2);
-                            // Soma a viagem
+                            // Soma a viagem (Date faz virada automática de dia em rotas rodoviárias longas!)
                             dataBase.setSeconds(dataBase.getSeconds() + duracaoSegundos);
                             // Aplicar tempo de espera de janelas de atendimento no ETA real
-                            const entOrd = entregasOrdenadas[i];
+                            const entOrd = paradas[i].entOrd;
                             if (entOrd) {
-                                const inicio1Raw = entOrd.HoraRecebimentoInicio1;
-                                const fim1Raw = entOrd.HoraRecebimentoFim1;
-                                const inicio2Raw = entOrd.HoraRecebimentoInicio2;
-                                const fim2Raw = entOrd.HoraRecebimentoFim2;
                                 const p1 = (0, routing_service_1.parseHoraRaw)(entOrd.HoraRecebimentoInicio1);
                                 const pf1 = (0, routing_service_1.parseHoraRaw)(entOrd.HoraRecebimentoFim1);
                                 const p2 = (0, routing_service_1.parseHoraRaw)(entOrd.HoraRecebimentoInicio2);
@@ -534,9 +581,7 @@ router.post('/roteirizar', async (req, res) => {
                                 const w1Def = p1 !== null && pf1 !== null;
                                 const w2Def = p2 !== null && pf2 !== null;
                                 if (w1Def || w2Def) {
-                                    const curHours = dataBase.getHours();
-                                    const curMinutes = dataBase.getMinutes();
-                                    const curMinOfDay = curHours * 60 + curMinutes;
+                                    const curMinOfDay = dataBase.getHours() * 60 + dataBase.getMinutes();
                                     if (w1Def && w2Def) {
                                         const i1Min = p1.h * 60 + p1.m;
                                         const f1Min = pf1.h * 60 + pf1.m;
@@ -564,14 +609,21 @@ router.post('/roteirizar', async (req, res) => {
                             }
                             const dataFormatada = `${dataBase.getFullYear()}-${(dataBase.getMonth() + 1).toString().padStart(2, '0')}-${dataBase.getDate().toString().padStart(2, '0')}`;
                             const horaFormatada = `${dataBase.getHours().toString().padStart(2, '0')}:${dataBase.getMinutes().toString().padStart(2, '0')}`;
-                            const tempoFormatado = Math.floor(duracaoSegundos / 60) + ' min';
-                            const curItem = waypointsChunk[i];
+                            const totalMin = Math.floor(duracaoSegundos / 60);
+                            const tempoFormatado = totalMin >= 60 ? `${Math.floor(totalMin / 60)}h ${totalMin % 60}m` : `${totalMin} min`;
+                            const curItem = paradas[i];
                             let whereMatch = `IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}`;
-                            if (curItem && curItem.seqOrig) {
+                            if (curItem.ped && curItem.seqOrig) {
+                                whereMatch += ` AND NumeroPedido = '${(0, sql_service_1.sanitize)(curItem.ped)}' AND SequenciaOriginal = ${Number(curItem.seqOrig)}`;
+                            }
+                            else if (curItem.ped) {
+                                whereMatch += ` AND NumeroPedido = '${(0, sql_service_1.sanitize)(curItem.ped)}'`;
+                            }
+                            else if (curItem.seqOrig) {
                                 whereMatch += ` AND SequenciaOriginal = ${Number(curItem.seqOrig)}`;
                             }
                             else {
-                                whereMatch += ` AND (NrNotaFiscal = '${curItem.nf}' OR NumeroPedido = '${curItem.nf}')`;
+                                whereMatch += ` AND NrNotaFiscal = '${(0, sql_service_1.sanitize)(curItem.nf)}'`;
                             }
                             await (0, database_1.executeQuery)(`
                   UPDATE startapp_magicroute..LotesEntregas 
@@ -586,7 +638,7 @@ router.post('/roteirizar', async (req, res) => {
                         }
                     }
                     // A última leg é o trecho da última entrega de volta para a base (depósito)
-                    const legRetorno = legs[waypointsChunk.length];
+                    const legRetorno = legs[paradas.length];
                     if (legRetorno) {
                         dataBase.setSeconds(dataBase.getSeconds() + legRetorno.duration.value);
                     }

@@ -96,11 +96,12 @@ export function calcularDistancia(p1: { lat: number; lng: number }, p2: { lat: n
 
 /**
  * Estimativa de tempo de viagem em minutos baseada na distância real em km.
- * Considera coeficiente de desvio urbano (circuity factor) de 1.3 e velocidade média de 35 km/h.
+ * Adapta velocidade para trechos urbanos (<= 15 km: 35 km/h) vs rodoviários/intermunicipais (> 15 km: 65 km/h).
  */
 export function estimarTempoViagemMinutos(distanciaKm: number): number {
-  const circuityFactor = 1.3; 
-  const velocidadeMediaKmH = 35;
+  const isRodoviario = distanciaKm > 15;
+  const circuityFactor = isRodoviario ? 1.2 : 1.3;
+  const velocidadeMediaKmH = isRodoviario ? 65 : 35;
   return ((distanciaKm * circuityFactor) / velocidadeMediaKmH) * 60;
 }
 

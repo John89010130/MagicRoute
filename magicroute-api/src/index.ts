@@ -52,6 +52,31 @@ app.use('/api/gps', gpsRoutes);
 // (Para que o front existente continue funcionando durante a migração)
 // ==========================================
 import { execAndRespond, sanitize, requireParam } from './services/sql.service';
+import { geocodeAddress } from './services/google.service';
+
+/**
+ * Monta filtro seguro para identificar uma entrega única em LotesEntregas.
+ * Prioriza NumeroPedido (e SequenciaOriginal) para evitar colisões quando NrNotaFiscal é repetido (ex: 999999).
+ */
+function buildEntregaMatchWhere(opts: { numeroPedido?: string; nrNotaFiscal?: string; sequenciaOriginal?: number | null }): string {
+  const ped = sanitize(String(opts.numeroPedido || '')).trim();
+  const nf = sanitize(String(opts.nrNotaFiscal || '')).trim();
+  const seq = Number(opts.sequenciaOriginal);
+
+  if (ped && !isNaN(seq) && seq > 0) {
+    return `NumeroPedido = '${ped}' AND SequenciaOriginal = ${seq}`;
+  }
+  if (ped) {
+    return `NumeroPedido = '${ped}'`;
+  }
+  if (!isNaN(seq) && seq > 0) {
+    return `SequenciaOriginal = ${seq}`;
+  }
+  if (nf) {
+    return `NrNotaFiscal = '${nf}'`;
+  }
+  return '';
+}
 
 // Endpoints legados MagicRoute
 app.get('/Inicio', (_req, res) => {
@@ -200,44 +225,39 @@ app.get('/BuscaEntregasIDLote', async (req, res) => {
       console.log(`[Geocodificação Backend] Encontradas ${semCoords.length} entregas sem coordenadas. Geocodificando...`);
       for (let i = 0; i < semCoords.length; i++) {
         const ent = semCoords[i];
-        const rua = ent.EnderecoEntrega || '';
-        const bairro = ent.Bairro || '';
-        const cidade = ent.Cidade || 'Piracicaba';
-        const queryAddr = `${rua}, ${cidade} - SP, Brasil`;
-        
         try {
-          if (i > 0) {
-            await new Promise(resolve => setTimeout(resolve, 1100)); // Delay para respeitar rate limit do Nominatim
-          }
-          
-          const nominatimRes = await fetch(
-            `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(queryAddr)}`,
-            { headers: { 'User-Agent': 'MagicRouteAPI/1.0' } }
-          );
-          const data = await nominatimRes.json() as any[];
-          
-          if (data && data[0]) {
-            const lat = parseFloat(data[0].lat);
-            const lon = parseFloat(data[0].lon);
-            
-            if (!isNaN(lat) && !isNaN(lon)) {
-              console.log(`[Geocodificação Backend] Sucesso para: ${queryAddr} -> ${lat}, ${lon}`);
-              
-              // Persistir no banco de dados local
+          const geo = await geocodeAddress({
+            endereco: ent.EnderecoEntrega || '',
+            bairro: ent.Bairro || '',
+            cidade: ent.Cidade || '',
+            uf: ent.UFEntrega || '',
+            cep: ent.CEP || '',
+            pais: ent.Pais || 'Brasil',
+          });
+
+          if (geo && !isNaN(geo.lat) && !isNaN(geo.lng)) {
+            console.log(`[Geocodificação Backend] (${geo.provedor}/${geo.precisao}) ${ent.EnderecoEntrega}, ${ent.Cidade}-${ent.UFEntrega} -> ${geo.lat}, ${geo.lng}`);
+
+            const matchWhere = buildEntregaMatchWhere({
+              numeroPedido: ent.NumeroPedido,
+              nrNotaFiscal: ent.NrNotaFiscal,
+              sequenciaOriginal: ent.SequenciaOriginal,
+            });
+
+            if (matchWhere) {
               await pool.request().query(`
-                UPDATE startapp_magicroute..LotesEntregas 
-                SET LatitudeEntrega = '${lat}', 
-                    LongitudeEntrega = '${lon}'
-                WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND NrNotaFiscal = '${ent.NrNotaFiscal}'
+                UPDATE startapp_magicroute..LotesEntregas
+                SET LatitudeEntrega = '${geo.lat}',
+                    LongitudeEntrega = '${geo.lng}'
+                WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND ${matchWhere}
               `);
-              
-              // Atualizar na lista de retorno
-              ent.LatitudeEntrega = String(lat);
-              ent.LongitudeEntrega = String(lon);
             }
+
+            ent.LatitudeEntrega = String(geo.lat);
+            ent.LongitudeEntrega = String(geo.lng);
           }
         } catch (geocodeErr) {
-          console.error(`[Geocodificação Backend] Falha ao geocodificar ${queryAddr}:`, geocodeErr);
+          console.error(`[Geocodificação Backend] Falha ao geocodificar pedido ${ent.NumeroPedido}:`, geocodeErr);
         }
       }
     }
@@ -732,7 +752,10 @@ app.post('/EditarEntrega', async (req, res) => {
 
   try {
     const pool = await getPool();
-    const matchField = nrNotaFiscal ? `NrNotaFiscal = '${nrNotaFiscal}'` : `NumeroPedido = '${numeroPedido}'`;
+    const matchField = buildEntregaMatchWhere({ numeroPedido, nrNotaFiscal });
+    if (!matchField) {
+      return res.status(400).json({ sucesso: false, erro: 'Identificador da entrega inválido.' });
+    }
     
     let updateQuery = `
       UPDATE startapp_magicroute..LotesEntregas 
@@ -794,7 +817,10 @@ app.post('/ExcluirEntrega', async (req, res) => {
 
   try {
     const pool = await getPool();
-    const matchField = nrNotaFiscal ? `NrNotaFiscal = '${nrNotaFiscal}'` : `NumeroPedido = '${numeroPedido}'`;
+    const matchField = buildEntregaMatchWhere({ numeroPedido, nrNotaFiscal });
+    if (!matchField) {
+      return res.status(400).json({ sucesso: false, erro: 'Identificador da entrega inválido.' });
+    }
 
     await pool.request().query(`
       DELETE FROM startapp_magicroute..LotesEntregas 
@@ -824,20 +850,22 @@ app.post('/AtualizaCoordenadasEntrega', async (req, res) => {
   const idEmpresa = sanitize(req.body.IdEmpresa || '1');
   const idLote = sanitize(req.body.IDLote || '');
   const nrNotaFiscal = sanitize(req.body.NrNotaFiscal || '');
+  const numeroPedido = sanitize(req.body.NumeroPedido || '');
   const latitude = sanitize(req.body.Latitude || '');
   const longitude = sanitize(req.body.Longitude || '');
 
-  if (!idLote || !nrNotaFiscal || !latitude || !longitude) {
-    return res.status(400).json({ sucesso: false, erro: 'IDLote, NrNotaFiscal, Latitude e Longitude são obrigatórios.' });
+  if (!idLote || (!nrNotaFiscal && !numeroPedido) || !latitude || !longitude) {
+    return res.status(400).json({ sucesso: false, erro: 'IDLote, NumeroPedido/NrNotaFiscal, Latitude e Longitude são obrigatórios.' });
   }
 
   try {
     const pool = await getPool();
+    const matchWhere = buildEntregaMatchWhere({ numeroPedido, nrNotaFiscal });
     await pool.request().query(`
       UPDATE startapp_magicroute..LotesEntregas 
       SET LatitudeEntrega = '${latitude}', 
           LongitudeEntrega = '${longitude}'
-      WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND NrNotaFiscal = '${nrNotaFiscal}'
+      WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND ${matchWhere}
     `);
     res.json({ sucesso: true });
   } catch (err: any) {
