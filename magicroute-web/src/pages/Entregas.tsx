@@ -5,6 +5,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { buscarEntregasPorLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote } from '../services/api';
 import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, GripVertical } from 'lucide-react';
 import { adicionarGpsLog, ativarModoPiP, setEntregaAtivaPiP } from '../hooks/useGpsTracker';
+import { imprimirRomaneioLote } from '../utils/imprimirRomaneio';
 
 export default function Entregas() {
   const { user } = useAuth();
@@ -734,7 +735,28 @@ export default function Entregas() {
   };
 
   const handlePrint = () => {
-    window.print();
+    const primeira = entregas[0] || {};
+    const codMot = selectedMotorista || primeira.CodigoMotorista;
+    const motObj = motoristas.find((m) => String(m.Codigo) === String(codMot));
+    const motoristaNome = motObj?.Nome || primeira.NomeMotorista || (codMot ? `Motorista #${codMot}` : 'Não informado');
+
+    imprimirRomaneioLote({
+      idLote,
+      nomeEmpresa: user?.nomeEmpresa,
+      cnpjEmpresa: user?.cnpj,
+      dataLote: formDataLote || primeira.DataLote || primeira.DataEntrega,
+      horaSaida: formHoraSaida || primeira.HoraSaidaPrevista,
+      horaRetorno: primeira.HoraRetornoPrevista,
+      descricaoLote: primeira.ObservacoesLote,
+      motoristaNome,
+      motoristaCodigo: codMot,
+      veiculoNome: primeira.veiculo || primeira.Veiculo,
+      placaVeiculo: primeira.PlacaEntrega,
+      localSaida: primeira.LocalSaida,
+      localChegada: primeira.LocalChegada,
+      situacaoLote: primeira.SituacaoLote,
+      entregas,
+    });
   };
 
   useEffect(() => {
@@ -1952,116 +1974,7 @@ export default function Entregas() {
     );
   };
 
-  const renderRomaneio = () => {
-    const primeiraEntrega = entregas[0] || {};
-    const isMotorista2 = String(primeiraEntrega.CodigoMotorista) === '2';
-    const motoristaNome = isMotorista2 ? 'John Eric' : 'Carlos Eduardo';
-    const veiculoNome = primeiraEntrega.Veiculo || (isMotorista2 ? 'VW 3201' : 'Fiorino');
-    const placaVei = primeiraEntrega.PlacaEntrega || (isMotorista2 ? 'ACE4848' : 'ABC4321');
-
-    return (
-      <div id="romaneio-impressao" style={{ display: 'none' }}>
-        <style>{`
-          @media print {
-            body * {
-              visibility: hidden;
-            }
-            #romaneio-impressao, #romaneio-impressao * {
-              visibility: visible;
-            }
-            #romaneio-impressao {
-              position: absolute;
-              left: 0;
-              top: 0;
-              width: 100%;
-              font-family: Arial, sans-serif;
-              color: #000;
-              display: block !important;
-            }
-            .no-print {
-              display: none !important;
-            }
-          }
-        `}</style>
-        
-        <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #000', paddingBottom: '10px', marginBottom: '20px' }}>
-          <div>
-            <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 'bold' }}>MAGICROUTE • ROMANEIO DE ENTREGA</h2>
-            <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#333' }}>Sistema de Roteirização Inteligente</p>
-          </div>
-          <div style={{ textAlign: 'right' }}>
-            <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 'bold' }}>Lote #{idLote}</h3>
-            <p style={{ margin: '4px 0 0 0', fontSize: '11px' }}>Emissão: {new Date().toLocaleDateString('pt-BR')} {new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</p>
-          </div>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 1fr 1fr', gap: '15px', background: '#f8f9fa', padding: '12px', border: '1px solid #ccc', borderRadius: '6px', marginBottom: '20px', fontSize: '12px' }}>
-          <div>
-            <p style={{ margin: 0 }}><strong>Motorista:</strong> {motoristaNome}</p>
-            <p style={{ margin: '4px 0 0 0' }}><strong>Veículo:</strong> {veiculoNome} ({placaVei})</p>
-          </div>
-          <div>
-            <p style={{ margin: 0 }}><strong>Qtd. Entregas:</strong> {entregas.length}</p>
-            <p style={{ margin: '4px 0 0 0' }}><strong>Situação:</strong> Em Rota de Carga</p>
-          </div>
-          <div>
-            <p style={{ margin: 0 }}><strong>KM Saída:</strong> ____________________</p>
-            <p style={{ margin: '4px 0 0 0' }}><strong>Hora Saída:</strong> __________________</p>
-          </div>
-        </div>
-
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
-          <thead>
-            <tr style={{ background: '#f0f0f0' }}>
-              <th style={{ border: '1px solid #000', padding: '6px', width: '30px', textAlign: 'center' }}>Seq</th>
-              <th style={{ border: '1px solid #000', padding: '6px', width: '70px' }}>Pedido/NF</th>
-              <th style={{ border: '1px solid #000', padding: '6px', width: '140px' }}>Cliente</th>
-              <th style={{ border: '1px solid #000', padding: '6px' }}>Endereço Completo</th>
-              <th style={{ border: '1px solid #000', padding: '6px', width: '70px', textAlign: 'center' }}>Valor/Pgto</th>
-              <th style={{ border: '1px solid #000', padding: '6px', width: '160px', textAlign: 'center' }}>Assinatura / Recebedor</th>
-            </tr>
-          </thead>
-          <tbody>
-            {entregas.map((ent, idx) => (
-              <tr key={idx}>
-                <td style={{ border: '1px solid #000', padding: '8px', textAlign: 'center', fontWeight: 'bold' }}>
-                  {ent.SequenciaRoteirizada || ent.SequenciaOriginal || idx + 1}
-                </td>
-                <td style={{ border: '1px solid #000', padding: '8px' }}>
-                  {ent.NumeroPedido || 'N/A'}<br />
-                  <span style={{ fontSize: '9px', color: '#666' }}>NF: {ent.NrNotaFiscal || 'N/A'}</span>
-                </td>
-                <td style={{ border: '1px solid #000', padding: '8px', fontWeight: 'bold' }}>
-                  {ent.NomeCliente || 'N/A'}
-                </td>
-                <td style={{ border: '1px solid #000', padding: '8px', fontSize: '10px' }}>
-                  {ent.EnderecoEntrega || 'N/A'}, {ent.Bairro || 'N/A'} - {ent.Cidade || 'N/A'}
-                </td>
-                <td style={{ border: '1px solid #000', padding: '8px', textAlign: 'center' }}>
-                  R$ {ent.ValorRecebido || '0,00'}<br />
-                  <span style={{ fontSize: '9px', color: '#666' }}>{ent.TipoPagamento || 'A Faturar'}</span>
-                </td>
-                <td style={{ border: '1px solid #000', padding: '8px', textAlign: 'center', height: '35px', verticalAlign: 'bottom', fontSize: '8px', color: '#999' }}>
-                  Doc: _______________________
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-
-        <div style={{ marginTop: '40px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '40px', fontSize: '12px' }}>
-          <div style={{ textAlign: 'center' }}>
-            <p style={{ margin: 0 }}>________________________________________________</p>
-            <p style={{ margin: '4px 0 0 0', fontWeight: 'bold' }}>Assinatura do Motorista ({motoristaNome})</p>
-          </div>
-          <div style={{ textAlign: 'center' }}>
-            <p style={{ margin: 0 }}>________________________________________________</p>
-            <p style={{ margin: '4px 0 0 0', fontWeight: 'bold' }}>Conferido por (Expedição)</p>
-          </div>
-        </div>
-      </div>
-    );
-  };
+  const renderRomaneio = () => null;
 
   if (isAdm) {
     if (!idLote) {

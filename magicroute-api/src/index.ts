@@ -206,7 +206,7 @@ app.get('/BuscaEntregasIDLote', async (req, res) => {
   try {
     const pool = await getPool();
     const result = await pool.request().query(
-      `SELECT ent.*, ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote 
+      `SELECT ent.*, ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote, lot.Observacoes AS ObservacoesLote
        FROM startapp_magicroute..Entregas ent 
        LEFT JOIN startapp_magicroute..Lotes lot ON lot.IDEmpresa = ent.IDEmpresa AND lot.IDLote = ent.IDLote
        ${filterQuery} 
