@@ -20,8 +20,8 @@ app.use(cors({
   origin: true,
   credentials: true
 }));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // API Key auth (exceto rotas públicas)
 app.use('/api', apiKeyAuth);
@@ -170,6 +170,7 @@ app.get('/BuscaEntregasData', async (req, res) => {
     MAX(vei.PlacaEntrega) AS PlacaEntrega,
     lot.HoraSaidaPrevista,
     lot.HoraRetornoPrevista,
+    MAX(lot.Observacoes) AS Observacoes,
     COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Pendente' THEN ent.NumeroPedido END) AS Pendente,
     COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Entregue' THEN ent.NumeroPedido END) AS Entregue,
     COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Em Transporte' OR ent.StatusEntrega = 'EM_ROTA' THEN ent.NumeroPedido END) AS EmTransporte,

@@ -1,6 +1,10 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
+const mssql_1 = __importDefault(require("mssql"));
 const sql_service_1 = require("../services/sql.service");
 const database_1 = require("../config/database");
 const router = (0, express_1.Router)();
@@ -44,6 +48,7 @@ router.get('/por-data', async (req, res) => {
     MAX(vei.PlacaEntrega) AS PlacaEntrega,
     lot.HoraSaidaPrevista,
     lot.HoraRetornoPrevista,
+    MAX(lot.Observacoes) AS Observacoes,
     COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Pendente' THEN ent.NumeroPedido END) AS Pendente,
     COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Entregue' THEN ent.NumeroPedido END) AS Entregue,
     COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Em Transporte' OR ent.StatusEntrega = 'EM_ROTA' THEN ent.NumeroPedido END) AS EmTransporte,
@@ -898,6 +903,456 @@ router.post('/importar-lote', async (req, res) => {
     }
     catch (err) {
         console.error('Erro ao importar entregas em lote:', err);
+        res.status(500).json({ sucesso: false, erro: err.message });
+    }
+});
+/**
+ * Converte data flexível (DD/MM/YYYY, YYYY-MM-DD ou ISO) para { iso: 'YYYY-MM-DD', br: 'DD/MM/YYYY' }
+ */
+function normalizarDataFlexivel(raw) {
+    const hoje = new Date();
+    const fallbackIso = `${hoje.getFullYear()}-${String(hoje.getMonth() + 1).padStart(2, '0')}-${String(hoje.getDate()).padStart(2, '0')}`;
+    const fallbackBr = `${String(hoje.getDate()).padStart(2, '0')}/${String(hoje.getMonth() + 1).padStart(2, '0')}/${hoje.getFullYear()}`;
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+        return { iso: fallbackIso, br: fallbackBr };
+    }
+    const str = String(raw).trim();
+    // Formato DD/MM/YYYY
+    const mBr = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+    if (mBr) {
+        const dd = mBr[1].padStart(2, '0');
+        const mm = mBr[2].padStart(2, '0');
+        const yyyy = mBr[3];
+        return { iso: `${yyyy}-${mm}-${dd}`, br: `${dd}/${mm}/${yyyy}` };
+    }
+    // Formato YYYY-MM-DD
+    const mIso = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (mIso) {
+        const yyyy = mIso[1];
+        const mm = mIso[2].padStart(2, '0');
+        const dd = mIso[3].padStart(2, '0');
+        return { iso: `${yyyy}-${mm}-${dd}`, br: `${dd}/${mm}/${yyyy}` };
+    }
+    // Serial numérico do Excel (dias desde 1899-12-30)
+    const num = Number(str);
+    if (!isNaN(num) && num > 25000 && num < 80000) {
+        const dt = new Date(Date.UTC(1899, 11, 30) + Math.round(num) * 86400000);
+        const yyyy = dt.getUTCFullYear();
+        const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(dt.getUTCDate()).padStart(2, '0');
+        return { iso: `${yyyy}-${mm}-${dd}`, br: `${dd}/${mm}/${yyyy}` };
+    }
+    return { iso: fallbackIso, br: fallbackBr };
+}
+/**
+ * POST /api/entregas/importar-rotas-excel
+ * Cria ou atualiza uma ou mais rotas (Lotes + LotesEntregas) a partir de planilha Excel/CSV exportada do ERP.
+ */
+router.post('/importar-rotas-excel', async (req, res) => {
+    const { IdEmpresa, UsuarioNome, CodigoUsuario, RemoverAusentes, Rotas } = req.body || {};
+    const idEmp = Number(IdEmpresa);
+    if (!idEmp || isNaN(idEmp) || !Array.isArray(Rotas) || Rotas.length === 0) {
+        return res.status(400).json({
+            sucesso: false,
+            erro: 'Parâmetros inválidos: informe IdEmpresa e pelo menos uma rota com entregas.'
+        });
+    }
+    const codUsu = Number(CodigoUsuario) || 1;
+    const nomeUsu = String(UsuarioNome || 'Admin').slice(0, 50);
+    const removerAusentes = Boolean(RemoverAusentes);
+    try {
+        const pool = await (0, database_1.getPool)();
+        const transaction = pool.transaction();
+        await transaction.begin();
+        try {
+            // Buscar local padrão ativo da empresa (fallback caso Excel não traga ou traga local inexistente)
+            const locaisRes = await transaction.request()
+                .input('idEmp', mssql_1.default.Int, idEmp)
+                .query(`
+          SELECT CodigoLocal
+          FROM startapp_magicroute..Locais
+          WHERE IDEmpresa = @idEmp AND ISNULL(Ativo, 1) = 1
+          ORDER BY CodigoLocal ASC
+        `);
+            const locaisValidos = new Set(locaisRes.recordset.map((r) => Number(r.CodigoLocal)));
+            const localPadraoEmpresa = locaisRes.recordset.length > 0 ? Number(locaisRes.recordset[0].CodigoLocal) : 1;
+            const hojeFmt = normalizarDataFlexivel(null);
+            const resumoRotas = [];
+            let rotasCriadas = 0;
+            let rotasAtualizadas = 0;
+            for (const rota of Rotas) {
+                const idLote = Number(rota.NumeroCarga || rota.IDLote);
+                if (!idLote || isNaN(idLote)) {
+                    throw new Error('Existe uma rota sem NumeroCarga (IDLote) numérico válido.');
+                }
+                const entregas = Array.isArray(rota.Entregas) ? rota.Entregas : [];
+                if (entregas.length === 0) {
+                    throw new Error(`Carga #${idLote} não possui nenhuma entrega na planilha.`);
+                }
+                const dataCargaFmt = normalizarDataFlexivel(rota.DataCarga || rota.DataLote);
+                const descricaoCarga = String(rota.DescricaoCarga || rota.Observacoes || '').trim().slice(0, 255);
+                const horaSaida = String(rota.HoraSaidaPrevista || '07:00').trim().slice(0, 10) || '07:00';
+                const codMotorista = Number(rota.CodigoMotorista) || 0;
+                const nomeMotorista = String(rota.NomeMotorista || '').trim().slice(0, 50);
+                const codVeiculo = Number(rota.CodigoVeiculo) || 0;
+                const nomeVeiculo = String(rota.NomeVeiculo || '').trim().slice(0, 50);
+                const placaVeiculo = String(rota.PlacaVeiculo || '').trim().slice(0, 50);
+                let codLocalSaida = Number(rota.CodigoLocalSaida) || localPadraoEmpresa;
+                let codLocalChegada = Number(rota.CodigoLocalChegada) || codLocalSaida;
+                if (locaisValidos.size > 0 && !locaisValidos.has(codLocalSaida)) {
+                    codLocalSaida = localPadraoEmpresa;
+                }
+                if (locaisValidos.size > 0 && !locaisValidos.has(codLocalChegada)) {
+                    codLocalChegada = codLocalSaida;
+                }
+                let motoristaCadastrado = false;
+                let veiculoCadastrado = false;
+                // Auto-cadastrar motorista se vier no Excel e ainda não existir na empresa
+                if (codMotorista > 0 && nomeMotorista) {
+                    const checkMot = await transaction.request()
+                        .input('idEmp', mssql_1.default.Int, idEmp)
+                        .input('codMot', mssql_1.default.Int, codMotorista)
+                        .query(`
+              SELECT TOP 1 Codigo FROM startapp_magicroute..Usuarios
+              WHERE IDEmpresa = @idEmp AND Codigo = @codMot
+            `);
+                    if (checkMot.recordset.length === 0) {
+                        await transaction.request()
+                            .input('idEmp', mssql_1.default.Int, idEmp)
+                            .input('codMot', mssql_1.default.Int, codMotorista)
+                            .input('nome', mssql_1.default.VarChar(50), nomeMotorista)
+                            .input('senha', mssql_1.default.VarChar(50), String(codMotorista))
+                            .query(`
+                INSERT INTO startapp_magicroute..Usuarios (IDEmpresa, TipoPessoa, Codigo, Nome, Situacao, Senha)
+                VALUES (@idEmp, 'M', @codMot, @nome, 'Ativo', @senha)
+              `);
+                        motoristaCadastrado = true;
+                    }
+                }
+                // Auto-cadastrar veículo se vier no Excel e ainda não existir na empresa
+                if (codVeiculo > 0 && (nomeVeiculo || placaVeiculo)) {
+                    const checkVei = await transaction.request()
+                        .input('idEmp', mssql_1.default.Int, idEmp)
+                        .input('codVei', mssql_1.default.Int, codVeiculo)
+                        .query(`
+              SELECT TOP 1 CodigoVeiculo FROM startapp_magicroute..Veiculos
+              WHERE IdEmpresa = @idEmp AND CodigoVeiculo = @codVei
+            `);
+                    if (checkVei.recordset.length === 0) {
+                        await transaction.request()
+                            .input('idEmp', mssql_1.default.Int, idEmp)
+                            .input('codVei', mssql_1.default.Int, codVeiculo)
+                            .input('veiculo', mssql_1.default.NVarChar(50), nomeVeiculo || `Veículo #${codVeiculo}`)
+                            .input('placa', mssql_1.default.NVarChar(50), placaVeiculo)
+                            .query(`
+                INSERT INTO startapp_magicroute..Veiculos (IdEmpresa, CodigoVeiculo, Veiculo, TipoCombustivel, UrlVeiculo, PlacaEntrega)
+                VALUES (@idEmp, @codVei, @veiculo, 'Diesel', '', @placa)
+              `);
+                        veiculoCadastrado = true;
+                    }
+                }
+                // Verificar se a carga (IDLote) já existe na empresa
+                const checkLote = await transaction.request()
+                    .input('idEmp', mssql_1.default.Int, idEmp)
+                    .input('idLote', mssql_1.default.Int, idLote)
+                    .query(`
+            SELECT TOP 1 IDLote, Situacao
+            FROM startapp_magicroute..Lotes
+            WHERE IDEmpresa = @idEmp AND IDLote = @idLote
+          `);
+                const loteJaExiste = checkLote.recordset.length > 0;
+                if (!loteJaExiste) {
+                    await transaction.request()
+                        .input('idEmp', mssql_1.default.Int, idEmp)
+                        .input('idLote', mssql_1.default.Int, idLote)
+                        .input('dataLote', mssql_1.default.VarChar(10), dataCargaFmt.iso)
+                        .input('codMot', mssql_1.default.Int, codMotorista)
+                        .input('locSaida', mssql_1.default.Int, codLocalSaida)
+                        .input('locChegada', mssql_1.default.Int, codLocalChegada)
+                        .input('obs', mssql_1.default.NVarChar(255), descricaoCarga)
+                        .input('dataCriacao', mssql_1.default.VarChar(10), hojeFmt.iso)
+                        .input('codUsu', mssql_1.default.Int, codUsu)
+                        .input('codVei', mssql_1.default.Int, codVeiculo)
+                        .input('horaSaida', mssql_1.default.NVarChar(10), horaSaida)
+                        .query(`
+              INSERT INTO startapp_magicroute..Lotes (
+                IDEmpresa, IDLote, DataLote, CodigoMotorista, CodigoLocalSaida, CodigoLocalChegada,
+                Observacoes, DataCriacao, CodigoUsuarioCriacao, Situacao, QuantidadeRoteirizacao,
+                StatusRoteirizacao, CodigoVeiculo, HoraSaidaPrevista
+              ) VALUES (
+                @idEmp, @idLote, CAST(@dataLote AS DATE), @codMot, @locSaida, @locChegada,
+                @obs, CAST(@dataCriacao AS DATE), @codUsu, 'Em Aberto', 0,
+                'Pendente', @codVei, @horaSaida
+              )
+            `);
+                    rotasCriadas++;
+                }
+                else {
+                    await transaction.request()
+                        .input('idEmp', mssql_1.default.Int, idEmp)
+                        .input('idLote', mssql_1.default.Int, idLote)
+                        .input('dataLote', mssql_1.default.VarChar(10), dataCargaFmt.iso)
+                        .input('codMot', mssql_1.default.Int, codMotorista)
+                        .input('locSaida', mssql_1.default.Int, codLocalSaida)
+                        .input('locChegada', mssql_1.default.Int, codLocalChegada)
+                        .input('obs', mssql_1.default.NVarChar(255), descricaoCarga)
+                        .input('codVei', mssql_1.default.Int, codVeiculo)
+                        .input('horaSaida', mssql_1.default.NVarChar(10), horaSaida)
+                        .query(`
+              UPDATE startapp_magicroute..Lotes
+              SET DataLote = CAST(@dataLote AS DATE),
+                  CodigoMotorista = CASE WHEN @codMot > 0 THEN @codMot ELSE CodigoMotorista END,
+                  CodigoVeiculo = CASE WHEN @codVei > 0 THEN @codVei ELSE CodigoVeiculo END,
+                  CodigoLocalSaida = @locSaida,
+                  CodigoLocalChegada = @locChegada,
+                  Observacoes = CASE WHEN LEN(@obs) > 0 THEN @obs ELSE Observacoes END,
+                  HoraSaidaPrevista = CASE WHEN LEN(@horaSaida) > 0 THEN @horaSaida ELSE HoraSaidaPrevista END
+              WHERE IDEmpresa = @idEmp AND IDLote = @idLote
+            `);
+                    rotasAtualizadas++;
+                }
+                // Buscar entregas já existentes neste lote (indexadas por NumeroPedido)
+                const existEntRes = await transaction.request()
+                    .input('idEmp', mssql_1.default.Int, idEmp)
+                    .input('idLote', mssql_1.default.Int, idLote)
+                    .query(`
+            SELECT NumeroPedido, StatusEntrega, EnderecoEntrega, Bairro, Cidade, UFEntrega, LatitudeEntrega, LongitudeEntrega
+            FROM startapp_magicroute..LotesEntregas
+            WHERE IDEmpresa = @idEmp AND IDLote = @idLote
+          `);
+                const mapaExistentes = new Map();
+                for (const row of existEntRes.recordset) {
+                    mapaExistentes.set(String(row.NumeroPedido || '').trim(), row);
+                }
+                const pedidosPlanilha = new Set();
+                let entregasInseridas = 0;
+                let entregasAtualizadas = 0;
+                let entregasPreservadas = 0;
+                let entregasRemovidas = 0;
+                for (let idx = 0; idx < entregas.length; idx++) {
+                    const ent = entregas[idx];
+                    const pedido = String(ent.NumeroPedido || '').trim().slice(0, 50);
+                    if (!pedido) {
+                        throw new Error(`Carga #${idLote}: linha ${idx + 1} sem NumeroPedido.`);
+                    }
+                    // Evita duplicação caso o mesmo pedido apareça 2x na mesma planilha
+                    if (pedidosPlanilha.has(pedido))
+                        continue;
+                    pedidosPlanilha.add(pedido);
+                    const rawNota = String(ent.NrNotaFiscal || '').trim();
+                    const nota = (!rawNota || rawNota === '0' || rawNota === '999999' ? pedido : rawNota).slice(0, 50);
+                    const cliente = String(ent.NomeCliente || '').trim().slice(0, 50);
+                    if (!cliente) {
+                        throw new Error(`Carga #${idLote}, Pedido ${pedido}: NomeCliente está vazio.`);
+                    }
+                    const nomeRecebimento = String(ent.NomeRecebimento || '').trim().slice(0, 50);
+                    const endereco = String(ent.EnderecoEntrega || '').trim().slice(0, 255);
+                    const bairro = String(ent.Bairro || '').trim().slice(0, 50);
+                    const cidade = String(ent.Cidade || '').trim().slice(0, 50);
+                    const uf = String(ent.UFEntrega || '').trim().slice(0, 10);
+                    const cep = String(ent.CEP || '').replace(/\D/g, '').slice(0, 10);
+                    const tipoPagamento = (String(ent.TipoPagamento || 'A Faturar').trim() || 'A Faturar').slice(0, 50);
+                    const valor = Number(String(ent.ValorRecebido ?? '0').replace(',', '.')) || 0;
+                    let obs = String(ent.Observacoes || '').trim();
+                    const tel = String(ent.TelefoneContato || '').trim();
+                    if (tel && !obs.includes(tel)) {
+                        obs = obs ? `${obs} | Tel: ${tel}` : `Tel: ${tel}`;
+                    }
+                    obs = obs.slice(0, 255);
+                    const dataPedFmt = normalizarDataFlexivel(ent.DataPedido || dataCargaFmt.br);
+                    const dataEntFmt = normalizarDataFlexivel(ent.DataEntrega || dataCargaFmt.br);
+                    const seqOrig = Number(ent.SequenciaOriginal) > 0 ? Number(ent.SequenciaOriginal) : idx + 1;
+                    const latRaw = ent.LatitudeEntrega !== undefined && ent.LatitudeEntrega !== null ? String(ent.LatitudeEntrega).trim().replace(',', '.') : '';
+                    const lngRaw = ent.LongitudeEntrega !== undefined && ent.LongitudeEntrega !== null ? String(ent.LongitudeEntrega).trim().replace(',', '.') : '';
+                    const hasLatLng = latRaw !== '' && lngRaw !== '' && !isNaN(Number(latRaw)) && !isNaN(Number(lngRaw)) && Number(latRaw) !== 0 && Number(lngRaw) !== 0;
+                    if (!endereco && !hasLatLng) {
+                        throw new Error(`Carga #${idLote}, Pedido ${pedido}: informe EnderecoEntrega ou Latitude/Longitude.`);
+                    }
+                    const hIni1 = String(ent.HoraRecebimentoInicio1 || '').trim().slice(0, 50);
+                    const hFim1 = String(ent.HoraRecebimentoFim1 || '').trim().slice(0, 50);
+                    const hIni2 = String(ent.HoraRecebimentoInicio2 || '').trim().slice(0, 50);
+                    const hFim2 = String(ent.HoraRecebimentoFim2 || '').trim().slice(0, 50);
+                    const existente = mapaExistentes.get(pedido);
+                    if (!existente) {
+                        await transaction.request()
+                            .input('idEmp', mssql_1.default.Int, idEmp)
+                            .input('idLote', mssql_1.default.Int, idLote)
+                            .input('pedido', mssql_1.default.NVarChar(50), pedido)
+                            .input('nota', mssql_1.default.VarChar(50), nota)
+                            .input('dataPed', mssql_1.default.VarChar(50), dataPedFmt.br)
+                            .input('dataEnt', mssql_1.default.VarChar(50), dataEntFmt.br)
+                            .input('cliente', mssql_1.default.VarChar(50), cliente)
+                            .input('receb', mssql_1.default.VarChar(50), nomeRecebimento)
+                            .input('end', mssql_1.default.NVarChar(255), endereco)
+                            .input('bairro', mssql_1.default.NVarChar(50), bairro)
+                            .input('cidade', mssql_1.default.NVarChar(50), cidade)
+                            .input('cep', mssql_1.default.NVarChar(10), cep)
+                            .input('uf', mssql_1.default.NVarChar(10), uf)
+                            .input('obs', mssql_1.default.NVarChar(255), obs)
+                            .input('dataCriacao', mssql_1.default.NVarChar(50), hojeFmt.br)
+                            .input('usuCriacao', mssql_1.default.NVarChar(50), String(codUsu))
+                            .input('seq', mssql_1.default.Int, seqOrig)
+                            .input('pagto', mssql_1.default.NVarChar(50), tipoPagamento)
+                            .input('valor', mssql_1.default.Decimal(18, 2), valor)
+                            .input('lat', mssql_1.default.VarChar(100), hasLatLng ? latRaw : null)
+                            .input('lng', mssql_1.default.VarChar(100), hasLatLng ? lngRaw : null)
+                            .input('hIni1', mssql_1.default.NVarChar(50), hIni1)
+                            .input('hFim1', mssql_1.default.NVarChar(50), hFim1)
+                            .input('hIni2', mssql_1.default.NVarChar(50), hIni2)
+                            .input('hFim2', mssql_1.default.NVarChar(50), hFim2)
+                            .query(`
+                INSERT INTO startapp_magicroute..LotesEntregas (
+                  IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, DataPedido, DataEntrega,
+                  NomeCliente, NomeRecebimento, EnderecoEntrega, Bairro, Cidade, CEP, UFEntrega, Pais,
+                  StatusEntrega, Observacoes, DataCriacao, UsuarioCriacao, StatusRoteirizacao,
+                  SequenciaOriginal, SequenciaRoteirizada, TipoPagamento, ValorRecebido, DocumentoRecebedor,
+                  LatitudeEntrega, LongitudeEntrega,
+                  HoraRecebimentoInicio1, HoraRecebimentoFim1, HoraRecebimentoInicio2, HoraRecebimentoFim2
+                ) VALUES (
+                  @idEmp, @idLote, @pedido, @nota, @dataPed, @dataEnt,
+                  @cliente, @receb, @end, @bairro, @cidade, @cep, @uf, 'Brasil',
+                  'Pendente', @obs, @dataCriacao, @usuCriacao, 'Pendente',
+                  @seq, @seq, @pagto, @valor, '',
+                  @lat, @lng,
+                  @hIni1, @hFim1, @hIni2, @hFim2
+                )
+              `);
+                        entregasInseridas++;
+                    }
+                    else {
+                        const statusAtual = String(existente.StatusEntrega || '').trim().toLowerCase();
+                        if (statusAtual !== 'pendente' && statusAtual !== '') {
+                            // Nunca sobrescreve entregas já em transporte ou entregues
+                            entregasPreservadas++;
+                            continue;
+                        }
+                        // Preserva lat/lng já existente se o endereço não mudou e a planilha não trouxe lat/lng
+                        const enderecoMudou = String(existente.EnderecoEntrega || '').trim().toUpperCase() !== endereco.toUpperCase() ||
+                            String(existente.Bairro || '').trim().toUpperCase() !== bairro.toUpperCase() ||
+                            String(existente.Cidade || '').trim().toUpperCase() !== cidade.toUpperCase() ||
+                            String(existente.UFEntrega || '').trim().toUpperCase() !== uf.toUpperCase();
+                        const latFinal = hasLatLng
+                            ? latRaw
+                            : enderecoMudou
+                                ? null
+                                : (existente.LatitudeEntrega || null);
+                        const lngFinal = hasLatLng
+                            ? lngRaw
+                            : enderecoMudou
+                                ? null
+                                : (existente.LongitudeEntrega || null);
+                        await transaction.request()
+                            .input('idEmp', mssql_1.default.Int, idEmp)
+                            .input('idLote', mssql_1.default.Int, idLote)
+                            .input('pedido', mssql_1.default.NVarChar(50), pedido)
+                            .input('nota', mssql_1.default.VarChar(50), nota)
+                            .input('dataPed', mssql_1.default.VarChar(50), dataPedFmt.br)
+                            .input('dataEnt', mssql_1.default.VarChar(50), dataEntFmt.br)
+                            .input('cliente', mssql_1.default.VarChar(50), cliente)
+                            .input('receb', mssql_1.default.VarChar(50), nomeRecebimento)
+                            .input('end', mssql_1.default.NVarChar(255), endereco)
+                            .input('bairro', mssql_1.default.NVarChar(50), bairro)
+                            .input('cidade', mssql_1.default.NVarChar(50), cidade)
+                            .input('cep', mssql_1.default.NVarChar(10), cep)
+                            .input('uf', mssql_1.default.NVarChar(10), uf)
+                            .input('obs', mssql_1.default.NVarChar(255), obs)
+                            .input('seq', mssql_1.default.Int, seqOrig)
+                            .input('pagto', mssql_1.default.NVarChar(50), tipoPagamento)
+                            .input('valor', mssql_1.default.Decimal(18, 2), valor)
+                            .input('lat', mssql_1.default.VarChar(100), latFinal)
+                            .input('lng', mssql_1.default.VarChar(100), lngFinal)
+                            .input('hIni1', mssql_1.default.NVarChar(50), hIni1)
+                            .input('hFim1', mssql_1.default.NVarChar(50), hFim1)
+                            .input('hIni2', mssql_1.default.NVarChar(50), hIni2)
+                            .input('hFim2', mssql_1.default.NVarChar(50), hFim2)
+                            .query(`
+                UPDATE startapp_magicroute..LotesEntregas
+                SET NrNotaFiscal = @nota,
+                    DataPedido = @dataPed,
+                    DataEntrega = @dataEnt,
+                    NomeCliente = @cliente,
+                    NomeRecebimento = @receb,
+                    EnderecoEntrega = @end,
+                    Bairro = @bairro,
+                    Cidade = @cidade,
+                    CEP = @cep,
+                    UFEntrega = @uf,
+                    Observacoes = @obs,
+                    SequenciaOriginal = @seq,
+                    TipoPagamento = @pagto,
+                    ValorRecebido = @valor,
+                    LatitudeEntrega = @lat,
+                    LongitudeEntrega = @lng,
+                    HoraRecebimentoInicio1 = CASE WHEN LEN(@hIni1) > 0 THEN @hIni1 ELSE HoraRecebimentoInicio1 END,
+                    HoraRecebimentoFim1 = CASE WHEN LEN(@hFim1) > 0 THEN @hFim1 ELSE HoraRecebimentoFim1 END,
+                    HoraRecebimentoInicio2 = CASE WHEN LEN(@hIni2) > 0 THEN @hIni2 ELSE HoraRecebimentoInicio2 END,
+                    HoraRecebimentoFim2 = CASE WHEN LEN(@hFim2) > 0 THEN @hFim2 ELSE HoraRecebimentoFim2 END
+                WHERE IDEmpresa = @idEmp AND IDLote = @idLote AND NumeroPedido = @pedido
+              `);
+                        entregasAtualizadas++;
+                    }
+                }
+                // Opcional: remover pedidos pendentes que não vieram na nova planilha
+                if (loteJaExiste && removerAusentes) {
+                    for (const [pedExist, rowExist] of mapaExistentes.entries()) {
+                        const st = String(rowExist.StatusEntrega || '').trim().toLowerCase();
+                        if (!pedidosPlanilha.has(pedExist) && (st === 'pendente' || st === '')) {
+                            await transaction.request()
+                                .input('idEmp', mssql_1.default.Int, idEmp)
+                                .input('idLote', mssql_1.default.Int, idLote)
+                                .input('pedido', mssql_1.default.NVarChar(50), pedExist)
+                                .query(`
+                  DELETE FROM startapp_magicroute..LotesEntregas
+                  WHERE IDEmpresa = @idEmp AND IDLote = @idLote AND NumeroPedido = @pedido AND ISNULL(StatusEntrega, 'Pendente') = 'Pendente'
+                `);
+                            entregasRemovidas++;
+                        }
+                    }
+                }
+                resumoRotas.push({
+                    idLote,
+                    dataLote: dataCargaFmt.iso,
+                    acao: loteJaExiste ? 'atualizada' : 'criada',
+                    entregasInseridas,
+                    entregasAtualizadas,
+                    entregasPreservadas,
+                    entregasRemovidas,
+                    motoristaCadastrado,
+                    veiculoCadastrado,
+                });
+            }
+            await transaction.commit();
+            // Registrar log de auditoria por carga
+            for (const item of resumoRotas) {
+                try {
+                    const acaoTxt = item.acao === 'criada' ? 'Criou' : 'Atualizou';
+                    await (0, logs_routes_1.registrarLogInterno)({
+                        idEmpresa: idEmp,
+                        idLote: item.idLote,
+                        usuario: (0, sql_service_1.sanitize)(nomeUsu),
+                        tipoAcao: 'ALTERACAO_ADM',
+                        descricao: `${acaoTxt} a Rota #${item.idLote} via Excel (${item.entregasInseridas} inseridas, ${item.entregasAtualizadas} atualizadas, ${item.entregasPreservadas} preservadas${item.entregasRemovidas ? `, ${item.entregasRemovidas} removidas` : ''}).`
+                    });
+                }
+                catch (logErr) {
+                    console.error('Erro ao salvar log de importação de rota via Excel:', logErr);
+                }
+            }
+            res.json({
+                sucesso: true,
+                rotasCriadas,
+                rotasAtualizadas,
+                resumo: resumoRotas,
+                mensagem: `Importação concluída: ${rotasCriadas} rota(s) criada(s) e ${rotasAtualizadas} atualizada(s).`
+            });
+        }
+        catch (innerErr) {
+            await transaction.rollback();
+            throw innerErr;
+        }
+    }
+    catch (err) {
+        console.error('Erro ao importar rotas via Excel:', err);
         res.status(500).json({ sucesso: false, erro: err.message });
     }
 });

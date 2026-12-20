@@ -302,6 +302,16 @@ export async function importarEntregasLote(body: { IdEmpresa: string; IDLote: st
   return apiRequest('/api/entregas/importar-lote', { method: 'POST', body, json: true });
 }
 
+export async function importarRotasExcel(body: {
+  IdEmpresa: number;
+  UsuarioNome: string;
+  CodigoUsuario: number;
+  RemoverAusentes: boolean;
+  Rotas: any[];
+}) {
+  return apiRequest('/api/entregas/importar-rotas-excel', { method: 'POST', body, json: true });
+}
+
 export async function editarEntrega(body: any) {
   return apiRequest('/EditarEntrega', { method: 'POST', body });
 }

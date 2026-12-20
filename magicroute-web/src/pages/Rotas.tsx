@@ -5,12 +5,10 @@ import { useNavigate } from 'react-router-dom';
 import {
   Route as RouteIcon,
   RefreshCw,
-  Search,
-  Calendar,
   Send,
-  MoreVertical,
-  Plus
+  FileSpreadsheet
 } from 'lucide-react';
+import ImportarRotasExcelModal from '../components/ImportarRotasExcelModal';
 
 export default function Rotas() {
   const { user } = useAuth();
@@ -37,6 +35,7 @@ export default function Rotas() {
   });
 
   const [showCriarModal, setShowCriarModal] = useState(false);
+  const [showImportExcelModal, setShowImportExcelModal] = useState(false);
   const [modalMotorista, setModalMotorista] = useState('');
   const [modalVeiculo, setModalVeiculo] = useState('');
   const [modalLoading, setModalLoading] = useState(false);
@@ -165,9 +164,12 @@ export default function Rotas() {
   }, [user, dataInicial, dataFinal]);
 
   const filteredRotas = rotas.filter(rota => {
+    const q = busca.toLowerCase();
     const matchBusca = !busca ||
-      (rota.LocalSaida || '').toLowerCase().includes(busca.toLowerCase()) ||
-      (rota.Veiculo || '').toLowerCase().includes(busca.toLowerCase()) ||
+      (rota.LocalSaida || '').toLowerCase().includes(q) ||
+      (rota.Veiculo || '').toLowerCase().includes(q) ||
+      (rota.NomeMotorista || '').toLowerCase().includes(q) ||
+      (rota.Observacoes || '').toLowerCase().includes(q) ||
       String(rota.IDLote).includes(busca);
 
     const sit = (rota.SituacaoLote || rota.Situacao || '').toLowerCase();
@@ -416,6 +418,26 @@ export default function Rotas() {
           />
         </div>
 
+        {/* Botão Importar Excel (ERP) */}
+        <button
+          onClick={() => setShowImportExcelModal(true)}
+          style={{
+            background: '#faf5ff',
+            color: '#6d28d9',
+            border: '1.5px solid #c4b5fd',
+            padding: '10px 16px',
+            borderRadius: '8px',
+            fontSize: '0.9rem',
+            fontWeight: 600,
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+          }}
+        >
+          <FileSpreadsheet size={15} /> Importar Excel
+        </button>
+
         {/* Botão Roxo Nova Rota (Imagem 5) */}
         <button
           onClick={() => abrirModalCriarRota()}
@@ -512,7 +534,14 @@ export default function Rotas() {
 
                   return (
                     <tr key={index} onClick={() => navigate(`/entregas?idLote=${rota.IDLote}`)} style={{ borderBottom: '1px solid #f1f3f5', cursor: 'pointer' }}>
-                      <td style={{ padding: '16px 8px', fontSize: '0.9rem', fontWeight: 600 }}>{rota.IDLote}</td>
+                      <td style={{ padding: '16px 8px', fontSize: '0.9rem', fontWeight: 600 }}>
+                        <div>#{rota.IDLote}</div>
+                        {rota.Observacoes && (
+                          <div style={{ fontSize: '0.74rem', fontWeight: 500, color: '#64748b', marginTop: '2px' }}>
+                            {rota.Observacoes}
+                          </div>
+                        )}
+                      </td>
                       <td style={{ padding: '16px 8px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                           <img src={motoristaAvatar} alt="avatar" style={{ width: '32px', height: '32px', borderRadius: '50%', objectFit: 'cover' }} />
@@ -562,6 +591,32 @@ export default function Rotas() {
           </table>
         </div>
       </div>
+
+      {/* Modal de Importação de Rotas via Excel */}
+      {showImportExcelModal && user && (
+        <ImportarRotasExcelModal
+          idEmpresa={user.idEmpresa}
+          usuarioNome={user.nomeUsuario || 'Admin'}
+          codigoUsuario={Number(user.codigo || 1)}
+          onClose={() => setShowImportExcelModal(false)}
+          onImported={(datasImportadas, unicoIdLote) => {
+            setShowImportExcelModal(false);
+            if (unicoIdLote) {
+              navigate(`/entregas?idLote=${unicoIdLote}`);
+              return;
+            }
+            if (datasImportadas.length > 0) {
+              const sorted = [...datasImportadas].sort();
+              const minD = sorted[0];
+              const maxD = sorted[sorted.length - 1];
+              setPeriodoFiltro('Periodo');
+              setDataInicial(minD < dataInicial ? minD : dataInicial);
+              setDataFinal(maxD > dataFinal ? maxD : dataFinal);
+            }
+            fetchRotas();
+          }}
+        />
+      )}
 
       {/* Modal para criar nova rota */}
       {showCriarModal && (
