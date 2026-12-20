@@ -18,6 +18,20 @@ interface BackgroundGeolocationPlugin {
 
 const BackgroundGeolocation = registerPlugin<BackgroundGeolocationPlugin>('BackgroundGeolocation');
 
+interface MagicPipPlugin {
+  isSupported(): Promise<{ supported: boolean; sdkInt: number }>;
+  setDeliveryActive(options: { active: boolean }): Promise<{ active: boolean }>;
+  enterPiP(): Promise<{ entered: boolean }>;
+  openNavigationWithPiP(options: {
+    app: 'waze' | 'maps';
+    lat?: string;
+    lng?: string;
+    endereco?: string;
+  }): Promise<{ enteredPip: boolean; launched: string }>;
+}
+
+const MagicPip = registerPlugin<MagicPipPlugin>('MagicPip');
+
 export const adicionarGpsLog = (msg: string) => {
   const timestamp = new Date().toLocaleTimeString('pt-BR');
   const logMsg = `[${timestamp}] ${msg}`;
@@ -41,28 +55,63 @@ export const adicionarGpsLog = (msg: string) => {
 };
 
 export const setEntregaAtivaPiP = (ativa: boolean) => {
-  if (typeof window !== 'undefined' && (window as any).AndroidPip?.setDeliveryActive) {
+  if (typeof window === 'undefined') return;
+  if (Capacitor.isNativePlatform()) {
+    MagicPip.setDeliveryActive({ active: ativa })
+      .then(() => adicionarGpsLog(`PiP nativo entregaAtiva=${ativa}`))
+      .catch((e: any) => adicionarGpsLog(`Aviso setDeliveryActive PiP: ${e?.message || e}`));
+  }
+  if ((window as any).AndroidPip?.setDeliveryActive) {
     try {
       (window as any).AndroidPip.setDeliveryActive(ativa);
-      adicionarGpsLog(`Sinalizado entregaAtiva PiP: ${ativa}`);
     } catch (e) {}
   }
 };
 
-export const ativarModoPiP = () => {
-  if (typeof window !== 'undefined') {
-    setEntregaAtivaPiP(true);
-    if ((window as any).AndroidPip?.enterPiP) {
-      try {
-        (window as any).AndroidPip.enterPiP();
-        adicionarGpsLog('Modo Picture-in-Picture acionado via JS.');
-        return true;
-      } catch (e: any) {
-        adicionarGpsLog(`Erro ao ativar PiP via JS: ${e.message}`);
-      }
+export const ativarModoPiP = async (): Promise<boolean> => {
+  if (typeof window === 'undefined') return false;
+  setEntregaAtivaPiP(true);
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const res = await MagicPip.enterPiP();
+      adicionarGpsLog(`Modo Picture-in-Picture (Plugin): entered=${res?.entered}`);
+      if (res?.entered) return true;
+    } catch (e: any) {
+      adicionarGpsLog(`Erro MagicPip.enterPiP: ${e?.message || e}`);
+    }
+  }
+  if ((window as any).AndroidPip?.enterPiP) {
+    try {
+      (window as any).AndroidPip.enterPiP();
+      adicionarGpsLog('Modo Picture-in-Picture acionado via AndroidPip.');
+      return true;
+    } catch (e: any) {
+      adicionarGpsLog(`Erro ao ativar PiP via AndroidPip: ${e.message}`);
     }
   }
   return false;
+};
+
+export const abrirNavegacaoNativaComPiP = async (
+  app: 'waze' | 'maps',
+  lat: any,
+  lng: any,
+  endereco: string
+): Promise<boolean> => {
+  if (!Capacitor.isNativePlatform()) return false;
+  try {
+    const res = await MagicPip.openNavigationWithPiP({
+      app,
+      lat: lat !== undefined && lat !== null ? String(lat) : '',
+      lng: lng !== undefined && lng !== null ? String(lng) : '',
+      endereco: endereco || '',
+    });
+    adicionarGpsLog(`[Nav+PiP Nativo] app=${app} | enteredPip=${res?.enteredPip} | launched=${res?.launched}`);
+    return true;
+  } catch (e: any) {
+    adicionarGpsLog(`[Nav+PiP Nativo] Erro: ${e?.message || e}`);
+    return false;
+  }
 };
 
 export function useGpsTracker() {
@@ -384,20 +433,6 @@ export function useGpsTracker() {
       adicionarGpsLog('Erro: geolocalização não suportada.');
       return;
     }
-
-    // Ponto inicial
-    navigator.geolocation.getCurrentPosition(
-      (pos) => processarPontoGPS(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, 'Inicial', pos.coords.speed),
-      (err) => adicionarGpsLog(`Erro ponto inicial: ${err.message}`),
-      { enableHighAccuracy: true, timeout: 8000 }
-    );
-
-    // watchPosition contínuo
-    watchIdRef.current = navigator.geolocation.watchPosition(
-      (pos) => processarPontoGPS(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, 'Watch', pos.coords.speed),
-      (err) => adicionarGpsLog(`watchPosition erro: ${err.message}`),
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
-    );
 
     // Timer recursivo de backup (15s)
     const rodarTimer = () => {

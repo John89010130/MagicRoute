@@ -1,8 +1,8 @@
 {
-  "version": "1.0.2",
-  "versionCode": 3,
-  "releaseDate": "2026-12-19",
-  "title": "MagicRoute v1.0.2 Disponível!",
-  "notes": "• Correção do traçado completo da rota no mapa (inclusive cargas com mais de 25 entregas).\n• Importação e atualização de rotas completas via Excel (CADREL / ERP).\n• Novo romaneio A4 paisagem para impressão com resumo financeiro por forma de pagamento.\n• Correção de conexão com a API em produção no app Android.",
+  "version": "1.0.3",
+  "versionCode": 4,
+  "releaseDate": "2026-12-20",
+  "title": "MagicRoute v1.0.3 Disponível!",
+  "notes": "• Correção definitiva do modo Janela Flutuante (Picture-in-Picture) ao abrir Waze ou Google Maps no Android 8 ao 16.\n• Tela compacta exclusiva no PiP exibindo GPS ATIVO e cliente em entrega.\n• Abertura nativa de Waze/Maps via Intent separado sem sair do app MagicRoute.\n• Solicitação automática de permissão de notificação (Android 13+) para manter GPS contínuo em segundo plano.",
   "apkUrl": "https://github.com/John89010130/MagicRoute/raw/main/app-debug.apk"
 }

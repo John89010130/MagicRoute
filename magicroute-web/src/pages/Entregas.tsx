@@ -4,7 +4,8 @@ import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { buscarEntregasPorLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote } from '../services/api';
 import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, GripVertical } from 'lucide-react';
-import { adicionarGpsLog, ativarModoPiP, setEntregaAtivaPiP } from '../hooks/useGpsTracker';
+import { Capacitor } from '@capacitor/core';
+import { adicionarGpsLog, ativarModoPiP, setEntregaAtivaPiP, abrirNavegacaoNativaComPiP } from '../hooks/useGpsTracker';
 import { imprimirRomaneioLote } from '../utils/imprimirRomaneio';
 
 export default function Entregas() {
@@ -65,8 +66,18 @@ export default function Entregas() {
   const [navModalEntrega, setNavModalEntrega] = useState<any>(null);
   const [navModalAudio, setNavModalAudio] = useState<HTMLAudioElement | null>(null);
 
-  // Estado de entrega ativa para widget flutuante
+  // Estado de entrega ativa para widget flutuante e modo PiP nativo
   const [entregaEmTransporte, setEntregaEmTransporte] = useState<any>(null);
+  const [isInPip, setIsInPip] = useState<boolean>(false);
+
+  useEffect(() => {
+    const handlePipChange = (e: Event) => {
+      const ev = e as CustomEvent;
+      setIsInPip(Boolean(ev.detail?.isInPip));
+    };
+    window.addEventListener('pip-change', handlePipChange);
+    return () => window.removeEventListener('pip-change', handlePipChange);
+  }, []);
 
 
 
@@ -1094,11 +1105,18 @@ export default function Entregas() {
     return { wazeUrl, mapsUrl };
   };
 
-  // Abre os navegadores usando esquemas nativos deep link e fallback universal
-  const abrirNavegador = (app: 'waze' | 'maps', lat: any, lng: any, endereco: string) => {
+  // Abre os navegadores usando plugin nativo (APK Android com PiP) ou esquemas web/iOS
+  const abrirNavegador = async (app: 'waze' | 'maps', lat: any, lng: any, endereco: string) => {
     const isAndroid = /android/i.test(navigator.userAgent);
     const isIOS = /ipad|iphone|ipod/i.test(navigator.userAgent);
     const hasCoords = lat && lng && lat !== '0' && lng !== '0';
+
+    // No APK Android nativo: usa o plugin MagicPip para entrar em Picture-in-Picture
+    // e lançar Waze/Maps via Intent com FLAG_ACTIVITY_NEW_TASK (sem sair do WebView do MagicRoute!)
+    if (Capacitor.isNativePlatform() && isAndroid) {
+      const ok = await abrirNavegacaoNativaComPiP(app, lat, lng, endereco);
+      if (ok) return;
+    }
 
     let url = '';
     if (app === 'waze') {
@@ -1131,21 +1149,12 @@ export default function Entregas() {
     adicionarGpsLog(`Abrindo app de navegação (${app}): ${url}`);
 
     if (isIOS || isAndroid) {
-      if (isAndroid) {
-        // Ativa o sinal de entrega ativa e o modo flutuante (PiP) para o Android 13
-        setEntregaAtivaPiP(true);
-        ativarModoPiP();
-      }
+      window.location.href = url;
 
-      // Buffer de 250ms no Android para permitir que a janela PiP/Overlay assuma o topo antes do Intent do Waze/Maps
-      setTimeout(() => {
-        window.location.href = url;
-      }, isAndroid ? 250 : 0);
-      
-      // Fallback temporizado de 2 segundos se o app não estiver instalado
+      // Fallback temporizado de 2 segundos se o app não estiver instalado (somente fora do APK nativo)
       const tStart = Date.now();
       setTimeout(() => {
-        if (!document.hidden && Date.now() - tStart < 2500) {
+        if (!document.hidden && !Capacitor.isNativePlatform() && Date.now() - tStart < 2500) {
           adicionarGpsLog('App nativo não respondeu. Abrindo link web/fallback.');
           const webUrl = app === 'waze'
             ? (hasCoords ? `https://waze.com/ul?ll=${lat},${lng}&navigate=yes` : `https://waze.com/ul?q=${encodeURIComponent(endereco)}&navigate=yes`)
@@ -1975,6 +1984,59 @@ export default function Entregas() {
   };
 
   const renderRomaneio = () => null;
+
+  if (isInPip) {
+    const cliPip = entregaEmTransporte?.NomeCliente || entregaEmTransporte?.NOMECLIENTE || (idLote ? `Lote #${idLote}` : 'Em Rota');
+    const pedPip = entregaEmTransporte?.NumeroPedido ? `Pedido #${entregaEmTransporte.NumeroPedido}` : 'Rastreamento ativo';
+    return (
+      <div style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 999999,
+        background: 'linear-gradient(135deg, #4c1d95 0%, #7c22e8 100%)',
+        color: '#ffffff',
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'center',
+        alignItems: 'center',
+        padding: '10px',
+        textAlign: 'center',
+        fontFamily: 'sans-serif',
+        overflow: 'hidden',
+      }}>
+        <div style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '6px',
+          background: 'rgba(34, 197, 94, 0.2)',
+          border: '1px solid rgba(74, 222, 128, 0.6)',
+          borderRadius: '999px',
+          padding: '2px 9px',
+          fontSize: '10px',
+          fontWeight: 800,
+          letterSpacing: '0.4px',
+          marginBottom: '6px',
+        }}>
+          <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#4ade80', display: 'inline-block' }} />
+          GPS ATIVO
+        </div>
+        <div style={{
+          fontSize: '12px',
+          fontWeight: 800,
+          lineHeight: 1.2,
+          maxWidth: '100%',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+        }}>
+          {cliPip}
+        </div>
+        <div style={{ fontSize: '10px', opacity: 0.85, marginTop: '2px' }}>
+          {pedPip} • MagicRoute
+        </div>
+      </div>
+    );
+  }
 
   if (isAdm) {
     if (!idLote) {
@@ -3153,7 +3215,7 @@ export default function Entregas() {
             </div>
 
             {/* Botão de Janela Flutuante (PiP) */}
-            {typeof window !== 'undefined' && (window as any).AndroidPip?.isPipSupported?.() && (
+            {(Capacitor.isNativePlatform() || (typeof window !== 'undefined' && (window as any).AndroidPip?.isPipSupported?.())) && (
               <button
                 id="btn-widget-pip"
                 onClick={() => ativarModoPiP()}

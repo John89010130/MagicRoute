@@ -1,6 +1,7 @@
 package com.magicroute.app;
 
 import android.app.PictureInPictureParams;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
@@ -13,6 +14,8 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        // CRÍTICO: registrar o plugin Capacitor ANTES de super.onCreate()
+        registerPlugin(MagicPipPlugin.class);
         super.onCreate(savedInstanceState);
         setupPipBridge();
     }
@@ -23,100 +26,82 @@ public class MainActivity extends BridgeActivity {
         setupPipBridge();
     }
 
-    @Override
-    public void onResume() {
-        super.onResume();
-        setupPipBridge();
-    }
-
     private void setupPipBridge() {
         try {
             if (bridge != null && bridge.getWebView() != null) {
-                bridge.getWebView().post(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            bridge.getWebView().addJavascriptInterface(new AndroidPipInterface(), "AndroidPip");
-                        } catch (Exception e) {
-                            e.printStackTrace();
-                        }
-                    }
-                });
+                bridge.getWebView().addJavascriptInterface(new AndroidPipInterface(), "AndroidPip");
             }
         } catch (Exception e) {
             e.printStackTrace();
         }
     }
 
+    public void setDeliveryActiveState(final boolean active) {
+        isDeliveryActive = active;
+        runOnUiThread(() -> {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()
+                            .setAspectRatio(new Rational(16, 9));
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        builder.setAutoEnterEnabled(active);
+                    }
+                    setPictureInPictureParams(builder.build());
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        });
+    }
+
+    public boolean enterPipModeInternal() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                return false;
+            }
+            if (isInPictureInPictureMode()) {
+                return true;
+            }
+            try {
+                PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()
+                        .setAspectRatio(new Rational(16, 9));
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    builder.setAutoEnterEnabled(true);
+                }
+                PictureInPictureParams params = builder.build();
+                setPictureInPictureParams(params);
+                return enterPictureInPictureMode(params);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
+        return false;
+    }
+
     public class AndroidPipInterface {
         @JavascriptInterface
         public void setDeliveryActive(final boolean active) {
-            isDeliveryActive = active;
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()
-                                    .setAspectRatio(new Rational(16, 9));
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) { // Android 12+
-                                builder.setAutoEnterEnabled(active);
-                            }
-                            setPictureInPictureParams(builder.build());
-                        }
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                    }
-                }
-            });
+            setDeliveryActiveState(active);
         }
 
         @JavascriptInterface
         public void enterPiP() {
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    enterPipModeInternal();
-                }
-            });
+            runOnUiThread(() -> enterPipModeInternal());
         }
 
         @JavascriptInterface
         public boolean isPipSupported() {
-            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
         }
     }
 
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (isDeliveryActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Build.VERSION.SDK_INT < Build.VERSION_CODES.S && !isInPictureInPictureMode()) {
+        // Funciona em Android 8 ao 16 sempre que há entrega ativa (Home ou troca de app)
+        if (isDeliveryActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode()) {
             enterPipModeInternal();
-        }
-    }
-
-    @Override
-    public void onPause() {
-        super.onPause();
-        // Em versões anteriores ao Android 12 (SDK 31), aciona PiP manualmente no onPause
-        if (isDeliveryActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Build.VERSION.SDK_INT < Build.VERSION_CODES.S && !isInPictureInPictureMode()) {
-            enterPipModeInternal();
-        }
-    }
-
-    private void enterPipModeInternal() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            try {
-                PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder();
-                builder.setAspectRatio(new Rational(16, 9));
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    builder.setAutoEnterEnabled(true);
-                }
-                setPictureInPictureParams(builder.build());
-                enterPictureInPictureMode(builder.build());
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
         }
     }
 
@@ -125,12 +110,7 @@ public class MainActivity extends BridgeActivity {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
         if (bridge != null && bridge.getWebView() != null) {
             final String script = "window.dispatchEvent(new CustomEvent('pip-change', { detail: { isInPip: " + isInPictureInPictureMode + " } }));";
-            bridge.getWebView().post(new Runnable() {
-                @Override
-                public void run() {
-                    bridge.getWebView().evaluateJavascript(script, null);
-                }
-            });
+            bridge.getWebView().post(() -> bridge.getWebView().evaluateJavascript(script, null));
         }
     }
 }
