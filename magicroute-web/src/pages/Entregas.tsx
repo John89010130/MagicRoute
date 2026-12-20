@@ -1200,6 +1200,7 @@ export default function Entregas() {
         idEmpresa: String(entrega.IDEmpresa || user.idEmpresa),
         idLote: String(idLote),
         numeroPedido: String(entrega.NumeroPedido),
+        nomeCliente: String(entrega.NomeCliente || entrega.NOMECLIENTE || ''),
         audioElement: audio
       }
     }));

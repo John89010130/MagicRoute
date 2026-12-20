@@ -7,6 +7,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
@@ -42,7 +44,7 @@ public class MagicPipPlugin extends Plugin {
         if (act != null) {
             act.setDeliveryActiveState(active);
             if (active) {
-                requestNotificationPermissionIfNeeded(act);
+                requestPermissionsIfNeeded(act);
             }
         }
         JSObject ret = new JSObject();
@@ -66,6 +68,87 @@ public class MagicPipPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void startNativeGps(PluginCall call) {
+        final String idEmpresa = call.getString("idEmpresa", "");
+        final String idLote = call.getString("idLote", "");
+        final String numeroPedido = call.getString("numeroPedido", "");
+        final String nomeCliente = call.getString("nomeCliente", "");
+        final String apiUrl = call.getString("apiUrl", "https://api.startapp.net.br");
+        final String apiKey = call.getString("apiKey", "minha-chave-secreta-123");
+
+        final MainActivity act = getMainActivity();
+        if (act == null) {
+            call.reject("Activity principal indisponível.");
+            return;
+        }
+
+        if (idEmpresa == null || idEmpresa.isEmpty() || idLote == null || idLote.isEmpty() || numeroPedido == null || numeroPedido.isEmpty()) {
+            call.reject("Parâmetros obrigatórios (idEmpresa, idLote, numeroPedido) ausentes.");
+            return;
+        }
+
+        act.runOnUiThread(() -> {
+            requestPermissionsIfNeeded(act);
+
+            boolean hasLoc = ContextCompat.checkSelfPermission(act, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                    || ContextCompat.checkSelfPermission(act, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+
+            if (!hasLoc) {
+                JSObject ret = new JSObject();
+                ret.put("started", false);
+                ret.put("reason", "missing_location_permission");
+                call.resolve(ret);
+                return;
+            }
+
+            try {
+                Intent svc = new Intent(act, MagicGpsService.class);
+                svc.setAction(MagicGpsService.ACTION_START);
+                svc.putExtra(MagicGpsService.EXTRA_ID_EMPRESA, idEmpresa);
+                svc.putExtra(MagicGpsService.EXTRA_ID_LOTE, idLote);
+                svc.putExtra(MagicGpsService.EXTRA_NUMERO_PEDIDO, numeroPedido);
+                svc.putExtra(MagicGpsService.EXTRA_NOME_CLIENTE, nomeCliente);
+                svc.putExtra(MagicGpsService.EXTRA_API_URL, apiUrl);
+                svc.putExtra(MagicGpsService.EXTRA_API_KEY, apiKey);
+
+                ContextCompat.startForegroundService(act, svc);
+                act.setDeliveryActiveState(true);
+
+                JSObject ret = new JSObject();
+                ret.put("started", true);
+                call.resolve(ret);
+            } catch (Exception e) {
+                JSObject ret = new JSObject();
+                ret.put("started", false);
+                ret.put("reason", e.getMessage());
+                call.resolve(ret);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void stopNativeGps(PluginCall call) {
+        final MainActivity act = getMainActivity();
+        if (act != null) {
+            act.runOnUiThread(() -> {
+                try {
+                    Intent svc = new Intent(act, MagicGpsService.class);
+                    svc.setAction(MagicGpsService.ACTION_STOP);
+                    act.startService(svc);
+                } catch (Exception ignored) {
+                    try {
+                        act.stopService(new Intent(act, MagicGpsService.class));
+                    } catch (Exception ignored2) {}
+                }
+                act.setDeliveryActiveState(false);
+            });
+        }
+        JSObject ret = new JSObject();
+        ret.put("stopped", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void openNavigationWithPiP(PluginCall call) {
         final String app = call.getString("app", "waze");
         final String lat = call.getString("lat", "");
@@ -82,14 +165,11 @@ public class MagicPipPlugin extends Plugin {
                 && lng != null && !lng.trim().isEmpty() && !lng.trim().equals("0");
 
         act.runOnUiThread(() -> {
-            // 1. Garante notificação liberada no Android 13+ e ativa estado de entrega
-            requestNotificationPermissionIfNeeded(act);
+            requestPermissionsIfNeeded(act);
             act.setDeliveryActiveState(true);
 
-            // 2. Entra em modo Picture-in-Picture ANTES de lançar Waze/Maps em nova task
             boolean enteredPip = act.enterPipModeInternal();
 
-            // 3. Aguarda 380ms para o Android fixar a janela PiP no topo e abre Waze/Maps com FLAG_ACTIVITY_NEW_TASK
             new Handler(Looper.getMainLooper()).postDelayed(() -> {
                 String launched = launchExternalNav(act, app, hasCoords, lat, lng, endereco);
                 JSObject ret = new JSObject();
@@ -100,12 +180,38 @@ public class MagicPipPlugin extends Plugin {
         });
     }
 
-    private void requestNotificationPermissionIfNeeded(MainActivity act) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(act, Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(act, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 9001);
-            }
+    private void requestPermissionsIfNeeded(MainActivity act) {
+        java.util.ArrayList<String> needed = new java.util.ArrayList<>();
+        if (ContextCompat.checkSelfPermission(act, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (ContextCompat.checkSelfPermission(act, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(act, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (!needed.isEmpty()) {
+            ActivityCompat.requestPermissions(act, needed.toArray(new String[0]), 9001);
+        }
+    }
+
+    private void requestBatteryOptimizationIfNeeded(MainActivity act) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                PowerManager pm = (PowerManager) act.getSystemService(android.content.Context.POWER_SERVICE);
+                String pkg = act.getPackageName();
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(pkg)) {
+                    android.content.SharedPreferences prefs = act.getSharedPreferences("magicroute_battery_prompt", android.content.Context.MODE_PRIVATE);
+                    if (!prefs.getBoolean("asked_once", false)) {
+                        prefs.edit().putBoolean("asked_once", true).apply();
+                        Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                        intent.setData(Uri.parse("package:" + pkg));
+                        act.startActivity(intent);
+                    }
+                }
+            } catch (Exception ignored) {}
         }
     }
 
@@ -123,7 +229,6 @@ public class MagicPipPlugin extends Plugin {
                     act.startActivity(intent);
                     return "waze-app";
                 } catch (Exception e) {
-                    // Fallback Waze universal link no navegador externo
                     String webStr = hasCoords
                             ? "https://waze.com/ul?ll=" + lat.trim() + "," + lng.trim() + "&navigate=yes"
                             : "https://waze.com/ul?q=" + encodedEnd + "&navigate=yes";

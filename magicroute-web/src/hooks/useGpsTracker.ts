@@ -22,6 +22,15 @@ interface MagicPipPlugin {
   isSupported(): Promise<{ supported: boolean; sdkInt: number }>;
   setDeliveryActive(options: { active: boolean }): Promise<{ active: boolean }>;
   enterPiP(): Promise<{ entered: boolean }>;
+  startNativeGps(options: {
+    idEmpresa: string;
+    idLote: string;
+    numeroPedido: string;
+    nomeCliente?: string;
+    apiUrl?: string;
+    apiKey?: string;
+  }): Promise<{ started: boolean; reason?: string }>;
+  stopNativeGps(): Promise<{ stopped: boolean }>;
   openNavigationWithPiP(options: {
     app: 'waze' | 'maps';
     lat?: string;
@@ -279,7 +288,7 @@ export function useGpsTracker() {
   };
 
   // ─── Início do rastreamento ─────────────────────────────────────────────────
-  const startWatcher = async (idEmpresa: string, idLote: string, numeroPedido: string) => {
+  const startWatcher = async (idEmpresa: string, idLote: string, numeroPedido: string, nomeCliente: string = '') => {
     adicionarGpsLog(`Iniciando startWatcher para Pedido ${numeroPedido}...`);
     adicionarGpsLog(`UA: ${navigator.userAgent}`);
     
@@ -320,8 +329,35 @@ export function useGpsTracker() {
     }
 
     // ── MODO NATIVO (APK Android / iOS) ────────────────────────────────────
+    // No Android nativo, iniciamos o MagicGpsService (Foreground Service em Java)
+    // que captura GPS + envia POST direto via HttpURLConnection a cada 10s,
+    // sem depender do WebView/JS (nunca congela atrás do Waze/Maps ou com tela desligada!)
     if (Capacitor.isNativePlatform()) {
-      adicionarGpsLog('Plataforma nativa detectada. Ativando BackgroundGeolocation Service...');
+      const apiUrlBase = (
+        localStorage.getItem('CUSTOM_API_URL')?.trim() ||
+        import.meta.env.VITE_API_URL ||
+        'https://api.startapp.net.br'
+      ).replace(/\/$/, '');
+
+      try {
+        const resNative = await MagicPip.startNativeGps({
+          idEmpresa,
+          idLote,
+          numeroPedido,
+          nomeCliente,
+          apiUrl: apiUrlBase,
+          apiKey: 'minha-chave-secreta-123',
+        });
+        adicionarGpsLog(`[MagicGpsService Nativo] started=${resNative?.started}${resNative?.reason ? ` (${resNative.reason})` : ''}`);
+        if (resNative?.started) {
+          // Serviço nativo Java assumiu 100% do rastreamento + envio HTTP em segundo plano!
+          return;
+        }
+      } catch (e: any) {
+        adicionarGpsLog(`[MagicGpsService Nativo] Falha ao iniciar (${e?.message || e}), usando fallback plugin JS.`);
+      }
+
+      adicionarGpsLog('Fallback: ativando BackgroundGeolocation Service via JS...');
       BackgroundGeolocation.addWatcher(
         {
           backgroundTitle: 'MagicRoute — Rastreamento Ativo',
@@ -458,6 +494,13 @@ export function useGpsTracker() {
   const stopWatcher = async () => {
     adicionarGpsLog('Parando rastreamento GPS...');
     setEntregaAtivaPiP(false);
+
+    if (Capacitor.isNativePlatform()) {
+      try {
+        await MagicPip.stopNativeGps();
+        adicionarGpsLog('[MagicGpsService Nativo] Serviço encerrado.');
+      } catch (e) {}
+    }
     
     if (nativeWatcherIdRef.current) {
       try { await BackgroundGeolocation.removeWatcher({ id: nativeWatcherIdRef.current }); } catch (e) {}
@@ -500,10 +543,10 @@ export function useGpsTracker() {
     const savedActive = localStorage.getItem('gps_tracking_active');
     if (savedActive) {
       try {
-        const { idEmpresa, idLote, numeroPedido } = JSON.parse(savedActive);
+        const { idEmpresa, idLote, numeroPedido, nomeCliente } = JSON.parse(savedActive);
         if (idEmpresa && idLote && numeroPedido) {
           adicionarGpsLog(`Retomando rastreamento para pedido ${numeroPedido}...`);
-          startWatcher(idEmpresa, idLote, numeroPedido);
+          startWatcher(idEmpresa, idLote, numeroPedido, nomeCliente || '');
         }
       } catch (e: any) {
         adicionarGpsLog(`Erro ao retomar rastreamento: ${e.message}`);
@@ -512,11 +555,11 @@ export function useGpsTracker() {
 
     const handleStartEvent = (e: Event) => {
       const ev = e as CustomEvent;
-      const { idEmpresa, idLote, numeroPedido, audioElement } = ev.detail;
+      const { idEmpresa, idLote, numeroPedido, nomeCliente, audioElement } = ev.detail;
       adicionarGpsLog(`Evento iniciar-gps para pedido ${numeroPedido}.`);
       if (audioElement) audioRef.current = audioElement;
-      localStorage.setItem('gps_tracking_active', JSON.stringify({ idEmpresa, idLote, numeroPedido }));
-      startWatcher(idEmpresa, idLote, numeroPedido);
+      localStorage.setItem('gps_tracking_active', JSON.stringify({ idEmpresa, idLote, numeroPedido, nomeCliente: nomeCliente || '' }));
+      startWatcher(idEmpresa, idLote, numeroPedido, nomeCliente || '');
     };
 
     const handleStopEvent = () => {
