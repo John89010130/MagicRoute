@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+
 const API_KEY = 'minha-chave-secreta-123';
 
 interface RequestOptions {
@@ -31,13 +33,14 @@ async function apiRequest<T = any>(endpoint: string, options: RequestOptions = {
   const { method = 'GET', params, body } = options;
 
   const isLocalDev =
+    !Capacitor.isNativePlatform() &&
     typeof window !== 'undefined' &&
     (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
   const baseUrl = (
     localStorage.getItem('CUSTOM_API_URL')?.trim() ||
     (isLocalDev ? 'http://localhost:3001' : import.meta.env.VITE_API_URL) ||
-    'http://localhost:3001'
+    'https://api.startapp.net.br'
   ).replace(/\/$/, '');
   let url = `${baseUrl}${endpoint}`;
 
