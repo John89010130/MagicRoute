@@ -1,8 +1,8 @@
 {
-  "version": "1.0.5",
-  "versionCode": 6,
+  "version": "1.0.6",
+  "versionCode": 7,
   "releaseDate": "2026-12-21",
-  "title": "MagicRoute v1.0.5 — Blindagem de Segurança e Estabilidade",
-  "notes": "• Novo login seguro com sessão autenticada (JWT) e senhas criptografadas.\n• GPS nativo em segundo plano atualizado com autenticação por sessão.\n• Rastreamento contínuo preservado ao trocar de aba no aplicativo.\n• Correções no mapa mobile, botão Voltar ao Depósito, proteção offline e performance.",
+  "title": "MagicRoute v1.0.6 — Estabilidade em Campo e Economia de Bateria",
+  "notes": "• GPS nativo otimizado para Android 13–16 (Fused Location balanceado, menos consumo de bateria e permissão em 2 etapas).\n• Pontos GPS offline agora gravam o horário real de captura e não travam a fila em erros 4xx.\n• Fila offline real para baixas e eventos de entrega com sincronização automática ao voltar o sinal.\n• Ajustes de usabilidade: drag bloqueado quando desabilitado, sem sobreposição no widget flutuante e sem recarregar tela ao navegar.",
   "apkUrl": "https://github.com/John89010130/MagicRoute/raw/main/app-debug.apk"
 }

@@ -386,14 +386,19 @@ export default function ImportarRotasExcelModal({
 
     const reader = new FileReader();
     if (file.name.toLowerCase().endsWith('.csv')) {
+      // Parser CSV robusto via XLSX: suporta vírgulas/quebras dentro de aspas e detecta UTF-8 vs Windows-1252 (acentos do Excel BR)
       reader.onload = (ev) => {
-        const text = String(ev.target?.result || '');
-        const lines = text.split(/\r?\n/);
-        const sep = text.includes(';') ? ';' : ',';
-        const rows = lines.map((line) => line.split(sep).map((c) => c.replace(/^"|"$/g, '').trim()));
+        const buf = new Uint8Array(ev.target?.result as ArrayBuffer);
+        let text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+        if (text.includes('\uFFFD')) {
+          text = new TextDecoder('windows-1252').decode(buf);
+        }
+        const wb = XLSX.read(text, { type: 'string', raw: false });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '' });
         processarLinhas(rows);
       };
-      reader.readAsText(file, 'UTF-8');
+      reader.readAsArrayBuffer(file);
     } else {
       reader.onload = (ev) => {
         const data = new Uint8Array(ev.target?.result as ArrayBuffer);
@@ -585,6 +590,24 @@ export default function ImportarRotasExcelModal({
                         {item.entregasPreservadas > 0 ? ` • ${item.entregasPreservadas} preservada(s) (em rota/entregue)` : ''}
                         {item.entregasRemovidas > 0 ? ` • ${item.entregasRemovidas} removida(s)` : ''}
                       </p>
+                      {item.aviso && (
+                        <p style={{ margin: '6px 0 0', fontSize: '0.8rem', color: '#b45309', background: '#fffbeb', border: '1px solid #fde68a', padding: '6px 10px', borderRadius: '8px', fontWeight: 600 }}>
+                          ⚠️ {item.aviso}
+                        </p>
+                      )}
+                      {item.motoristaCadastrado && (
+                        <p style={{ margin: '6px 0 0', fontSize: '0.8rem', color: '#4338ca', background: '#eef2ff', border: '1px solid #c7d2fe', padding: '6px 10px', borderRadius: '8px' }}>
+                          👤 Novo motorista cadastrado automaticamente: <strong>{item.motoristaNome}</strong> (Cód. {item.motoristaCodigo})
+                          {item.motoristaSenhaTemporaria ? (
+                            <> • Senha inicial: <strong style={{ fontFamily: 'monospace' }}>{item.motoristaSenhaTemporaria}</strong> (anote ou altere em Usuários)</>
+                          ) : null}
+                        </p>
+                      )}
+                      {item.veiculoCadastrado && (
+                        <p style={{ margin: '4px 0 0', fontSize: '0.78rem', color: '#0369a1' }}>
+                          🚚 Novo veículo cadastrado automaticamente na frota.
+                        </p>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -658,8 +681,8 @@ export default function ImportarRotasExcelModal({
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, marginBottom: '4px' }}>
                     <AlertCircle size={16} /> Avisos / Erros encontrados ({erros.length})
                   </div>
-                  <ul style={{ margin: '4px 0 0', paddingLeft: '18px' }}>
-                    {erros.slice(0, 8).map((err, i) => <li key={i}>{err}</li>)}
+                  <ul style={{ margin: '4px 0 0', paddingLeft: '18px', maxHeight: '160px', overflowY: 'auto' }}>
+                    {erros.map((err, i) => <li key={i}>{err}</li>)}
                   </ul>
                 </div>
               )}

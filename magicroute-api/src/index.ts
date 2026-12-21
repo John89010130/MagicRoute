@@ -72,6 +72,7 @@ app.use(cors({
     }
   },
   credentials: true,
+  maxAge: 86400, // Cache de preflight CORS por 24h (reduz rajadas de OPTIONS no polling)
 }));
 
 app.use(express.json({ limit: '10mb' }));
@@ -472,8 +473,8 @@ app.post('/AtualizaSequencia', async (req: Request, res: Response) => {
       } catch {}
     }
 
-    const updateOne = async (seqVal: number, item: any) => {
-      const r = pool.request()
+    const updateOne = async (reqFactory: () => any, seqVal: number, item: any) => {
+      const r = reqFactory()
         .input('seqVal', sql.Int, seqVal)
         .input('idEmp', sql.Int, idEmp)
         .input('idLot', sql.Int, idLot);
@@ -488,16 +489,24 @@ app.post('/AtualizaSequencia', async (req: Request, res: Response) => {
     };
 
     if (Array.isArray(Sequencias) && Sequencias.length > 0) {
-      for (const item of Sequencias) {
-        const seqNum = Number(item.Sequencia ?? item.sequencia);
-        if (!isNaN(seqNum)) {
-          await updateOne(seqNum, item);
+      const transaction = pool.transaction();
+      await transaction.begin();
+      try {
+        for (const item of Sequencias) {
+          const seqNum = Number(item.Sequencia ?? item.sequencia);
+          if (!isNaN(seqNum)) {
+            await updateOne(() => transaction.request(), seqNum, item);
+          }
         }
+        await transaction.commit();
+      } catch (txErr) {
+        await transaction.rollback();
+        throw txErr;
       }
       return res.json({ sucesso: true, mensagem: 'Sequências do lote atualizadas em lote com sucesso.' });
     }
 
-    const ok = await updateOne(Number(Sequencia), { NrNotaFiscal, NumeroPedido, SequenciaOriginal });
+    const ok = await updateOne(() => pool.request(), Number(Sequencia), { NrNotaFiscal, NumeroPedido, SequenciaOriginal });
     if (!ok) {
       return res.status(400).json({ sucesso: false, mensagem: 'Identificador da entrega é obrigatório.' });
     }
@@ -1204,6 +1213,18 @@ app.post('/ExcluirUsuario', requireAdmin, async (req: Request, res: Response) =>
 
   try {
     const pool = await getPool();
+    const refRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigo', sql.Int, codigo)
+      .query(`SELECT COUNT(*) AS Qtd FROM startapp_magicroute..Lotes WHERE IDEmpresa = @idEmpresa AND CodigoMotorista = @codigo`);
+    const qtdRotas = Number(refRes.recordset[0]?.Qtd || 0);
+    if (qtdRotas > 0) {
+      return res.status(400).json({
+        sucesso: false,
+        erro: `Não é possível excluir este usuário pois existem ${qtdRotas} rota(s) vinculada(s). Altere a situação para "Inativo" em vez de excluir.`,
+      });
+    }
+
     await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('codigo', sql.Int, codigo)
@@ -1333,6 +1354,22 @@ app.post('/ExcluirLocal', requireAdmin, async (req: Request, res: Response) => {
   }
   try {
     const pool = await getPool();
+    const refRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigoLocal', sql.Int, codigoLocal)
+      .query(`
+        SELECT COUNT(*) AS Qtd
+        FROM startapp_magicroute..Lotes
+        WHERE IDEmpresa = @idEmpresa AND (CodigoLocalSaida = @codigoLocal OR CodigoLocalChegada = @codigoLocal)
+      `);
+    const qtdRotas = Number(refRes.recordset[0]?.Qtd || 0);
+    if (qtdRotas > 0) {
+      return res.status(400).json({
+        sucesso: false,
+        erro: `Não é possível excluir este local pois existem ${qtdRotas} rota(s) vinculada(s). Desmarque "Local ativo" em vez de excluir.`,
+      });
+    }
+
     await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('codigoLocal', sql.Int, codigoLocal)
@@ -1466,6 +1503,18 @@ app.post('/ExcluirVeiculo', requireAdmin, async (req: Request, res: Response) =>
 
   try {
     const pool = await getPool();
+    const refRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigoVeiculo', sql.Int, codigoVeiculo)
+      .query(`SELECT COUNT(*) AS Qtd FROM startapp_magicroute..Lotes WHERE IDEmpresa = @idEmpresa AND CodigoVeiculo = @codigoVeiculo`);
+    const qtdRotas = Number(refRes.recordset[0]?.Qtd || 0);
+    if (qtdRotas > 0) {
+      return res.status(400).json({
+        sucesso: false,
+        erro: `Não é possível excluir este veículo pois existem ${qtdRotas} rota(s) vinculada(s) no histórico.`,
+      });
+    }
+
     await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('codigoVeiculo', sql.Int, codigoVeiculo)

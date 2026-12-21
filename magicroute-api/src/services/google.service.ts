@@ -6,6 +6,16 @@ export interface GeocodeResult {
   formattedAddress?: string;
 }
 
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs: number = 8000): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function geocodeAddress(params: {
   endereco?: string;
   bairro?: string;
@@ -68,7 +78,7 @@ export async function geocodeAddress(params: {
     for (const t of tentativas) {
       try {
         const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(t.query)}&region=br&language=pt-BR&key=${apiKey}`;
-        const res = await fetch(url);
+        const res = await fetchWithTimeout(url, {}, 8000);
         const data = (await res.json()) as any;
         if (data.status === 'OK' && data.results && data.results.length > 0) {
           const top = data.results[0];
@@ -102,9 +112,10 @@ export async function geocodeAddress(params: {
     const t = tentativas[i];
     try {
       if (i > 0) await new Promise((r) => setTimeout(r, 1100));
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(t.query)}`,
-        { headers: { 'User-Agent': 'MagicRouteAPI/1.0' } }
+        { headers: { 'User-Agent': 'MagicRouteAPI/1.0' } },
+        8000
       );
       const data = (await res.json()) as any[];
       if (data && data[0]) {
@@ -147,7 +158,7 @@ export async function getDirectionsETA(
 
     const url = `https://maps.googleapis.com/maps/api/directions/json?origin=${originStr}&destination=${destStr}${waypointsParam ? `&waypoints=${waypointsParam}` : ''}&key=${apiKey}`;
 
-    const res = await fetch(url);
+    const res = await fetchWithTimeout(url, {}, 15000);
     const data = await res.json() as any;
 
     if (data.status !== 'OK') {

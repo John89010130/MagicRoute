@@ -8,31 +8,73 @@ const sqlConfig: sql.config = {
   server: process.env.DB_SERVER || 'localhost',
   database: process.env.DB_NAME || process.env.DB_DATABASE || 'startapp_magicroute',
   port: process.env.DB_PORT ? parseInt(process.env.DB_PORT, 10) : undefined,
+  connectionTimeout: 15000,
+  requestTimeout: 60000,
   options: {
-    ...(process.env.DB_INSTANCE ? { instanceName: process.env.DB_INSTANCE } : (!process.env.DB_SERVER || process.env.DB_SERVER === 'localhost' ? { instanceName: 'TIDSCI_2022' } : {})),
+    ...(process.env.DB_INSTANCE
+      ? { instanceName: process.env.DB_INSTANCE }
+      : !process.env.DB_SERVER || process.env.DB_SERVER === 'localhost'
+        ? { instanceName: 'TIDSCI_2022' }
+        : {}),
     encrypt: process.env.DB_ENCRYPT === 'true',
     trustServerCertificate: true,
   },
   pool: {
-    max: 10,
+    max: 15,
     min: 0,
     idleTimeoutMillis: 30000,
   },
 };
 
 let pool: sql.ConnectionPool | null = null;
+let connectingPromise: Promise<sql.ConnectionPool> | null = null;
+
+async function resetPool(brokenPool?: sql.ConnectionPool | null): Promise<void> {
+  if (pool === brokenPool || !brokenPool) {
+    const target = brokenPool || pool;
+    pool = null;
+    if (target) {
+      try {
+        await target.close();
+      } catch {
+        // ignora erro ao fechar pool já quebrado
+      }
+    }
+  }
+}
 
 export async function getPool(): Promise<sql.ConnectionPool> {
   if (pool && pool.connected) {
     return pool;
   }
-  pool = await sql.connect(sqlConfig);
-  pool.on('error', (err) => {
-    console.error('[SQL Pool Error]', err.message);
-    pool = null;
-  });
-  console.log('✅ Conectado ao SQL Server');
-  return pool;
+
+  // Evita múltiplas reconexões simultâneas em rajadas de requisições
+  if (connectingPromise) {
+    return connectingPromise;
+  }
+
+  connectingPromise = (async () => {
+    try {
+      if (pool && !pool.connected) {
+        await resetPool(pool);
+      }
+      const newPool = await new sql.ConnectionPool(sqlConfig).connect();
+      newPool.on('error', (err) => {
+        console.error('[SQL Pool Error]', err?.message || err);
+        resetPool(newPool).catch(() => {});
+      });
+      pool = newPool;
+      console.log('✅ Conectado ao SQL Server');
+      return newPool;
+    } catch (err) {
+      pool = null;
+      throw err;
+    } finally {
+      connectingPromise = null;
+    }
+  })();
+
+  return connectingPromise;
 }
 
 export async function executeQuery<T = any>(query: string): Promise<T[]> {

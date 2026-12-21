@@ -442,17 +442,20 @@ export async function gravarPontoGPS(
   numeroPedido: string,
   latitude: number,
   longitude: number,
-  accuracy?: number
+  accuracy?: number,
+  dataRegistro?: string
 ) {
   return apiRequest('/api/gps/gps-point', {
     method: 'POST',
+    json: true,
     body: {
       IDEmpresa: idEmpresa,
       IDLote: idLote,
       NumeroPedido: numeroPedido,
       Latitude: latitude,
       Longitude: longitude,
-      Accuracy: accuracy
+      Accuracy: accuracy,
+      ...(dataRegistro ? { DataRegistro: dataRegistro } : {}),
     },
     keepalive: true,
   });

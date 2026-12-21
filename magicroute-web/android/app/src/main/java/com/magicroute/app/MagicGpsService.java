@@ -69,12 +69,16 @@ public class MagicGpsService extends Service {
     private volatile double lastSentLng = 0.0;
     private volatile int totalEnviados = 0;
 
-    private String idEmpresa = "";
-    private String idLote = "";
-    private String numeroPedido = "";
-    private String nomeCliente = "";
-    private String apiUrl = "https://api.startapp.net.br";
-    private String authToken = "";
+    private volatile String idEmpresa = "";
+    private volatile String idLote = "";
+    private volatile String numeroPedido = "";
+    private volatile String nomeCliente = "";
+    private volatile String apiUrl = "https://api.startapp.net.br";
+    private volatile String authToken = "";
+
+    private static final int POST_OK = 1;
+    private static final int POST_RETRY = 0;
+    private static final int POST_DROP_4XX = -1;
 
     @Override
     public void onCreate() {
@@ -151,8 +155,8 @@ public class MagicGpsService extends Service {
     private void acquireWakeLock() {
         try {
             if (wakeLock != null && !wakeLock.isHeld()) {
-                // Renovável; segura CPU acordada por até 12h durante entregas longas
-                wakeLock.acquire(12 * 60 * 60 * 1000L);
+                // Renovável em blocos de 4h (economia de bateria com proteção contínua)
+                wakeLock.acquire(4 * 60 * 60 * 1000L);
             }
         } catch (Exception e) {
             Log.w(TAG, "Erro ao adquirir WakeLock: " + e.getMessage());
@@ -182,34 +186,39 @@ public class MagicGpsService extends Service {
             public void onProviderDisabled(String provider) {}
         };
 
+        boolean fusedAtivo = false;
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.FUSED_PROVIDER, 4000L, 0f, locationListener, Looper.getMainLooper());
+                // No Android 12+, FUSED_PROVIDER combina GPS + Wi-Fi + Rede com muito menos consumo de bateria
+                locationManager.requestLocationUpdates(LocationManager.FUSED_PROVIDER, 8000L, 5f, locationListener, Looper.getMainLooper());
                 Location last = locationManager.getLastKnownLocation(LocationManager.FUSED_PROVIDER);
                 if (last != null && isBetterLocation(last, lastLocation)) lastLocation = last;
+                fusedAtivo = true;
             }
         } catch (Exception e) {
             Log.w(TAG, "FUSED_PROVIDER indisponível: " + e.getMessage());
         }
 
-        try {
-            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 4000L, 0f, locationListener, Looper.getMainLooper());
-                Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-                if (last != null && isBetterLocation(last, lastLocation)) lastLocation = last;
+        if (!fusedAtivo) {
+            try {
+                if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                    locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 8000L, 5f, locationListener, Looper.getMainLooper());
+                    Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                    if (last != null && isBetterLocation(last, lastLocation)) lastLocation = last;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "GPS_PROVIDER indisponível: " + e.getMessage());
             }
-        } catch (Exception e) {
-            Log.w(TAG, "GPS_PROVIDER indisponível: " + e.getMessage());
-        }
 
-        try {
-            if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 8000L, 0f, locationListener, Looper.getMainLooper());
-                Location last = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
-                if (last != null && isBetterLocation(last, lastLocation)) lastLocation = last;
+            try {
+                if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                    locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 12000L, 10f, locationListener, Looper.getMainLooper());
+                    Location last = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+                    if (last != null && isBetterLocation(last, lastLocation)) lastLocation = last;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "NETWORK_PROVIDER indisponível: " + e.getMessage());
             }
-        } catch (Exception e) {
-            Log.w(TAG, "NETWORK_PROVIDER indisponível: " + e.getMessage());
         }
     }
 
@@ -239,13 +248,21 @@ public class MagicGpsService extends Service {
             scheduler.shutdownNow();
         }
         scheduler = Executors.newSingleThreadScheduledExecutor();
-        // Primeiro envio em 2s e depois a cada 10s ininterruptos em segundo plano!
-        scheduler.scheduleAtFixedRate(this::tickSendLocation, 2, 10, TimeUnit.SECONDS);
+        // scheduleWithFixedDelay evita acúmulo de disparos se a rede estiver lenta
+        scheduler.scheduleWithFixedDelay(this::tickSendLocation, 2, 10, TimeUnit.SECONDS);
+    }
+
+    private String formatIsoUtc(long epochMs) {
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+        sdf.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+        return sdf.format(new Date(epochMs));
     }
 
     private void tickSendLocation() {
         try {
-            // 1. Tenta descarregar fila offline primeiro
+            acquireWakeLock();
+
+            // 1. Tenta descarregar fila offline primeiro (com horário real de captura)
             flushOfflineQueue();
 
             // 2. Busca última posição conhecida se listener ainda não atualizou
@@ -265,13 +282,13 @@ public class MagicGpsService extends Service {
 
             long now = System.currentTimeMillis();
             boolean mesmaPosicao = Math.abs(lat - lastSentLat) < 0.00005 && Math.abs(lng - lastSentLng) < 0.00005;
-            // Mesmo parado, envia heartbeat a cada 15s para o painel ficar sempre "ao vivo"
             if (mesmaPosicao && (now - lastSentTimestamp) < 15000L) {
                 return;
             }
 
-            boolean ok = postPointToApi(idEmpresa, idLote, numeroPedido, lat, lng, acc);
-            if (ok) {
+            String capturedIso = formatIsoUtc(now);
+            int status = postPointToApi(idEmpresa, idLote, numeroPedido, lat, lng, acc, capturedIso);
+            if (status == POST_OK) {
                 lastSentLat = lat;
                 lastSentLng = lng;
                 lastSentTimestamp = now;
@@ -279,9 +296,11 @@ public class MagicGpsService extends Service {
                 String hora = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date(now));
                 updateNotification("Rota #" + idLote + " • Último envio " + hora + " (" + totalEnviados + " pts)");
                 Log.d(TAG, "GPS enviado nativamente (" + totalEnviados + "): " + lat + ", " + lng);
-            } else {
-                enqueueOfflinePoint(idEmpresa, idLote, numeroPedido, lat, lng, acc);
+            } else if (status == POST_RETRY) {
+                enqueueOfflinePoint(idEmpresa, idLote, numeroPedido, lat, lng, acc, capturedIso);
                 updateNotification("Sem sinal — ponto salvo na fila offline");
+            } else {
+                updateNotification("Sessão expirada — abra o app e faça login novamente");
             }
         } catch (Exception e) {
             Log.e(TAG, "Erro no tickSendLocation: " + e.getMessage(), e);
@@ -305,7 +324,7 @@ public class MagicGpsService extends Service {
         return best;
     }
 
-    private boolean postPointToApi(String emp, String lote, String ped, double lat, double lng, double acc) {
+    private int postPointToApi(String emp, String lote, String ped, double lat, double lng, double acc, String dataRegistroIso) {
         HttpURLConnection conn = null;
         try {
             URL url = new URL(apiUrl + "/api/gps/gps-point?ngrok-skip-browser-warning=true");
@@ -327,6 +346,9 @@ public class MagicGpsService extends Service {
             body.put("Latitude", lat);
             body.put("Longitude", lng);
             body.put("Accuracy", Math.round(acc * 10.0) / 10.0);
+            if (dataRegistroIso != null && !dataRegistroIso.isEmpty()) {
+                body.put("DataRegistro", dataRegistroIso);
+            }
 
             byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {
@@ -335,16 +357,21 @@ public class MagicGpsService extends Service {
             }
 
             int code = conn.getResponseCode();
-            return code >= 200 && code < 300;
+            if (code >= 200 && code < 300) return POST_OK;
+            if (code >= 400 && code < 500) {
+                Log.w(TAG, "Ponto GPS rejeitado com HTTP " + code + " — descartando da fila.");
+                return POST_DROP_4XX;
+            }
+            return POST_RETRY;
         } catch (Exception e) {
             Log.w(TAG, "Falha HTTP ao enviar ponto GPS: " + e.getMessage());
-            return false;
+            return POST_RETRY;
         } finally {
             if (conn != null) conn.disconnect();
         }
     }
 
-    private synchronized void enqueueOfflinePoint(String emp, String lote, String ped, double lat, double lng, double acc) {
+    private synchronized void enqueueOfflinePoint(String emp, String lote, String ped, double lat, double lng, double acc, String dataRegistroIso) {
         try {
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
             JSONArray arr = new JSONArray(prefs.getString(KEY_QUEUE, "[]"));
@@ -355,9 +382,9 @@ public class MagicGpsService extends Service {
             obj.put("Latitude", lat);
             obj.put("Longitude", lng);
             obj.put("Accuracy", acc);
+            obj.put("DataRegistro", dataRegistroIso);
             arr.put(obj);
 
-            // Limita tamanho da fila offline
             if (arr.length() > MAX_QUEUE_SIZE) {
                 JSONArray trimmed = new JSONArray();
                 for (int i = arr.length() - MAX_QUEUE_SIZE; i < arr.length(); i++) {
@@ -380,22 +407,25 @@ public class MagicGpsService extends Service {
             if (arr.length() == 0) return;
 
             JSONArray remaining = new JSONArray();
-            boolean failed = false;
+            boolean failedNetwork = false;
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.getJSONObject(i);
-                if (!failed) {
-                    boolean ok = postPointToApi(
+                if (!failedNetwork) {
+                    int status = postPointToApi(
                             o.optString("IDEmpresa"),
                             o.optString("IDLote"),
                             o.optString("NumeroPedido"),
                             o.optDouble("Latitude"),
                             o.optDouble("Longitude"),
-                            o.optDouble("Accuracy", 0.0)
+                            o.optDouble("Accuracy", 0.0),
+                            o.optString("DataRegistro", "")
                     );
-                    if (ok) {
+                    if (status == POST_OK) {
                         totalEnviados++;
+                    } else if (status == POST_DROP_4XX) {
+                        // Descarta ponto 4xx para não travar os demais pontos da fila
                     } else {
-                        failed = true;
+                        failedNetwork = true;
                         remaining.put(o);
                     }
                 } else {

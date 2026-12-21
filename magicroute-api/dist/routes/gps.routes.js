@@ -31,6 +31,16 @@ router.post('/gps-point', async (req, res) => {
             res.status(400).json({ message: 'Latitude e Longitude inválidas' });
             return;
         }
+        const rawDataRegistro = req.body.DataRegistro || req.body.dataRegistro;
+        let dataRegistroValida = null;
+        if (rawDataRegistro) {
+            const parsedDate = new Date(String(rawDataRegistro));
+            const nowMs = Date.now();
+            // Aceita timestamps reais capturados offline (até 7 dias atrás e no máximo 10 min à frente por desvio de relógio)
+            if (!isNaN(parsedDate.getTime()) && parsedDate.getTime() >= nowMs - 7 * 24 * 3600 * 1000 && parsedDate.getTime() <= nowMs + 10 * 60 * 1000) {
+                dataRegistroValida = parsedDate;
+            }
+        }
         const pool = await (0, database_1.getPool)();
         const request = pool.request();
         request.input('idEmpresa', database_1.sql.Int, idEmpresa);
@@ -39,13 +49,25 @@ router.post('/gps-point', async (req, res) => {
         request.input('latitude', database_1.sql.Float, latitude);
         request.input('longitude', database_1.sql.Float, longitude);
         request.input('accuracy', database_1.sql.Float, isNaN(accuracy) ? 0 : accuracy);
-        await request.query(`
-      BEGIN TRANSACTION;
-      INSERT INTO startapp_magicroute..caminhos_gps (ID, IDEmpresa, IDLote, NumeroPedido, Latitude, Longitude, Accuracy)
-      SELECT ISNULL(MAX(ID), 0) + 1, @idEmpresa, @idLote, @numeroPedido, @latitude, @longitude, @accuracy
-      FROM startapp_magicroute..caminhos_gps WITH (UPDLOCK, HOLDLOCK);
-      COMMIT TRANSACTION;
-    `);
+        if (dataRegistroValida) {
+            request.input('dataRegistro', database_1.sql.DateTime, dataRegistroValida);
+            await request.query(`
+        BEGIN TRANSACTION;
+        INSERT INTO startapp_magicroute..caminhos_gps (ID, IDEmpresa, IDLote, NumeroPedido, Latitude, Longitude, Accuracy, DataRegistro)
+        SELECT ISNULL(MAX(ID), 0) + 1, @idEmpresa, @idLote, @numeroPedido, @latitude, @longitude, @accuracy, @dataRegistro
+        FROM startapp_magicroute..caminhos_gps WITH (UPDLOCK, HOLDLOCK);
+        COMMIT TRANSACTION;
+      `);
+        }
+        else {
+            await request.query(`
+        BEGIN TRANSACTION;
+        INSERT INTO startapp_magicroute..caminhos_gps (ID, IDEmpresa, IDLote, NumeroPedido, Latitude, Longitude, Accuracy)
+        SELECT ISNULL(MAX(ID), 0) + 1, @idEmpresa, @idLote, @numeroPedido, @latitude, @longitude, @accuracy
+        FROM startapp_magicroute..caminhos_gps WITH (UPDLOCK, HOLDLOCK);
+        COMMIT TRANSACTION;
+      `);
+        }
         res.json({ sucesso: true });
     }
     catch (error) {

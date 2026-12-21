@@ -2,6 +2,16 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.geocodeAddress = geocodeAddress;
 exports.getDirectionsETA = getDirectionsETA;
+async function fetchWithTimeout(url, init = {}, timeoutMs = 8000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, { ...init, signal: controller.signal });
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
 async function geocodeAddress(params) {
     const endereco = (params.endereco || '').trim();
     const bairro = (params.bairro || '').trim();
@@ -51,7 +61,7 @@ async function geocodeAddress(params) {
         for (const t of tentativas) {
             try {
                 const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(t.query)}&region=br&language=pt-BR&key=${apiKey}`;
-                const res = await fetch(url);
+                const res = await fetchWithTimeout(url, {}, 8000);
                 const data = (await res.json());
                 if (data.status === 'OK' && data.results && data.results.length > 0) {
                     const top = data.results[0];
@@ -87,7 +97,7 @@ async function geocodeAddress(params) {
         try {
             if (i > 0)
                 await new Promise((r) => setTimeout(r, 1100));
-            const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(t.query)}`, { headers: { 'User-Agent': 'MagicRouteAPI/1.0' } });
+            const res = await fetchWithTimeout(`https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(t.query)}`, { headers: { 'User-Agent': 'MagicRouteAPI/1.0' } }, 8000);
             const data = (await res.json());
             if (data && data[0]) {
                 const lat = parseFloat(data[0].lat);
@@ -120,7 +130,7 @@ async function getDirectionsETA(origin, destination, waypoints, optimize = false
         const waypointsFormatted = waypoints.map(w => `${w.lat},${w.lng}`).join('|');
         const waypointsParam = waypointsFormatted ? `${optimize ? 'optimize:true|' : ''}${waypointsFormatted}` : '';
         const url = `https://maps.googleapis.com/maps/api/directions/json?origin=${originStr}&destination=${destStr}${waypointsParam ? `&waypoints=${waypointsParam}` : ''}&key=${apiKey}`;
-        const res = await fetch(url);
+        const res = await fetchWithTimeout(url, {}, 15000);
         const data = await res.json();
         if (data.status !== 'OK') {
             console.error('Google Directions API Error:', data.status, data.error_message);

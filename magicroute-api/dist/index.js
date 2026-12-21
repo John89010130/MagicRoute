@@ -96,6 +96,7 @@ app.use((0, cors_1.default)({
         }
     },
     credentials: true,
+    maxAge: 86400, // Cache de preflight CORS por 24h (reduz rajadas de OPTIONS no polling)
 }));
 app.use(express_1.default.json({ limit: '10mb' }));
 app.use(express_1.default.urlencoded({ extended: true, limit: '10mb' }));
@@ -463,8 +464,8 @@ app.post('/AtualizaSequencia', async (req, res) => {
             }
             catch { }
         }
-        const updateOne = async (seqVal, item) => {
-            const r = pool.request()
+        const updateOne = async (reqFactory, seqVal, item) => {
+            const r = reqFactory()
                 .input('seqVal', database_1.sql.Int, seqVal)
                 .input('idEmp', database_1.sql.Int, idEmp)
                 .input('idLot', database_1.sql.Int, idLot);
@@ -479,15 +480,24 @@ app.post('/AtualizaSequencia', async (req, res) => {
             return true;
         };
         if (Array.isArray(Sequencias) && Sequencias.length > 0) {
-            for (const item of Sequencias) {
-                const seqNum = Number(item.Sequencia ?? item.sequencia);
-                if (!isNaN(seqNum)) {
-                    await updateOne(seqNum, item);
+            const transaction = pool.transaction();
+            await transaction.begin();
+            try {
+                for (const item of Sequencias) {
+                    const seqNum = Number(item.Sequencia ?? item.sequencia);
+                    if (!isNaN(seqNum)) {
+                        await updateOne(() => transaction.request(), seqNum, item);
+                    }
                 }
+                await transaction.commit();
+            }
+            catch (txErr) {
+                await transaction.rollback();
+                throw txErr;
             }
             return res.json({ sucesso: true, mensagem: 'Sequências do lote atualizadas em lote com sucesso.' });
         }
-        const ok = await updateOne(Number(Sequencia), { NrNotaFiscal, NumeroPedido, SequenciaOriginal });
+        const ok = await updateOne(() => pool.request(), Number(Sequencia), { NrNotaFiscal, NumeroPedido, SequenciaOriginal });
         if (!ok) {
             return res.status(400).json({ sucesso: false, mensagem: 'Identificador da entrega é obrigatório.' });
         }
@@ -1154,6 +1164,17 @@ app.post('/ExcluirUsuario', auth_1.requireAdmin, async (req, res) => {
     }
     try {
         const pool = await (0, database_1.getPool)();
+        const refRes = await pool.request()
+            .input('idEmpresa', database_1.sql.Int, idEmpresa)
+            .input('codigo', database_1.sql.Int, codigo)
+            .query(`SELECT COUNT(*) AS Qtd FROM startapp_magicroute..Lotes WHERE IDEmpresa = @idEmpresa AND CodigoMotorista = @codigo`);
+        const qtdRotas = Number(refRes.recordset[0]?.Qtd || 0);
+        if (qtdRotas > 0) {
+            return res.status(400).json({
+                sucesso: false,
+                erro: `Não é possível excluir este usuário pois existem ${qtdRotas} rota(s) vinculada(s). Altere a situação para "Inativo" em vez de excluir.`,
+            });
+        }
         await pool.request()
             .input('idEmpresa', database_1.sql.Int, idEmpresa)
             .input('codigo', database_1.sql.Int, codigo)
@@ -1282,6 +1303,21 @@ app.post('/ExcluirLocal', auth_1.requireAdmin, async (req, res) => {
     }
     try {
         const pool = await (0, database_1.getPool)();
+        const refRes = await pool.request()
+            .input('idEmpresa', database_1.sql.Int, idEmpresa)
+            .input('codigoLocal', database_1.sql.Int, codigoLocal)
+            .query(`
+        SELECT COUNT(*) AS Qtd
+        FROM startapp_magicroute..Lotes
+        WHERE IDEmpresa = @idEmpresa AND (CodigoLocalSaida = @codigoLocal OR CodigoLocalChegada = @codigoLocal)
+      `);
+        const qtdRotas = Number(refRes.recordset[0]?.Qtd || 0);
+        if (qtdRotas > 0) {
+            return res.status(400).json({
+                sucesso: false,
+                erro: `Não é possível excluir este local pois existem ${qtdRotas} rota(s) vinculada(s). Desmarque "Local ativo" em vez de excluir.`,
+            });
+        }
         await pool.request()
             .input('idEmpresa', database_1.sql.Int, idEmpresa)
             .input('codigoLocal', database_1.sql.Int, codigoLocal)
@@ -1410,6 +1446,17 @@ app.post('/ExcluirVeiculo', auth_1.requireAdmin, async (req, res) => {
     }
     try {
         const pool = await (0, database_1.getPool)();
+        const refRes = await pool.request()
+            .input('idEmpresa', database_1.sql.Int, idEmpresa)
+            .input('codigoVeiculo', database_1.sql.Int, codigoVeiculo)
+            .query(`SELECT COUNT(*) AS Qtd FROM startapp_magicroute..Lotes WHERE IDEmpresa = @idEmpresa AND CodigoVeiculo = @codigoVeiculo`);
+        const qtdRotas = Number(refRes.recordset[0]?.Qtd || 0);
+        if (qtdRotas > 0) {
+            return res.status(400).json({
+                sucesso: false,
+                erro: `Não é possível excluir este veículo pois existem ${qtdRotas} rota(s) vinculada(s) no histórico.`,
+            });
+        }
         await pool.request()
             .input('idEmpresa', database_1.sql.Int, idEmpresa)
             .input('codigoVeiculo', database_1.sql.Int, codigoVeiculo)

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import sql from 'mssql';
 import { getPool } from '../config/database';
@@ -1215,9 +1216,10 @@ router.post('/importar-rotas-excel', requireAdmin, async (req: Request, res: Res
         }
 
         let motoristaCadastrado = false;
+        let motoristaSenhaTemporaria: string | null = null;
         let veiculoCadastrado = false;
 
-        // Auto-cadastrar motorista se vier no Excel e ainda não existir na empresa
+        // Auto-cadastrar motorista se vier no Excel e ainda não existir na empresa (com senha temporária aleatória segura)
         if (codMotorista > 0 && nomeMotorista) {
           const checkMot = await transaction.request()
             .input('idEmp', sql.Int, idEmp)
@@ -1227,7 +1229,8 @@ router.post('/importar-rotas-excel', requireAdmin, async (req: Request, res: Res
               WHERE IDEmpresa = @idEmp AND Codigo = @codMot
             `);
           if (checkMot.recordset.length === 0) {
-            const senhaHash = await hashPassword(String(codMotorista));
+            const senhaTemp = String(crypto.randomInt(100000, 999999));
+            const senhaHash = await hashPassword(senhaTemp);
             await transaction.request()
               .input('idEmp', sql.Int, idEmp)
               .input('codMot', sql.Int, codMotorista)
@@ -1238,6 +1241,7 @@ router.post('/importar-rotas-excel', requireAdmin, async (req: Request, res: Res
                 VALUES (@idEmp, 'M', @codMot, @nome, 'Ativo', @senha)
               `);
             motoristaCadastrado = true;
+            motoristaSenhaTemporaria = senhaTemp;
           }
         }
 
@@ -1275,6 +1279,13 @@ router.post('/importar-rotas-excel', requireAdmin, async (req: Request, res: Res
           `);
 
         const loteJaExiste = checkLote.recordset.length > 0;
+        const loteEstavaConcluido =
+          loteJaExiste &&
+          String(checkLote.recordset[0]?.Situacao || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .trim()
+            .toLowerCase() === 'concluido';
 
         if (!loteJaExiste) {
           await transaction.request()
@@ -1551,7 +1562,13 @@ router.post('/importar-rotas-excel', requireAdmin, async (req: Request, res: Res
           entregasPreservadas,
           entregasRemovidas,
           motoristaCadastrado,
+          motoristaCodigo: motoristaCadastrado ? codMotorista : undefined,
+          motoristaNome: motoristaCadastrado ? nomeMotorista : undefined,
+          motoristaSenhaTemporaria: motoristaCadastrado ? motoristaSenhaTemporaria : undefined,
           veiculoCadastrado,
+          aviso: loteEstavaConcluido
+            ? `Atenção: Carga #${idLote} já estava marcada como Concluída. Entregas já finalizadas foram preservadas.`
+            : undefined,
         });
       }
 

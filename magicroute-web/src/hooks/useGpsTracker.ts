@@ -177,18 +177,27 @@ export function useGpsTracker() {
               ponto.numeroPedido,
               ponto.latitude,
               ponto.longitude,
-              ponto.accuracy
+              ponto.accuracy,
+              ponto.timestamp ? new Date(ponto.timestamp).toISOString() : undefined
             );
             enviado = true;
             pontosRestantes.shift();
             adicionarGpsLog(`[Fila] ✓ Enviado! Lat ${ponto.latitude}, Lng ${ponto.longitude} (${Date.now() - tStart}ms, tentativa ${retries + 1})`);
           } catch (err: any) {
+            const msg = String(err?.message || '');
+            // Erros 4xx (exceto falta de rede): descarta o ponto para não travar a fila
+            if (/Erro 4\d\d|Sessão|inválid|obrigatóri/i.test(msg)) {
+              adicionarGpsLog(`[Fila] ✗ Descartando ponto rejeitado (${msg}) para não travar fila.`);
+              pontosRestantes.shift();
+              enviado = true;
+              break;
+            }
             retries++;
             if (retries < 3) {
-              adicionarGpsLog(`[Fila] Tentativa ${retries} falhou: ${err.message}. Aguardando ${retries * 2}s...`);
+              adicionarGpsLog(`[Fila] Tentativa ${retries} falhou: ${msg}. Aguardando ${retries * 2}s...`);
               await new Promise(resolve => setTimeout(resolve, retries * 2000));
             } else {
-              adicionarGpsLog(`[Fila] ✗ Ponto falhou após 3 tentativas: ${err.message}. Suspendendo fila.`);
+              adicionarGpsLog(`[Fila] ✗ Ponto falhou após 3 tentativas: ${msg}. Suspendendo fila.`);
               break;
             }
           }

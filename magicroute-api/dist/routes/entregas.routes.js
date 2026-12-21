@@ -3,6 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+const crypto_1 = __importDefault(require("crypto"));
 const express_1 = require("express");
 const mssql_1 = __importDefault(require("mssql"));
 const database_1 = require("../config/database");
@@ -1129,8 +1130,9 @@ router.post('/importar-rotas-excel', auth_1.requireAdmin, async (req, res) => {
                     codLocalChegada = codLocalSaida;
                 }
                 let motoristaCadastrado = false;
+                let motoristaSenhaTemporaria = null;
                 let veiculoCadastrado = false;
-                // Auto-cadastrar motorista se vier no Excel e ainda não existir na empresa
+                // Auto-cadastrar motorista se vier no Excel e ainda não existir na empresa (com senha temporária aleatória segura)
                 if (codMotorista > 0 && nomeMotorista) {
                     const checkMot = await transaction.request()
                         .input('idEmp', mssql_1.default.Int, idEmp)
@@ -1140,7 +1142,8 @@ router.post('/importar-rotas-excel', auth_1.requireAdmin, async (req, res) => {
               WHERE IDEmpresa = @idEmp AND Codigo = @codMot
             `);
                     if (checkMot.recordset.length === 0) {
-                        const senhaHash = await (0, auth_1.hashPassword)(String(codMotorista));
+                        const senhaTemp = String(crypto_1.default.randomInt(100000, 999999));
+                        const senhaHash = await (0, auth_1.hashPassword)(senhaTemp);
                         await transaction.request()
                             .input('idEmp', mssql_1.default.Int, idEmp)
                             .input('codMot', mssql_1.default.Int, codMotorista)
@@ -1151,6 +1154,7 @@ router.post('/importar-rotas-excel', auth_1.requireAdmin, async (req, res) => {
                 VALUES (@idEmp, 'M', @codMot, @nome, 'Ativo', @senha)
               `);
                         motoristaCadastrado = true;
+                        motoristaSenhaTemporaria = senhaTemp;
                     }
                 }
                 // Auto-cadastrar veículo se vier no Excel e ainda não existir na empresa
@@ -1185,6 +1189,12 @@ router.post('/importar-rotas-excel', auth_1.requireAdmin, async (req, res) => {
             WHERE IDEmpresa = @idEmp AND IDLote = @idLote
           `);
                 const loteJaExiste = checkLote.recordset.length > 0;
+                const loteEstavaConcluido = loteJaExiste &&
+                    String(checkLote.recordset[0]?.Situacao || '')
+                        .normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '')
+                        .trim()
+                        .toLowerCase() === 'concluido';
                 if (!loteJaExiste) {
                     await transaction.request()
                         .input('idEmp', mssql_1.default.Int, idEmp)
@@ -1442,7 +1452,13 @@ router.post('/importar-rotas-excel', auth_1.requireAdmin, async (req, res) => {
                     entregasPreservadas,
                     entregasRemovidas,
                     motoristaCadastrado,
+                    motoristaCodigo: motoristaCadastrado ? codMotorista : undefined,
+                    motoristaNome: motoristaCadastrado ? nomeMotorista : undefined,
+                    motoristaSenhaTemporaria: motoristaCadastrado ? motoristaSenhaTemporaria : undefined,
                     veiculoCadastrado,
+                    aviso: loteEstavaConcluido
+                        ? `Atenção: Carga #${idLote} já estava marcada como Concluída. Entregas já finalizadas foram preservadas.`
+                        : undefined,
                 });
             }
             await transaction.commit();

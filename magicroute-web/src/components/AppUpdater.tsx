@@ -2,8 +2,8 @@ import { useState, useEffect } from 'react';
 import { Download, Sparkles, X, RefreshCw, CheckCircle2, ShieldCheck } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 
-export const CURRENT_APP_VERSION = '1.0.5';
-export const CURRENT_VERSION_CODE = 6;
+export const CURRENT_APP_VERSION = '1.0.6';
+export const CURRENT_VERSION_CODE = 7;
 
 interface UpdateInfo {
   version: string;

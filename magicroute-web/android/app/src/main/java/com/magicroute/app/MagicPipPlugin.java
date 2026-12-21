@@ -113,6 +113,7 @@ public class MagicPipPlugin extends Plugin {
 
                 ContextCompat.startForegroundService(act, svc);
                 act.setDeliveryActiveState(true);
+                requestBatteryOptimizationIfNeeded(act);
 
                 JSObject ret = new JSObject();
                 ret.put("started", true);
@@ -194,6 +195,14 @@ public class MagicPipPlugin extends Plugin {
         }
         if (!needed.isEmpty()) {
             ActivityCompat.requestPermissions(act, needed.toArray(new String[0]), 9001);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                ContextCompat.checkSelfPermission(act, Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            // Etapa 2 obrigatória no Android 10–16: só pede localização em segundo plano após a permissão principal
+            android.content.SharedPreferences prefs = act.getSharedPreferences("magicroute_bg_perm", android.content.Context.MODE_PRIVATE);
+            if (!prefs.getBoolean("asked_bg_once", false)) {
+                prefs.edit().putBoolean("asked_bg_once", true).apply();
+                ActivityCompat.requestPermissions(act, new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, 9002);
+            }
         }
     }
 

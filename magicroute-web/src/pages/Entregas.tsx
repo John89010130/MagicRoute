@@ -70,14 +70,81 @@ export default function Entregas() {
   // Estado de entrega ativa para widget flutuante e modo PiP nativo
   const [entregaEmTransporte, setEntregaEmTransporte] = useState<any>(null);
   const [isInPip, setIsInPip] = useState<boolean>(false);
+  const [offlineEventsCount, setOfflineEventsCount] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('magicroute_offline_events');
+      return saved ? (JSON.parse(saved) as any[]).length : 0;
+    } catch {
+      return 0;
+    }
+  });
+
+  const enfileirarEventoOffline = (ev: { codigoUsuario: string; codigoMotorista: string; tipoEvento: string; chave: string }) => {
+    try {
+      const saved = localStorage.getItem('magicroute_offline_events');
+      const fila: any[] = saved ? JSON.parse(saved) : [];
+      fila.push({ ...ev, criadoEm: new Date().toISOString() });
+      localStorage.setItem('magicroute_offline_events', JSON.stringify(fila));
+      setOfflineEventsCount(fila.length);
+    } catch {}
+  };
+
+  const sincronizarEventosOffline = async () => {
+    let fila: any[] = [];
+    try {
+      const saved = localStorage.getItem('magicroute_offline_events');
+      fila = saved ? JSON.parse(saved) : [];
+    } catch {
+      localStorage.removeItem('magicroute_offline_events');
+      setOfflineEventsCount(0);
+      return;
+    }
+    if (fila.length === 0) return;
+
+    const restantes: any[] = [];
+    let sincronizouAlgum = false;
+    for (let i = 0; i < fila.length; i++) {
+      const item = fila[i];
+      try {
+        await gravarEvento(item.codigoUsuario, item.codigoMotorista, item.tipoEvento, item.chave);
+        sincronizouAlgum = true;
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        // Descarta erros 4xx permanentes (ex: entrega já removida), mantém falhas de rede/5xx
+        if (!/Erro 4\d\d|não encontrada/i.test(msg)) {
+          restantes.push(...fila.slice(i));
+          break;
+        }
+      }
+    }
+    try {
+      localStorage.setItem('magicroute_offline_events', JSON.stringify(restantes));
+    } catch {}
+    setOfflineEventsCount(restantes.length);
+    if (sincronizouAlgum) {
+      fetchEntregas(true);
+    }
+  };
 
   useEffect(() => {
     const handlePipChange = (e: Event) => {
       const ev = e as CustomEvent;
       setIsInPip(Boolean(ev.detail?.isInPip));
     };
+    const handleOnlineOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        sincronizarEventosOffline();
+      }
+    };
+    sincronizarEventosOffline();
     window.addEventListener('pip-change', handlePipChange);
-    return () => window.removeEventListener('pip-change', handlePipChange);
+    window.addEventListener('online', sincronizarEventosOffline);
+    document.addEventListener('visibilitychange', handleOnlineOrVisible);
+    return () => {
+      window.removeEventListener('pip-change', handlePipChange);
+      window.removeEventListener('online', sincronizarEventosOffline);
+      document.removeEventListener('visibilitychange', handleOnlineOrVisible);
+    };
   }, []);
 
 
@@ -345,7 +412,7 @@ export default function Entregas() {
       if (res && res.sucesso) {
         setShowImportModal(false);
         alert(res.mensagem || 'Importação realizada com sucesso!');
-        window.location.reload();
+        fetchEntregas(true);
       } else {
         alert('Erro ao importar: ' + (res.erro || 'Desconhecido'));
       }
@@ -1006,7 +1073,7 @@ export default function Entregas() {
         `Alterou o motorista do lote para ${motNome}`
       );
       alert('Motorista alterado com sucesso!');
-      window.location.reload();
+      fetchEntregas(true);
     } catch (err: any) {
       alert('Erro ao alterar motorista: ' + err.message);
       if (entregas.length > 0) {
@@ -1225,12 +1292,18 @@ export default function Entregas() {
       }
     }));
 
-    // Gravar evento e abrir app de navegação
+    // Gravar evento (com fila offline se sem sinal) e abrir app de navegação
     const chave = `${entrega.IDEmpresa || user.idEmpresa}${idLote}${entrega.NumeroPedido}`;
     gravarEvento(user.codigo, user.codigo, 'InicioEntrega', chave)
       .then(() => fetchEntregas(true))
       .catch((err) => {
-        console.error('Aviso: falha ao gravar início de entrega (possível offline):', err);
+        console.error('Aviso: falha ao gravar início de entrega (salvo na fila offline):', err);
+        enfileirarEventoOffline({
+          codigoUsuario: user.codigo,
+          codigoMotorista: user.codigo,
+          tipoEvento: 'InicioEntrega',
+          chave,
+        });
       })
       .finally(() => {
         if (app !== 'none') {
@@ -1364,8 +1437,21 @@ export default function Entregas() {
 
       await fetchEntregas(true);
     } catch (err) {
-      console.error('Erro ao finalizar entrega:', err);
-      alert('Sem conexão com o servidor! A entrega NÃO foi finalizada. O rastreamento continua ativo — tente novamente assim que o sinal voltar.');
+      console.error('Erro ao finalizar entrega (enfileirando offline):', err);
+      enfileirarEventoOffline({
+        codigoUsuario: user.codigo,
+        codigoMotorista: user.codigo,
+        tipoEvento: 'FimEntrega',
+        chave,
+      });
+      window.dispatchEvent(new CustomEvent('parar-gps'));
+      setEntregaEmTransporte(null);
+      setEntregas(prev => prev.map(ent =>
+        String(ent.NumeroPedido) === String(entrega.NumeroPedido)
+          ? { ...ent, StatusEntrega: 'Entregue', SITUACAOENTREGA: 'Entregue' }
+          : ent
+      ));
+      alert('Sem sinal de internet agora. A baixa foi salva na fila offline e será enviada automaticamente assim que a conexão voltar.');
     }
   };
 
@@ -2580,10 +2666,7 @@ export default function Entregas() {
         borderBottomRightRadius: '24px',
       }}>
         <button 
-          onClick={() => {
-            window.location.hash = '#/inicio';
-            window.location.reload();
-          }}
+          onClick={() => navigate('/inicio')}
           style={{ background: 'none', border: 'none', color: '#ffffff', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
         >
           <ArrowLeft size={24} />
@@ -2612,8 +2695,33 @@ export default function Entregas() {
         </div>
       </div>
 
+      {/* Banner de eventos aguardando sincronização offline */}
+      {offlineEventsCount > 0 && (
+        <div style={{
+          background: '#fffbeb',
+          borderBottom: '1px solid #fde68a',
+          color: '#92400e',
+          padding: '8px 16px',
+          fontSize: '0.78rem',
+          fontWeight: 600,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '8px',
+        }}>
+          <span>📡 {offlineEventsCount} evento(s) salvo(s) offline aguardando sinal.</span>
+          <button
+            type="button"
+            onClick={() => sincronizarEventosOffline()}
+            style={{ background: '#f59e0b', color: '#fff', border: 'none', borderRadius: '6px', padding: '4px 10px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}
+          >
+            Sincronizar
+          </button>
+        </div>
+      )}
+
       {/* Lista de Entregas */}
-      <div style={{ flex: 1, padding: '20px 16px', overflowY: 'auto', paddingBottom: '90px' }}>
+      <div style={{ flex: 1, padding: '20px 16px', overflowY: 'auto', paddingBottom: entregaEmTransporte ? '170px' : '96px' }}>
         {loading ? (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '200px', gap: '12px' }}>
             <div className="spinner" style={{ borderColor: '#eaeaea', borderTopColor: '#8c2cf5' }} />
@@ -2636,10 +2744,10 @@ export default function Entregas() {
               return (
                 <div
                   key={index}
-                  draggable={!isEntregue}
-                  onDragStart={(e) => handleDragStart(e, index)}
-                  onDragOver={(e) => handleDragOver(e, index)}
-                  onDragEnd={handleDragEnd}
+                  draggable={!isEntregue && (isAdm || permiteRoteirizar)}
+                  onDragStart={(e) => { if (isAdm || permiteRoteirizar) handleDragStart(e, index); }}
+                  onDragOver={(e) => { if (isAdm || permiteRoteirizar) handleDragOver(e, index); }}
+                  onDragEnd={(e) => { if (isAdm || permiteRoteirizar) handleDragEnd(e); }}
                   style={{
                     background: isEntregue ? '#f8f9fa' : '#ffffff',
                     opacity: isEntregue ? 0.65 : 1,
@@ -2650,7 +2758,7 @@ export default function Entregas() {
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
-                    cursor: isEntregue ? 'default' : 'grab',
+                    cursor: !isEntregue && (isAdm || permiteRoteirizar) ? 'grab' : 'default',
                     userSelect: 'none',
                     transition: 'all 0.2s ease',
                   }}
@@ -3025,8 +3133,7 @@ export default function Entregas() {
             <button
               onClick={() => {
                 setShowCelebration(false);
-                window.location.hash = '#/inicio';
-                window.location.reload();
+                navigate('/inicio');
               }}
               style={{
                 width: '100%',
@@ -3080,9 +3187,22 @@ export default function Entregas() {
 
       {/* ── Modal de Seleção de Navegador (Popup Discreto Fundo Branco) ─────── */}
       {showNavModal && navModalEntrega && (() => {
+        const fecharNavModal = () => {
+          setShowNavModal(false);
+          if (navModalAudio) {
+            try {
+              navModalAudio.pause();
+              navModalAudio.currentTime = 0;
+              if ((window as any)._gpsSilentAudio === navModalAudio) {
+                (window as any)._gpsSilentAudio = null;
+              }
+            } catch {}
+            setNavModalAudio(null);
+          }
+        };
         return (
           <div
-            onClick={() => setShowNavModal(false)}
+            onClick={fecharNavModal}
             style={{
               position: 'fixed', inset: 0,
               background: 'rgba(0, 0, 0, 0.4)',
@@ -3177,7 +3297,7 @@ export default function Entregas() {
                 {/* Cancelar */}
                 <button
                   id="btn-nav-cancel"
-                  onClick={() => setShowNavModal(false)}
+                  onClick={fecharNavModal}
                   style={{
                     background: 'transparent',
                     border: 'none',
@@ -3204,7 +3324,7 @@ export default function Entregas() {
           id="floating-transport-widget"
           style={{
             position: 'fixed',
-            bottom: '20px',
+            bottom: (isAdm || permiteRoteirizar) ? '92px' : '20px',
             left: '50%',
             transform: 'translateX(-50%)',
             zIndex: 8000,
