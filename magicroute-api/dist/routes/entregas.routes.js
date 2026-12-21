@@ -241,17 +241,19 @@ router.post('/roteirizar', async (req, res) => {
                 // ══════════════════════════════════════════════════════════
                 // FALLBACK: Roteirização Inteligente com Janelas de Tempo
                 // ══════════════════════════════════════════════════════════
-                // Buscar entregas com campos de janela de tempo
+                // Buscar entregas com campos de janela de tempo e locais de saída/chegada
                 const queryGet = `SELECT le.IDEmpresa, le.IDLote, le.NrNotaFiscal, le.NumeroPedido, le.SequenciaOriginal,
                             le.LatitudeEntrega, le.LongitudeEntrega, 
                             le.DataEntrega, le.DataEntregaExigida, le.HoraEntregaExigida,
                             le.HoraRecebimentoInicio1, le.HoraRecebimentoFim1,
                             le.HoraRecebimentoInicio2, le.HoraRecebimentoFim2,
                             le.StatusEntrega,
-                            loc.Latitude as LatOrigemSaida, loc.Longitude as LngOrigemSaida
+                            loc.Latitude as LatOrigemSaida, loc.Longitude as LngOrigemSaida,
+                            locCheg.Latitude as LatDestinoChegada, locCheg.Longitude as LngDestinoChegada
                           FROM startapp_magicroute..LotesEntregas le
                           INNER JOIN startapp_magicroute..Lotes l ON l.IDLote = le.IDLote AND l.IDEmpresa = le.IDEmpresa
                           LEFT JOIN startapp_magicroute..Locais loc ON loc.CodigoLocal = l.CodigoLocalSaida AND loc.IDEmpresa = l.IDEmpresa
+                          LEFT JOIN startapp_magicroute..Locais locCheg ON locCheg.CodigoLocal = l.CodigoLocalChegada AND locCheg.IDEmpresa = l.IDEmpresa
                           WHERE le.IDEmpresa = ${Number(IDEmpresa)} AND le.IDLote = ${Number(IDLote)}`;
                 const entregas = await (0, database_1.executeQuery)(queryGet);
                 if (entregas.length === 0) {
@@ -272,18 +274,20 @@ router.post('/roteirizar', async (req, res) => {
                     else if (configResult[0].TempoAtendimentoPadrao !== null)
                         tempoAtendimentoMin = configResult[0].TempoAtendimentoPadrao;
                 }
-                // Coordenadas do local de saída
-                const origemLat = parseFloat(entregas[0].LatOrigemSaida || '0');
-                const origemLng = parseFloat(entregas[0].LngOrigemSaida || '0');
-                // Filtrar entregas já concluídas (manter posição, não reordenar)
-                const entregasConcluidas = entregas.filter((e) => {
-                    const status = (e.StatusEntrega || '').toLowerCase();
-                    return status.includes('entregue') || status.includes('concluido') || status.includes('finalizada');
-                });
-                const entregasPendentes = entregas.filter((e) => {
-                    const status = (e.StatusEntrega || '').toLowerCase();
-                    return !(status.includes('entregue') || status.includes('concluido') || status.includes('finalizada'));
-                });
+                // Coordenadas do local de saída e retorno
+                let origemLat = parseFloat(entregas[0].LatOrigemSaida || '0');
+                let origemLng = parseFloat(entregas[0].LngOrigemSaida || '0');
+                let destinoLat = parseFloat(entregas[0].LatDestinoChegada || '0');
+                let destinoLng = parseFloat(entregas[0].LngDestinoChegada || '0');
+                const isStatusConcluido = (rawStatus) => {
+                    const s = String(rawStatus || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+                    if (!s || s.includes('nao entregue') || s.includes('nao realizado') || s.includes('pendente'))
+                        return false;
+                    return s === 'entregue' || s.includes('concluido') || s.includes('finalizada') || s.includes('entrega realizada');
+                };
+                // Filtrar entregas já concluídas (manter posição, não reordenar; "Nao Entregue" segue pendente!)
+                const entregasConcluidas = entregas.filter((e) => isStatusConcluido(e.StatusEntrega));
+                const entregasPendentes = entregas.filter((e) => !isStatusConcluido(e.StatusEntrega));
                 if (Number(OtimizarRota) === 0) {
                     mensagemSucesso = 'Recálculo de ETAs mantendo a ordem manual.';
                 }
@@ -344,10 +348,25 @@ router.post('/roteirizar', async (req, res) => {
                             gruposMap.get(key).push(p);
                         }
                         const representantes = Array.from(gruposMap.values()).map(g => g[0]);
+                        // Fallback seguro se o Local de Saída não tiver GPS (evita enviar 0,0 — Oceano Atlântico)
+                        if ((isNaN(origemLat) || isNaN(origemLng) || (origemLat === 0 && origemLng === 0)) && representantes.length > 0) {
+                            origemLat = representantes[0].lat;
+                            origemLng = representantes[0].lng;
+                        }
+                        if (isNaN(destinoLat) || isNaN(destinoLng) || (destinoLat === 0 && destinoLng === 0)) {
+                            destinoLat = origemLat;
+                            destinoLng = origemLng;
+                        }
                         const origin = { lat: origemLat, lng: origemLng };
-                        const destination = { lat: origemLat, lng: origemLng };
-                        // Google Directions API TSP aceita no máximo 25 waypoints
-                        if (representantes.length <= 25) {
+                        const destination = { lat: destinoLat, lng: destinoLng };
+                        const temJanelaHorario = representantes.some((p) => Boolean(String(p.HoraRecebimentoInicio1 || '').trim()) ||
+                            Boolean(String(p.HoraRecebimentoFim1 || '').trim()) ||
+                            Boolean(String(p.HoraRecebimentoInicio2 || '').trim()) ||
+                            Boolean(String(p.HoraRecebimentoFim2 || '').trim()) ||
+                            Boolean(String(p.HoraEntregaExigida || '').trim()));
+                        // Google Directions API TSP aceita no máximo 25 waypoints e NÃO respeita janelas de recebimento;
+                        // quando há janelas cadastradas, usamos o otimizador com janelas diretamente!
+                        if (representantes.length <= 25 && !temJanelaHorario) {
                             const waypoints = representantes.map(p => ({ lat: p.lat, lng: p.lng }));
                             try {
                                 const resGoogleTSP = await (0, google_service_1.getDirectionsETA)(origin, destination, waypoints, true);
@@ -363,6 +382,9 @@ router.post('/roteirizar', async (req, res) => {
                             catch (gErr) {
                                 console.warn('[GOOGLE MAPS TSP] Erro ao chamar Google TSP, executando fallback local:', gErr.message);
                             }
+                        }
+                        else if (temJanelaHorario) {
+                            console.log(`[ROTEIRIZAÇÃO] Lote possui janelas de recebimento/horário exigido. Usando otimizador com janelas de tempo.`);
                         }
                         else {
                             console.log(`[ROTEIRIZAÇÃO] Lote com ${representantes.length} paradas únicas (> 25 limite Google TSP). Usando otimizador 2-Opt com janelas e velocidade rodoviária.`);

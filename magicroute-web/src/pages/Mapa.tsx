@@ -4,6 +4,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { buscarEntregasPorLote, buscarPontosGPS } from '../services/api';
 import { Map as MapIcon, Loader2, List, ExternalLink, ArrowLeft, Truck } from 'lucide-react';
 import { GoogleMap, useJsApiLoader, MarkerF, InfoWindowF, PolylineF } from '@react-google-maps/api';
+import { isStatusEntregue, isStatusNaoEntregue, isStatusEmTransporte } from '../utils/statusEntrega';
 
 const libraries: ("places" | "geometry" | "drawing" | "visualization")[] = ['places'];
 
@@ -53,8 +54,8 @@ export default function Mapa() {
       const result = await buscarEntregasPorLote(user.idEmpresa, isAdm ? '' : user.codigo, idLote);
       setEntregas(result || []);
       
-      // Buscar histórico de GPS do motorista para o lote
-      const points = await buscarPontosGPS(idLote);
+      // Buscar histórico de GPS do motorista isolado por empresa (multi-tenant)
+      const points = await buscarPontosGPS(idLote, user.idEmpresa);
       setGpsPoints(points || []);
     } catch (err) {
       console.error('Erro ao buscar entregas/GPS:', err);
@@ -315,7 +316,7 @@ export default function Mapa() {
     if (typeof dateVal === 'number') return dateVal;
     let str = String(dateVal).trim();
     if (str.includes(' ') && !str.includes('T')) str = str.replace(' ', 'T');
-    if (!str.endsWith('Z') && !str.includes('+') && !str.includes('-')) str = str + 'Z';
+    // Não forçar 'Z' em timestamps ISO locais (SQL GETDATE() sem offset) para evitar deslocamento de 180min (UTC-3)
     const t = new Date(str).getTime();
     return isNaN(t) ? 0 : t;
   };
@@ -357,10 +358,6 @@ export default function Mapa() {
       if (str.includes(' ') && !str.includes('T')) {
         str = str.replace(' ', 'T');
       }
-      if (!str.endsWith('Z') && !str.includes('+') && !str.includes('-')) {
-        str = str + 'Z';
-      }
-      
       const date = new Date(str);
       if (isNaN(date.getTime())) return 'N/A';
       
@@ -826,7 +823,7 @@ export default function Mapa() {
     );
   };
 
-  const isMotorista = user?.tipoPessoa === 'Motorista';
+  const isMotorista = user?.tipoPessoaAtivo === 'Motorista';
 
   if (loading) {
     return (
@@ -896,19 +893,32 @@ export default function Mapa() {
     );
   }
 
-  // RENDERIZAÇÃO PARA ADMIN / DESKTOP
+  // RENDERIZAÇÃO PARA ADMIN / DESKTOP (altura travada na viewport com scroll só na lista lateral)
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', fontFamily: 'sans-serif' }}>
+    <div style={{
+      display: 'flex',
+      flexDirection: 'column',
+      height: 'calc(100vh - 115px)',
+      minHeight: '540px',
+      width: '100%',
+      maxWidth: '100%',
+      overflow: 'hidden',
+      borderRadius: '14px',
+      border: '1px solid #e2e8f0',
+      background: '#ffffff',
+      fontFamily: 'sans-serif',
+      boxSizing: 'border-box',
+    }}>
       {/* Top Header */}
-      <div style={{ padding: '20px 24px', background: '#ffffff', borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div style={{ padding: '16px 20px', background: '#ffffff', borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0, flexWrap: 'wrap', gap: '12px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
           <button onClick={() => navigate(`/entregas?idLote=${idLote}`)} style={{ background: '#f1f5f9', border: 'none', borderRadius: '10px', padding: '8px', color: '#475569', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'all 0.2s' }}>
             <ArrowLeft size={18} />
           </button>
           <div>
-            <h1 style={{ margin: 0, fontSize: '1.4rem', fontWeight: 800, color: '#0f172a' }}>Painel de Roteamento ao Vivo</h1>
+            <h1 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 800, color: '#0f172a' }}>Painel de Roteamento ao Vivo</h1>
             <p style={{ margin: '2px 0 0', fontSize: '0.8rem', color: '#64748b' }}>
-              Lote #{idLote} • {entregas.length} paradas • {entregas.filter(ent => String(ent.StatusEntrega || ent.STATUSENTREGA || '').toLowerCase().includes('entregue') && !String(ent.StatusEntrega || ent.STATUSENTREGA || '').toLowerCase().includes('não')).length}/{entregas.length} concluídas
+              Lote #{idLote} • {entregas.length} paradas • {entregas.filter(ent => isStatusEntregue(ent.StatusEntrega || ent.STATUSENTREGA)).length}/{entregas.length} concluídas
             </p>
           </div>
         </div>
@@ -940,15 +950,17 @@ export default function Mapa() {
       </div>
 
       {/* Main Content Side-by-Side */}
-      <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+      <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
         {/* Left Sidebar: Paradas e Legendas */}
         <div style={{
-          width: '360px',
+          width: '330px',
+          flexShrink: 0,
           background: '#ffffff',
           borderRight: '1px solid #e2e8f0',
           display: 'flex',
           flexDirection: 'column',
-          overflowY: 'auto'
+          overflowY: 'auto',
+          height: '100%'
         }}>
           <div style={{ padding: '16px', borderBottom: '1px solid #f1f5f9', background: '#f8fafc' }}>
             <h3 style={{ margin: 0, fontSize: '0.9rem', fontWeight: 700, color: '#334155', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
@@ -1042,13 +1054,15 @@ export default function Mapa() {
                       padding: '2px 6px',
                       borderRadius: '4px',
                       background: 
-                        String(ent.StatusEntrega || '').toLowerCase().includes('entregue') ? '#dcfce7' : 
-                        String(ent.StatusEntrega || '').toLowerCase().includes('transporte') ? '#dbeafe' : '#fef3c7',
+                        isStatusNaoEntregue(ent.StatusEntrega) ? '#fee2e2' :
+                        isStatusEntregue(ent.StatusEntrega) ? '#dcfce7' : 
+                        isStatusEmTransporte(ent.StatusEntrega) ? '#dbeafe' : '#fef3c7',
                       color: 
-                        String(ent.StatusEntrega || '').toLowerCase().includes('entregue') ? '#15803d' : 
-                        String(ent.StatusEntrega || '').toLowerCase().includes('transporte') ? '#1d4ed8' : '#b45309'
+                        isStatusNaoEntregue(ent.StatusEntrega) ? '#b91c1c' :
+                        isStatusEntregue(ent.StatusEntrega) ? '#15803d' : 
+                        isStatusEmTransporte(ent.StatusEntrega) ? '#1d4ed8' : '#b45309'
                     }}>
-                      {ent.StatusEntrega || 'Pendente'}
+                      {isStatusNaoEntregue(ent.StatusEntrega) ? 'Não Entregue' : (ent.StatusEntrega || 'Pendente')}
                     </span>
                   </div>
 

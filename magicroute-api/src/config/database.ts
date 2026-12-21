@@ -1,11 +1,12 @@
 import sql from 'mssql';
 
 // Configuração flexível do SQL Server (Ambiente Dev & Produção VPS)
+// IMPORTANTE: credenciais devem vir exclusivamente do arquivo .env / variáveis de ambiente
 const sqlConfig: sql.config = {
-  user: process.env.DB_USER || 'sa',
-  password: process.env.DB_PASSWORD || 'tid@125632',
+  user: process.env.DB_USER || '',
+  password: process.env.DB_PASSWORD || '',
   server: process.env.DB_SERVER || 'localhost',
-  database: process.env.DB_NAME || 'startapp_magicroute',
+  database: process.env.DB_NAME || process.env.DB_DATABASE || 'startapp_magicroute',
   port: process.env.DB_PORT ? parseInt(process.env.DB_PORT, 10) : undefined,
   options: {
     ...(process.env.DB_INSTANCE ? { instanceName: process.env.DB_INSTANCE } : (!process.env.DB_SERVER || process.env.DB_SERVER === 'localhost' ? { instanceName: 'TIDSCI_2022' } : {})),
@@ -22,10 +23,15 @@ const sqlConfig: sql.config = {
 let pool: sql.ConnectionPool | null = null;
 
 export async function getPool(): Promise<sql.ConnectionPool> {
-  if (!pool) {
-    pool = await sql.connect(sqlConfig);
-    console.log('✅ Conectado ao SQL Server (TIDSCI_2022)');
+  if (pool && pool.connected) {
+    return pool;
   }
+  pool = await sql.connect(sqlConfig);
+  pool.on('error', (err) => {
+    console.error('[SQL Pool Error]', err.message);
+    pool = null;
+  });
+  console.log('✅ Conectado ao SQL Server');
   return pool;
 }
 

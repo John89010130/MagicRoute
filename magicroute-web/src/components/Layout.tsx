@@ -1,16 +1,11 @@
-import { NavLink, useNavigate } from 'react-router-dom';
+import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import {
   LayoutDashboard,
   Truck,
-  Map,
   Route as RouteIcon,
   LogOut,
-  Package,
   Bell,
-  Search,
-  Compass,
-  CreditCard,
   Sun,
   Moon,
   MapPin,
@@ -22,8 +17,9 @@ import {
 import React, { useState, useEffect } from 'react';
 import { buscarLogs, marcarLogsLidos } from '../services/api';
 import { useGpsTracker } from '../hooks/useGpsTracker';
+import { getIniciais } from '../utils/statusEntrega';
 
-export default function Layout({ children }: { children: React.ReactNode }) {
+export default function Layout({ children }: { children?: React.ReactNode }) {
   useGpsTracker();
   const { user, logout, updateUser } = useAuth();
   const navigate = useNavigate();
@@ -72,6 +68,12 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   };
 
   const handleLogout = () => {
+    try {
+      localStorage.removeItem('gps_tracking_active');
+      window.dispatchEvent(new CustomEvent('parar-gps'));
+    } catch {
+      // ignora erro de storage
+    }
     logout();
     navigate('/');
   };
@@ -100,61 +102,70 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         boxShadow: '0 0 20px rgba(0,0,0,0.05)',
         position: 'relative',
       }}>
-        {/* Botão de Alternar Perfil no topo esquerdo (A/M) */}
-        {canSwitch && (
-          <button 
-            onClick={handleTogglePerfil}
+        {/* Barra superior limpa para evitar sobreposição com Voltar/Atualizar/Badge das telas filhas */}
+        <div style={{
+          background: '#7c22e8',
+          padding: 'calc(8px + env(safe-area-inset-top, 0px)) 16px 8px 16px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '8px',
+          zIndex: 90,
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {canSwitch ? (
+              <button
+                onClick={handleTogglePerfil}
+                style={{
+                  background: 'rgba(255,255,255,0.18)',
+                  border: '1px solid rgba(255,255,255,0.35)',
+                  borderRadius: '20px',
+                  padding: '5px 12px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  color: 'white',
+                  cursor: 'pointer',
+                  fontSize: '0.74rem',
+                  fontWeight: 700,
+                }}
+                title="Alternar para Admin"
+              >
+                Painel Admin
+              </button>
+            ) : (
+              <span style={{ color: 'rgba(255,255,255,0.9)', fontSize: '0.78rem', fontWeight: 700 }}>
+                Magic Route
+              </span>
+            )}
+          </div>
+
+          <button
+            onClick={handleLogout}
             style={{
-              position: 'absolute',
-              top: 'calc(20px + env(safe-area-inset-top, 0px))',
-              left: '16px',
-              background: '#8c2cf5',
+              background: 'rgba(255,255,255,0.18)',
               border: 'none',
               borderRadius: '20px',
-              padding: '6px 14px',
+              padding: '5px 12px',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
+              gap: '6px',
               color: 'white',
               cursor: 'pointer',
-              zIndex: 90,
-              fontSize: '0.75rem',
-              fontWeight: 700,
-              boxShadow: '0 4px 10px rgba(140, 44, 245, 0.3)'
+              fontSize: '0.74rem',
+              fontWeight: 600,
             }}
-            title="Alternar para Admin"
+            title="Sair da conta"
           >
-            Painel Admin
+            <LogOut size={14} />
+            Sair
           </button>
-        )}
-
-        {/* Botão de Logout Rápido no topo */}
-        <button 
-          onClick={handleLogout}
-          style={{
-            position: 'absolute',
-            top: 'calc(20px + env(safe-area-inset-top, 0px))',
-            right: '16px',
-            background: 'rgba(255,255,255,0.2)',
-            border: 'none',
-            borderRadius: '50%',
-            width: '32px',
-            height: '32px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: 'white',
-            cursor: 'pointer',
-            zIndex: 90,
-          }}
-          title="Sair"
-        >
-          <LogOut size={16} />
-        </button>
+        </div>
 
         {/* Conteúdo Principal do Mobile */}
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-          {children}
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+          {children ?? <Outlet />}
         </div>
       </div>
     );
@@ -200,7 +211,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         {/* Links de Navegação */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
           <p style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-tertiary)', padding: '0 16px', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '8px' }}>
-            Platform Navigation
+            Navegação
           </p>
 
           <NavLink to="/dashboard" className={({ isActive }) => `nav-link-adm ${isActive ? 'active' : ''}`}>
@@ -229,7 +240,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           </NavLink>
 
           <p style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-tertiary)', padding: '0 16px', textTransform: 'uppercase', letterSpacing: '0.05em', marginTop: '16px', marginBottom: '8px' }}>
-            Settings
+            Sistema
           </p>
 
           <NavLink to="/configuracoes" className={({ isActive }) => `nav-link-adm ${isActive ? 'active' : ''}`}>
@@ -243,22 +254,12 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             style={{ border: 'none', background: 'none', cursor: 'pointer', width: '100%', textAlign: 'left' }}
           >
             <Bell size={18} />
-            Notifications
+            Notificações
             {notifications.length > 0 && (
               <span style={{ marginLeft: 'auto', background: '#e63946', color: 'white', fontSize: '0.75rem', padding: '2px 8px', borderRadius: '10px', fontWeight: 600 }}>
                 {notifications.length}
               </span>
             )}
-          </button>
-
-          <button className="nav-link-adm" style={{ border: 'none', background: 'none', cursor: 'pointer', width: '100%', textAlign: 'left' }}>
-            <CreditCard size={18} />
-            Billing
-          </button>
-
-          <button className="nav-link-adm" style={{ border: 'none', background: 'none', cursor: 'pointer', width: '100%', textAlign: 'left' }}>
-            <Compass size={18} />
-            Explore
           </button>
         </div>
 
@@ -351,39 +352,47 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       </aside>
 
       {/* Main Content Pane */}
-      <div style={{ flex: 1, marginLeft: '260px', padding: '32px 40px', minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
+      <div style={{ flex: 1, minWidth: 0, marginLeft: '260px', padding: '24px 32px', minHeight: '100vh', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' }}>
         {/* Cabeçalho Superior */}
         <header style={{
           display: 'flex',
           justifyContent: 'flex-end',
           alignItems: 'center',
-          marginBottom: '24px',
+          marginBottom: '20px',
         }}>
-          {/* Profile Badge */}
+          {/* Profile Badge real do usuário autenticado */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
             <div style={{ textAlign: 'right' }}>
-              <p style={{ fontSize: '0.9rem', fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>John E.</p>
-              <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', margin: 0 }}>admin@gmail.com</p>
+              <p style={{ fontSize: '0.9rem', fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>
+                {user?.nomeUsuario || 'Usuário'}
+              </p>
+              <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', margin: 0 }}>
+                {user?.tipoPessoaAtivo === 'Administrador' ? 'Administrador' : 'Operação'}
+                {user?.codigo ? ` • Cód. ${user.codigo}` : ''}
+              </p>
             </div>
             <div style={{
               width: '40px',
               height: '40px',
               borderRadius: '50%',
-              background: '#e9ecef',
-              overflow: 'hidden',
+              background: 'linear-gradient(135deg, #8c2cf5 0%, #6d28d9 100%)',
+              color: '#ffffff',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontWeight: 700,
+              fontSize: '0.88rem',
+              letterSpacing: '0.02em',
+              boxShadow: '0 2px 8px rgba(140, 44, 245, 0.25)',
             }}>
-              <img 
-                src="https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=100" 
-                alt="Profile" 
-                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-              />
+              {getIniciais(user?.nomeUsuario)}
             </div>
           </div>
         </header>
 
-        {/* Children Render */}
-        <div style={{ flex: 1 }}>
-          {children}
+        {/* Children / Outlet Render */}
+        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+          {children ?? <Outlet />}
         </div>
       </div>
 

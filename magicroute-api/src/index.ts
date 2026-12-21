@@ -16,8 +16,20 @@ const PORT = process.env.PORT || 3001;
 // ==========================================
 // Middlewares globais
 // ==========================================
+const allowedOrigins = (process.env.CORS_ORIGINS || 'https://magicroute.startapp.net.br,http://localhost:5173,http://localhost:3000,http://localhost:4173,capacitor://localhost,https://localhost')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
 app.use(cors({
-  origin: true,
+  origin: (origin, callback) => {
+    // Permite apps nativos / curl (sem Origin) e origens autorizadas ou localhost dev
+    if (!origin || allowedOrigins.includes(origin) || /^http:\/\/localhost(:\d+)?$/.test(origin) || /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error(`Origem não autorizada pelo CORS: ${origin}`));
+    }
+  },
   credentials: true
 }));
 app.use(express.json({ limit: '10mb' }));
@@ -107,7 +119,12 @@ app.get('/BuscaUsuario', async (req, res) => {
   if (!requireParam(senha, 'Senha', res)) return;
 
   await execAndRespond(
-    `SELECT * FROM startapp_magicroute..Usuarios WHERE idempresa = '${idEmpresa}' AND tipopessoa IN ('${tipoPessoa}', 'A/M') AND codigo = '${codigo}' AND senha = '${senha}'`,
+    `SELECT * FROM startapp_magicroute..Usuarios
+     WHERE idempresa = '${idEmpresa}'
+       AND tipopessoa IN ('${tipoPessoa}', 'A/M')
+       AND codigo = '${codigo}'
+       AND senha = '${senha}'
+       AND (Situacao IS NULL OR UPPER(LTRIM(RTRIM(Situacao))) = 'ATIVO')`,
     res
   );
 });
@@ -758,6 +775,28 @@ app.post('/EditarEntrega', async (req, res) => {
       return res.status(400).json({ sucesso: false, erro: 'Identificador da entrega inválido.' });
     }
     
+    // Verifica se o endereço foi alterado para invalidar coordenadas antigas (evitando pino desatualizado no mapa)
+    let enderecoMudou = false;
+    try {
+      const atualRes = await pool.request().query(`
+        SELECT TOP 1 EnderecoEntrega, Bairro, Cidade, CEP, UFEntrega
+        FROM startapp_magicroute..LotesEntregas
+        WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND ${matchField}
+      `);
+      if (atualRes.recordset.length > 0) {
+        const cur = atualRes.recordset[0];
+        const normTxt = (v: any) => String(v || '').trim().toUpperCase();
+        enderecoMudou =
+          normTxt(cur.EnderecoEntrega) !== normTxt(enderecoEntrega) ||
+          normTxt(cur.Bairro) !== normTxt(bairro) ||
+          normTxt(cur.Cidade) !== normTxt(cidade) ||
+          normTxt(cur.CEP).replace(/\D/g, '') !== normTxt(cep).replace(/\D/g, '') ||
+          normTxt(cur.UFEntrega) !== normTxt(ufEntrega);
+      }
+    } catch {
+      // prossegue sem bloquear edição
+    }
+
     let updateQuery = `
       UPDATE startapp_magicroute..LotesEntregas 
       SET NomeCliente = '${nomeCliente}', 
@@ -778,6 +817,10 @@ app.post('/EditarEntrega', async (req, res) => {
           HoraRecebimentoFim1 = '${horaRecebimentoFim1}',
           HoraRecebimentoInicio2 = '${horaRecebimentoInicio2}',
           HoraRecebimentoFim2 = '${horaRecebimentoFim2}'`;
+
+    if (enderecoMudou) {
+      updateQuery += `, LatitudeEntrega = NULL, LongitudeEntrega = NULL`;
+    }
 
     if (dataEntrega) {
       updateQuery += `, DataEntrega = '${dataEntrega}'`;
@@ -1050,6 +1093,21 @@ app.get('/ListarLocais', async (req, res) => {
   }
 });
 
+function parseOptionalCoord(val: any): string {
+  if (val === null || val === undefined) return 'NULL';
+  const s = String(val).trim();
+  if (!s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') return 'NULL';
+  const n = Number(s.replace(',', '.'));
+  return isNaN(n) ? 'NULL' : String(n);
+}
+
+function parseAtivoFlag(val: any): number {
+  if (val === false || val === 0) return 0;
+  const s = String(val ?? '').trim().toLowerCase();
+  if (s === 'false' || s === '0') return 0;
+  return 1;
+}
+
 app.post('/AdicionarLocal', async (req, res) => {
   const { IdEmpresa, NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo, UsuarioCriacao } = req.body;
   if (!IdEmpresa || !NomeLocal) return res.status(400).json({ sucesso: false, erro: 'IdEmpresa e NomeLocal são obrigatórios.' });
@@ -1059,9 +1117,9 @@ app.post('/AdicionarLocal', async (req, res) => {
       SELECT ISNULL(MAX(CodigoLocal), 0) + 1 AS ProximoCodigo FROM startapp_magicroute..Locais WHERE IDEmpresa = ${Number(IdEmpresa)}
     `);
     const novoCodigo = codResult.recordset[0].ProximoCodigo;
-    const lat = Latitude ? Number(Latitude) : 'NULL';
-    const lng = Longitude ? Number(Longitude) : 'NULL';
-    const ativo = Ativo === false ? 0 : 1;
+    const lat = parseOptionalCoord(Latitude);
+    const lng = parseOptionalCoord(Longitude);
+    const ativo = parseAtivoFlag(Ativo);
     await pool.request().query(`
       INSERT INTO startapp_magicroute..Locais (IDEmpresa, CodigoLocal, NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo, DataCriacao, UsuarioCriacao)
       VALUES (
@@ -1087,9 +1145,9 @@ app.post('/EditarLocal', async (req, res) => {
   if (!IdEmpresa || !CodigoLocal) return res.status(400).json({ sucesso: false, erro: 'IdEmpresa e CodigoLocal são obrigatórios.' });
   try {
     const pool = await getPool();
-    const lat = Latitude ? Number(Latitude) : 'NULL';
-    const lng = Longitude ? Number(Longitude) : 'NULL';
-    const ativo = Ativo === false ? 0 : 1;
+    const lat = parseOptionalCoord(Latitude);
+    const lng = parseOptionalCoord(Longitude);
+    const ativo = parseAtivoFlag(Ativo);
     await pool.request().query(`
       UPDATE startapp_magicroute..Locais SET
         NomeLocal = N'${sanitize(NomeLocal || '')}',

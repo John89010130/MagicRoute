@@ -13,19 +13,19 @@ import Configuracoes from './pages/Configuracoes';
 import Veiculos from './pages/Veiculos';
 import AppUpdater from './components/AppUpdater';
 
-function ProtectedRoute({ children }: { children: React.ReactNode }) {
+function ProtectedLayout() {
   const { isAuthenticated } = useAuth();
   if (!isAuthenticated) {
     return <Navigate to="/" replace />;
   }
-  return <Layout>{children}</Layout>;
+  return <Layout />;
 }
 
 function AppRoutes() {
   const { isAuthenticated, user } = useAuth();
 
   const getRedirectPath = () => {
-    if (!isAuthenticated) return "/";
+    if (!isAuthenticated) return '/';
     return user?.tipoPessoaAtivo === 'Motorista' ? '/inicio' : '/dashboard';
   };
 
@@ -35,46 +35,23 @@ function AppRoutes() {
         path="/"
         element={isAuthenticated ? <Navigate to={getRedirectPath()} replace /> : <Login />}
       />
-      <Route
-        path="/inicio"
-        element={<ProtectedRoute><Inicio /></ProtectedRoute>}
-      />
-      <Route
-        path="/entregas"
-        element={<ProtectedRoute><Entregas /></ProtectedRoute>}
-      />
-      <Route
-        path="/dashboard"
-        element={<ProtectedRoute><Dashboard /></ProtectedRoute>}
-      />
-      <Route
-        path="/rotas"
-        element={<ProtectedRoute><Rotas /></ProtectedRoute>}
-      />
-      <Route
-        path="/usuarios"
-        element={<ProtectedRoute><Usuarios /></ProtectedRoute>}
-      />
-      <Route
-        path="/locais"
-        element={<ProtectedRoute><Locais /></ProtectedRoute>}
-      />
-      <Route
-        path="/veiculos"
-        element={<ProtectedRoute><Veiculos /></ProtectedRoute>}
-      />
-      <Route
-        path="/configuracoes"
-        element={<ProtectedRoute><Configuracoes /></ProtectedRoute>}
-      />
-      <Route
-        path="/mapa"
-        element={<ProtectedRoute><Mapa /></ProtectedRoute>}
-      />
+      {/* Layout Route persistente: trocar entre /inicio, /entregas, /mapa, /rotas não desmonta o Layout nem o serviço de GPS */}
+      <Route element={<ProtectedLayout />}>
+        <Route path="/inicio" element={<Inicio />} />
+        <Route path="/entregas" element={<Entregas />} />
+        <Route path="/dashboard" element={<Dashboard />} />
+        <Route path="/rotas" element={<Rotas />} />
+        <Route path="/usuarios" element={<Usuarios />} />
+        <Route path="/locais" element={<Locais />} />
+        <Route path="/veiculos" element={<Veiculos />} />
+        <Route path="/configuracoes" element={<Configuracoes />} />
+        <Route path="/mapa" element={<Mapa />} />
+      </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
 }
+
 export default function App() {
   return (
     <HashRouter>

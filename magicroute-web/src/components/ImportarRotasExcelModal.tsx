@@ -512,7 +512,14 @@ export default function ImportarRotasExcelModal({
             </div>
           </div>
           <button
-            onClick={onClose}
+            onClick={() => {
+              if (resultado) {
+                const datas = (resultado.resumo || []).map((r: any) => r.dataLote).filter(Boolean);
+                onImported(datas);
+              } else {
+                onClose();
+              }
+            }}
             style={{ background: 'transparent', border: 'none', color: '#64748b', cursor: 'pointer', padding: '6px' }}
           >
             <X size={20} />

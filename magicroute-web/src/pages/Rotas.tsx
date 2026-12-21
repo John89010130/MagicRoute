@@ -262,10 +262,10 @@ export default function Rotas() {
           </div>
         </div>
 
-        {/* Rotas Concluidas */}
+        {/* Rotas Concluídas */}
         <div style={{ background: '#ffffff', borderRadius: '12px', padding: '20px', border: '1.5px solid #eaeaea', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
-            <p style={{ fontSize: '0.8rem', fontWeight: 600, color: '#adb5bd', margin: '0 0 8px 0', textTransform: 'uppercase' }}>Rotas Concluidas</p>
+            <p style={{ fontSize: '0.8rem', fontWeight: 600, color: '#adb5bd', margin: '0 0 8px 0', textTransform: 'uppercase' }}>Rotas Concluídas</p>
             <h3 style={{ fontSize: '2rem', fontWeight: 700, color: '#333', margin: 0 }}>
               {rotas.filter(r => {
                 const sit = (r.SituacaoLote || r.Situacao || '').toLowerCase();
@@ -307,7 +307,7 @@ export default function Rotas() {
         <div style={{ flex: 1.5, minWidth: '180px', position: 'relative' }}>
           <input 
             type="text" 
-            placeholder="Busque uma r..."
+            placeholder="Buscar rota, motorista ou cliente..."
             value={busca}
             onChange={(e) => setBusca(e.target.value)}
             style={{
@@ -475,7 +475,7 @@ export default function Rotas() {
               <tr style={{ borderBottom: '1.5px solid #f1f3f5' }}>
                 <th style={{ padding: '12px 8px', fontSize: '0.75rem', fontWeight: 700, color: '#adb5bd', textTransform: 'uppercase' }}>Rota/Entrega</th>
                 <th style={{ padding: '12px 8px', fontSize: '0.75rem', fontWeight: 700, color: '#adb5bd', textTransform: 'uppercase' }}>Motorista</th>
-                <th style={{ padding: '12px 8px', fontSize: '0.75rem', fontWeight: 700, color: '#adb5bd', textTransform: 'uppercase' }}>Proxima Entrega</th>
+                <th style={{ padding: '12px 8px', fontSize: '0.75rem', fontWeight: 700, color: '#adb5bd', textTransform: 'uppercase' }}>Progresso</th>
                 <th style={{ padding: '12px 8px', fontSize: '0.75rem', fontWeight: 700, color: '#adb5bd', textTransform: 'uppercase' }}>Situação Atual</th>
                 <th style={{ padding: '12px 8px', fontSize: '0.75rem', fontWeight: 700, color: '#adb5bd', textTransform: 'uppercase', textAlign: 'center' }}>Ações</th>
               </tr>
@@ -502,14 +502,10 @@ export default function Rotas() {
                 }
 
                 return rotasAgrupadas.map((rota, index) => {
-                  const isMotorista2 = String(rota.CodigoMotorista) === '2';
-                  const motoristaNome = rota.NomeMotorista || `Motorista #${rota.CodigoMotorista || '1'}`;
-                  const motoristaAvatar = isMotorista2 
-                    ? 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&q=80&w=60' 
-                    : 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&q=80&w=60';
-                  
-                  const veiculoNome = rota.Veiculo || (isMotorista2 ? 'VW 3201' : 'Fiorino');
-                  const placaVei = rota.PlacaEntrega || (isMotorista2 ? 'ACE4848' : 'ABC4321');
+                  const motoristaNome = rota.NomeMotorista || `Motorista #${rota.CodigoMotorista || '—'}`;
+                  const iniciaisMot = String(motoristaNome).trim().split(/\s+/).map((p: string) => p[0]).slice(0, 2).join('').toUpperCase() || 'M';
+                  const veiculoNome = rota.Veiculo || rota.veiculo || 'Veículo não informado';
+                  const placaVei = rota.PlacaEntrega || '';
 
                   const pendente = Number(rota.Pendente || 0);
                   const entregue = Number(rota.Entregue || 0);
@@ -544,10 +540,14 @@ export default function Rotas() {
                       </td>
                       <td style={{ padding: '16px 8px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                          <img src={motoristaAvatar} alt="avatar" style={{ width: '32px', height: '32px', borderRadius: '50%', objectFit: 'cover' }} />
+                          <div style={{ width: '32px', height: '32px', borderRadius: '50%', background: '#f3e8ff', color: '#7c22e8', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: '0.75rem', flexShrink: 0 }}>
+                            {iniciaisMot}
+                          </div>
                           <div>
                             <p style={{ margin: 0, fontSize: '0.85rem', fontWeight: 600 }}>{motoristaNome}</p>
-                            <p style={{ margin: 0, fontSize: '0.75rem', color: '#8c2cf5' }}>{veiculoNome} - {placaVei}</p>
+                            <p style={{ margin: 0, fontSize: '0.75rem', color: '#8c2cf5' }}>
+                              {placaVei ? `${veiculoNome} - ${placaVei}` : veiculoNome}
+                            </p>
                           </div>
                         </div>
                       </td>
@@ -609,11 +609,19 @@ export default function Rotas() {
               const sorted = [...datasImportadas].sort();
               const minD = sorted[0];
               const maxD = sorted[sorted.length - 1];
+              const novaIni = minD < dataInicial ? minD : dataInicial;
+              const novaFim = maxD > dataFinal ? maxD : dataFinal;
+              const mudouRange = novaIni !== dataInicial || novaFim !== dataFinal;
               setPeriodoFiltro('Periodo');
-              setDataInicial(minD < dataInicial ? minD : dataInicial);
-              setDataFinal(maxD > dataFinal ? maxD : dataFinal);
+              setDataInicial(novaIni);
+              setDataFinal(novaFim);
+              // Se o range mudou, o useEffect([dataInicial, dataFinal]) já dispara fetchRotas com as datas novas
+              if (!mudouRange) {
+                fetchRotas();
+              }
+            } else {
+              fetchRotas();
             }
-            fetchRotas();
           }}
         />
       )}

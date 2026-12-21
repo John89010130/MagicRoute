@@ -237,10 +237,10 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* Entregas em Abertas */}
+        {/* Entregas em Aberto */}
         <div className="dashboard-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
-            <p style={{ fontSize: '0.78rem', fontWeight: 700, color: '#adb5bd', margin: '0 0 6px 0', textTransform: 'uppercase', letterSpacing: '0.03em' }}>Entregas em Abertas</p>
+            <p style={{ fontSize: '0.78rem', fontWeight: 700, color: '#adb5bd', margin: '0 0 6px 0', textTransform: 'uppercase', letterSpacing: '0.03em' }}>Entregas em Aberto</p>
             <h3 style={{ fontSize: '2.1rem', fontWeight: 800, color: '#1a1d20', margin: 0 }}>{data?.EntregasEmAbertas ?? 0}</h3>
           </div>
           <div style={{ width: '44px', height: '44px', borderRadius: '12px', background: '#e7f5ff', color: '#228be6', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 10px rgba(34, 139, 230, 0.08)' }}>
@@ -259,10 +259,10 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* Rotas em abertas */}
+        {/* Rotas em Aberto */}
         <div className="dashboard-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
-            <p style={{ fontSize: '0.78rem', fontWeight: 700, color: '#adb5bd', margin: '0 0 6px 0', textTransform: 'uppercase', letterSpacing: '0.03em' }}>Rotas em abertas</p>
+            <p style={{ fontSize: '0.78rem', fontWeight: 700, color: '#adb5bd', margin: '0 0 6px 0', textTransform: 'uppercase', letterSpacing: '0.03em' }}>Rotas em Aberto</p>
             <h3 style={{ fontSize: '2.1rem', fontWeight: 800, color: '#1a1d20', margin: 0 }}>{data?.RotasEmAberta ?? 0}</h3>
           </div>
           <div style={{ width: '44px', height: '44px', borderRadius: '12px', background: '#f3f0ff', color: '#8c2cf5', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 10px rgba(140, 44, 245, 0.08)' }}>
@@ -321,50 +321,66 @@ export default function Dashboard() {
             </div>
           </div>
 
-          {/* Planejado vs Realizado */}
-          <div className="dashboard-card" style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '12px',
-            alignItems: 'center',
-            textAlign: 'center',
-          }}>
-            <h4 style={{ fontSize: '1rem', fontWeight: 800, color: '#1a1d20', width: '100%', textAlign: 'left', margin: 0 }}>
-              Planejado vs Realizado
-            </h4>
-            <p style={{ fontSize: '0.78rem', color: '#6c757d', width: '100%', textAlign: 'left', margin: '0 0 12px 0', fontWeight: 500 }}>
-              Aproveitamento da rota planejada.
-            </p>
+          {/* Taxa de Conclusão no Mês (dados reais, contraste compatível com Light e Dark Mode) */}
+          {(() => {
+            const totalMes = Number(data?.EntregasMes ?? 0);
+            const abertasMes = Number(data?.EntregasEmAbertas ?? 0);
+            const concluidasMes = Math.max(0, totalMes - abertasMes);
+            const pctMes = totalMes > 0 ? Math.round((concluidasMes / totalMes) * 100) : 0;
+            const pieData = totalMes > 0
+              ? [{ value: concluidasMes }, { value: Math.max(0, abertasMes) }]
+              : [{ value: 0 }, { value: 1 }];
+            return (
+              <div className="dashboard-card" style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '12px',
+                alignItems: 'center',
+                textAlign: 'center',
+              }}>
+                <h4 style={{ fontSize: '1rem', fontWeight: 800, color: 'var(--text-primary)', width: '100%', textAlign: 'left', margin: 0 }}>
+                  Conclusão no Mês
+                </h4>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', width: '100%', textAlign: 'left', margin: '0 0 8px 0', fontWeight: 500 }}>
+                  Proporção real de entregas concluídas sobre o total do mês.
+                </p>
 
-            <div style={{ width: '150px', height: '150px', position: 'relative' }}>
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={[{ value: 55 }, { value: 45 }]}
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={52}
-                    outerRadius={70}
-                    paddingAngle={0}
-                    dataKey="value"
-                    startAngle={90}
-                    endAngle={-270}
-                  >
-                    <Cell fill="#8c2cf5" />
-                    <Cell fill="#e9ecef" />
-                  </Pie>
-                </PieChart>
-              </ResponsiveContainer>
-              <div style={{ position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)', textAlign: 'center' }}>
-                <span style={{ fontSize: '1.45rem', fontWeight: 800, color: '#1a1d20', letterSpacing: '-0.02em' }}>562k</span>
+                <div style={{ width: '150px', height: '150px', position: 'relative' }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={pieData}
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={52}
+                        outerRadius={70}
+                        paddingAngle={0}
+                        stroke="none"
+                        dataKey="value"
+                        startAngle={90}
+                        endAngle={-270}
+                      >
+                        <Cell fill="#8c2cf5" />
+                        <Cell fill="rgba(148, 163, 184, 0.25)" />
+                      </Pie>
+                    </PieChart>
+                  </ResponsiveContainer>
+                  <div style={{ position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)', textAlign: 'center' }}>
+                    <span style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--text-primary)', letterSpacing: '-0.02em' }}>
+                      {pctMes}%
+                    </span>
+                  </div>
+                </div>
+
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '8px 0 0 0', lineHeight: '1.4' }}>
+                  <strong style={{ color: 'var(--text-primary)', fontWeight: 700 }}>
+                    {concluidasMes} de {totalMes} entregas concluídas
+                  </strong><br />
+                  {abertasMes} entrega(s) ainda em aberto no mês atual.
+                </p>
               </div>
-            </div>
-
-            <p style={{ fontSize: '0.78rem', color: '#6c757d', margin: '12px 0 0 0', lineHeight: '1.4' }}>
-              <strong style={{ color: '#1a1d20', fontWeight: 700 }}>Indicador de sinalizador</strong><br />
-              Este indicador mostra o quanto foi seguido pelo motorista da rota que foi planejada dentro do app.
-            </p>
-          </div>
+            );
+          })()}
         </div>
 
         {/* Coluna Direita: Tabela Grande */}
@@ -407,7 +423,7 @@ export default function Dashboard() {
                 <tr>
                   <th>Rota/Entrega</th>
                   <th>Motorista</th>
-                  <th>Próxima Entrega</th>
+                  <th>Progresso</th>
                   <th>Situação Atual</th>
                   <th style={{ textAlign: 'center' }}>Ações</th>
                 </tr>
@@ -421,14 +437,10 @@ export default function Dashboard() {
                   </tr>
                 ) : (
                   lotesAgrupados.map((lote, idx) => {
-                    const isMotorista2 = String(lote.CodigoMotorista) === '2';
-                    const motoristaNome = lote.NomeMotorista || `Motorista #${lote.CodigoMotorista || '1'}`;
-                    const motoristaAvatar = isMotorista2 
-                      ? 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&q=80&w=60' 
-                      : 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&q=80&w=60';
-                    
-                    const veiculoNome = lote.Veiculo || lote.veiculo || (isMotorista2 ? 'VW 3201' : 'Fiorino');
-                    const placaVei = lote.PlacaEntrega || (isMotorista2 ? 'ACE4848' : 'ABC4321');
+                    const motoristaNome = lote.NomeMotorista || `Motorista #${lote.CodigoMotorista || '—'}`;
+                    const iniciaisMot = String(motoristaNome).trim().split(/\s+/).map((p: string) => p[0]).slice(0, 2).join('').toUpperCase() || 'M';
+                    const veiculoNome = lote.Veiculo || lote.veiculo || 'Veículo não informado';
+                    const placaVei = lote.PlacaEntrega || '';
                     
                     // Situação atual calculada pelos contadores do banco
                     const pendente = Number(lote.Pendente || 0);
@@ -457,10 +469,14 @@ export default function Dashboard() {
                         <td style={{ fontWeight: 700, color: '#495057' }}>{lote.IDLote}</td>
                         <td>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                            <img src={motoristaAvatar} alt="avatar" style={{ width: '36px', height: '36px', borderRadius: '50%', objectFit: 'cover' }} />
+                            <div style={{ width: '36px', height: '36px', borderRadius: '50%', background: '#f3e8ff', color: '#7c22e8', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: '0.8rem', flexShrink: 0 }}>
+                              {iniciaisMot}
+                            </div>
                             <div>
                               <p style={{ margin: 0, fontSize: '0.88rem', fontWeight: 700, color: '#1a1d20' }}>{motoristaNome}</p>
-                              <p style={{ margin: 0, fontSize: '0.75rem', color: '#8c2cf5', fontWeight: 600 }}>{veiculoNome} - {placaVei}</p>
+                              <p style={{ margin: 0, fontSize: '0.75rem', color: '#8c2cf5', fontWeight: 600 }}>
+                                {placaVei ? `${veiculoNome} - ${placaVei}` : veiculoNome}
+                              </p>
                             </div>
                           </div>
                         </td>

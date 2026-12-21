@@ -351,11 +351,11 @@ export async function listarLocais(idEmpresa: string) {
 }
 
 export async function adicionarLocal(body: any) {
-  return apiRequest('/AdicionarLocal', { method: 'POST', body });
+  return apiRequest('/AdicionarLocal', { method: 'POST', body, json: true });
 }
 
 export async function editarLocal(body: any) {
-  return apiRequest('/EditarLocal', { method: 'POST', body });
+  return apiRequest('/EditarLocal', { method: 'POST', body, json: true });
 }
 
 export async function excluirLocal(body: any) {
@@ -441,8 +441,10 @@ export async function gravarPontoGPS(
   });
 }
 
-export async function buscarPontosGPS(idLote: string) {
-  return apiRequest(`/api/gps/gps-points/${idLote}`);
+export async function buscarPontosGPS(idLote: string, idEmpresa?: string | number) {
+  return apiRequest(`/api/gps/gps-points/${idLote}`, {
+    params: idEmpresa ? { IdEmpresa: String(idEmpresa) } : undefined,
+  });
 }
 
 export async function finalizarLote(idEmpresa: string, idLote: string, usuarioNome: string) {

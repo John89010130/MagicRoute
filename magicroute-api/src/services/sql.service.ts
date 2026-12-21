@@ -13,8 +13,7 @@ export async function execAndRespond(query: string, res: Response): Promise<void
     console.error(`[ERRO SQL] ${error.message}`);
     console.error(`Query: ${query}`);
     res.status(500).json({
-      error: error.message,
-      query: query,
+      error: 'Erro interno ao processar operação no banco de dados.',
     });
   }
 }

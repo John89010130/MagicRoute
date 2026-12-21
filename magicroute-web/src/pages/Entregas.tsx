@@ -7,6 +7,7 @@ import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin
 import { Capacitor } from '@capacitor/core';
 import { adicionarGpsLog, ativarModoPiP, setEntregaAtivaPiP, abrirNavegacaoNativaComPiP } from '../hooks/useGpsTracker';
 import { imprimirRomaneioLote } from '../utils/imprimirRomaneio';
+import { isStatusEntregue, isStatusNaoEntregue, isStatusEmTransporte, parseNumeroBR } from '../utils/statusEntrega';
 
 export default function Entregas() {
   const { user } = useAuth();
@@ -236,8 +237,8 @@ export default function Entregas() {
         continue;
       }
       
-      const valor = parseFloat(valorStr.replace(',', '.'));
-      if (isNaN(valor)) {
+      const valor = parseNumeroBR(valorStr);
+      if (valorStr !== '' && isNaN(valor)) {
         errors.push(`Linha ${numLinha} (Pedido ${pedido}): Coluna 'ValorRecebido' deve ser numérica (valor informado: '${valorStr}').`);
         continue;
       }
@@ -508,7 +509,7 @@ export default function Entregas() {
     setLoadingGpsTrace(true);
     setGpsTrace(null);
     try {
-      const allPoints = await buscarPontosGPS(idLote);
+      const allPoints = await buscarPontosGPS(idLote, user?.idEmpresa);
       const deliveryPoints = (allPoints || []).filter((p: any) => p.NumeroPedido === pedido);
       
       if (deliveryPoints.length === 0) {
@@ -1016,7 +1017,9 @@ export default function Entregas() {
 
   const handleHoraSaidaBlur = async (e: any) => {
     if (!user || !idLote) return;
-    const val = e.target.value;
+    const val = String(e.target.value || '').trim();
+    const atual = String(entregas[0]?.HoraSaidaPrevista || '').trim();
+    if (!val || val === atual) return;
     try {
       await salvarHoraSaidaLote(user.idEmpresa, idLote, val);
       await roteirizarLote(user.idEmpresa, idLote, '0', val, formTempoAtendimento, user.nomeUsuario);
@@ -1035,7 +1038,11 @@ export default function Entregas() {
 
   const handleTempoAtendimentoBlur = async (e: any) => {
     if (!user || !idLote) return;
-    const val = e.target.value;
+    const val = String(e.target.value ?? '').trim();
+    const atual = entregas[0]?.TempoAtendimento !== null && entregas[0]?.TempoAtendimento !== undefined
+      ? String(entregas[0].TempoAtendimento).trim()
+      : '';
+    if (val === atual) return;
     try {
       await salvarTempoAtendimentoLote(user.idEmpresa, idLote, val);
       await roteirizarLote(user.idEmpresa, idLote, '0', formHoraSaida, val, user.nomeUsuario);
@@ -1044,7 +1051,7 @@ export default function Entregas() {
         Number(idLote), 
         user.nomeUsuario, 
         'ALTERACAO_ADM', 
-        `Alterou o tempo de atendimento padrão para ${val} min.`
+        val ? `Alterou o tempo de atendimento do lote para ${val} min.` : 'Restaurou o tempo de atendimento para o padrão da empresa.'
       );
       await fetchEntregas(true);
     } catch (err) {
@@ -1170,6 +1177,19 @@ export default function Entregas() {
   // Inicia GPS e dispara evento de entrega, depois abre o app escolhido
   const prosseguirNavegacao = (entrega: any, audio: HTMLAudioElement | null, app: 'waze' | 'maps' | 'none') => {
     if (!user) return;
+    const isRetornoDeposito = String(entrega.NumeroPedido) === 'RETORNO';
+
+    if (isRetornoDeposito) {
+      // Retorno ao depósito: abre Waze/Maps diretamente sem gravar evento falso de entrega nem abrir widget de "Finalizar"
+      if (app !== 'none') {
+        const lat = entrega.LatitudeEntrega || entrega.LATITUDE;
+        const lng = entrega.LongitudeEntrega || entrega.LONGITUDE;
+        const enderecoStr = entrega.EnderecoEntrega || entrega.ENDERECO || '';
+        abrirNavegador(app, lat, lng, enderecoStr);
+      }
+      return;
+    }
+
     adicionarGpsLog('Iniciando processo de entrega...');
 
     // Atualizar UI imediatamente
@@ -1208,8 +1228,10 @@ export default function Entregas() {
     // Gravar evento e abrir app de navegação
     const chave = `${entrega.IDEmpresa || user.idEmpresa}${idLote}${entrega.NumeroPedido}`;
     gravarEvento(user.codigo, user.codigo, 'InicioEntrega', chave)
-      .then(() => fetchEntregas())
-      .catch(() => {})
+      .then(() => fetchEntregas(true))
+      .catch((err) => {
+        console.error('Aviso: falha ao gravar início de entrega (possível offline):', err);
+      })
       .finally(() => {
         if (app !== 'none') {
           const lat = entrega.LatitudeEntrega || entrega.LATITUDE;
@@ -1292,79 +1314,72 @@ export default function Entregas() {
     const confirm = window.confirm("Deseja realmente cancelar o trajeto iniciado de entrega?");
     if (!confirm) return;
 
-    // Disparar parada do GPS
-    window.dispatchEvent(new CustomEvent('parar-gps'));
-
-    // Limpar metadados de mídia
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.metadata = null;
-    }
-
-    // Atualizar UI imediatamente para 'Pendente'
-    setEntregas(prev => prev.map(ent => {
-      if (String(ent.NumeroPedido) === String(entrega.NumeroPedido)) {
-        return { ...ent, StatusEntrega: 'Pendente', SITUACAOENTREGA: 'Pendente' };
-      }
-      return ent;
-    }));
-    setEntregaEmTransporte(null); // Remover widget flutuante
-
-    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
-      navigator.serviceWorker.controller.postMessage({ type: 'CLOSE_TRANSPORT_NOTIFICATION' });
-    }
-
     const chave = `${entrega.IDEmpresa || user.idEmpresa}${idLote}${entrega.NumeroPedido}`;
     try {
       await gravarEvento(user.codigo, user.codigo, 'LimpaInicioFinalEntrega', chave);
-      window.location.reload(); // Recarrega a página para atualizar o status limpo da base (evita race condition no fetch)
+
+      // Só para o GPS e limpa estado após confirmação do servidor
+      window.dispatchEvent(new CustomEvent('parar-gps'));
+      if ('mediaSession' in navigator) {
+        navigator.mediaSession.metadata = null;
+      }
+      setEntregas(prev => prev.map(ent => {
+        if (String(ent.NumeroPedido) === String(entrega.NumeroPedido)) {
+          return { ...ent, StatusEntrega: 'Pendente', SITUACAOENTREGA: 'Pendente' };
+        }
+        return ent;
+      }));
+      setEntregaEmTransporte(null);
+      if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.controller.postMessage({ type: 'CLOSE_TRANSPORT_NOTIFICATION' });
+      }
+      await fetchEntregas(true);
     } catch (err) {
       console.error('Erro ao cancelar início da entrega:', err);
+      alert('Não foi possível cancelar agora (verifique sua conexão com a internet). O rastreamento segue ativo.');
     }
   };
 
   const handleFinalizarEntrega = async (entrega: any) => {
     if (!user) return;
     const chave = `${entrega.IDEmpresa || user.idEmpresa}${idLote}${entrega.NumeroPedido}`;
-    
-    // Disparar parada do rastreamento GPS
-    window.dispatchEvent(new CustomEvent('parar-gps'));
-    setEntregaEmTransporte(null); // Remover widget flutuante
-
-    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
-      navigator.serviceWorker.controller.postMessage({ type: 'CLOSE_TRANSPORT_NOTIFICATION' });
-    }
 
     try {
-      // Verificar se esta é a última entrega pendente
-      const pendentes = entregas.filter(e => {
-        const s = (e.StatusEntrega || e.SITUACAOENTREGA || '').toLowerCase();
-        return !s.includes('entregue') && !s.includes('concluido') && !s.includes('finalizada');
-      });
+      // Verificar se esta é a última entrega pendente ("Não Entregue" segue como pendente!)
+      const pendentes = entregas.filter(e => !isStatusEntregue(e.StatusEntrega || e.SITUACAOENTREGA));
 
       await gravarEvento(user.codigo, user.codigo, 'FimEntrega', chave);
-      
+
+      // Só para o rastreamento GPS após o servidor confirmar a baixa
+      window.dispatchEvent(new CustomEvent('parar-gps'));
+      setEntregaEmTransporte(null);
+      if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.controller.postMessage({ type: 'CLOSE_TRANSPORT_NOTIFICATION' });
+      }
+
       if (pendentes.length === 1 && String(pendentes[0].NumeroPedido) === String(entrega.NumeroPedido)) {
         localStorage.setItem('lote_recem_finalizado', idLote);
+        setShowCelebration(true);
       }
-      
-      window.location.reload();
+
+      await fetchEntregas(true);
     } catch (err) {
       console.error('Erro ao finalizar entrega:', err);
+      alert('Sem conexão com o servidor! A entrega NÃO foi finalizada. O rastreamento continua ativo — tente novamente assim que o sinal voltar.');
     }
   };
 
   const handleReabrirEntrega = async (entrega: any) => {
     if (!user) return;
     const chave = `${entrega.IDEmpresa || user.idEmpresa}${idLote}${entrega.NumeroPedido}`;
-    
-    // Limpar qualquer rastreamento ativo
-    window.dispatchEvent(new CustomEvent('parar-gps'));
 
     try {
       await gravarEvento(user.codigo, user.codigo, 'LimpaInicioFinalEntrega', chave);
-      window.location.reload();
+      window.dispatchEvent(new CustomEvent('parar-gps'));
+      await fetchEntregas(true);
     } catch (err) {
       console.error('Erro ao reabrir entrega:', err);
+      alert('Não foi possível reabrir a entrega agora. Verifique sua conexão com a internet e tente novamente.');
     }
   };
 
@@ -1739,13 +1754,12 @@ export default function Entregas() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', boxSizing: 'border-box' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 2fr 0.8fr', gap: '12px', width: '100%', boxSizing: 'border-box' }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', boxSizing: 'border-box' }}>
-                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: '#495057' }}>CEP (Auto-preenche ao sair) *</label>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: '#495057' }}>CEP (Auto-preenche ao sair)</label>
                   <input 
                     type="text" 
                     value={formCep} 
                     onChange={(e) => setFormCep(formatCEP(e.target.value))}
                     onBlur={handleCepBlur}
-                    required
                     placeholder="Ex: 13400-000"
                     style={{ width: '100%', boxSizing: 'border-box', padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #ced4da', outline: 'none', background: '#ffffff', fontSize: '0.85rem' }}
                   />
@@ -1762,12 +1776,11 @@ export default function Entregas() {
                   />
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', boxSizing: 'border-box' }}>
-                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: '#495057' }}>Bairro *</label>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: '#495057' }}>Bairro</label>
                   <input 
                     type="text" 
                     value={formBairro} 
                     onChange={(e) => setFormBairro(e.target.value)}
-                    required
                     placeholder="Bairro"
                     style={{ width: '100%', boxSizing: 'border-box', padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #ced4da', outline: 'none', background: '#ffffff', fontSize: '0.85rem' }}
                   />
@@ -2200,9 +2213,12 @@ export default function Entregas() {
             onClick={() => setActiveTab('entregas')}
             style={{
               padding: '12px 20px',
-              background: 'transparent',
-              border: 'none',
+              background: activeTab === 'entregas' ? 'rgba(140, 44, 245, 0.08)' : 'transparent',
+              borderTop: 'none',
+              borderLeft: 'none',
+              borderRight: 'none',
               borderBottom: activeTab === 'entregas' ? '3px solid #8c2cf5' : '3px solid transparent',
+              borderRadius: '8px 8px 0 0',
               color: activeTab === 'entregas' ? '#8c2cf5' : '#868e96',
               fontWeight: 600,
               fontSize: '0.9rem',
@@ -2219,9 +2235,12 @@ export default function Entregas() {
             onClick={() => setActiveTab('logs')}
             style={{
               padding: '12px 20px',
-              background: 'transparent',
-              border: 'none',
+              background: activeTab === 'logs' ? 'rgba(140, 44, 245, 0.08)' : 'transparent',
+              borderTop: 'none',
+              borderLeft: 'none',
+              borderRight: 'none',
               borderBottom: activeTab === 'logs' ? '3px solid #8c2cf5' : '3px solid transparent',
+              borderRadius: '8px 8px 0 0',
               color: activeTab === 'logs' ? '#8c2cf5' : '#868e96',
               fontWeight: 600,
               fontSize: '0.9rem',
@@ -2355,11 +2374,15 @@ export default function Entregas() {
                       let badgeColor = '#495057';
                       let statusText = 'Pendente';
 
-                      if (status.includes('progresso') || status.includes('transporte')) {
+                      if (isStatusNaoEntregue(status)) {
+                        badgeBg = '#fee2e2';
+                        badgeColor = '#b91c1c';
+                        statusText = 'Não Entregue';
+                      } else if (isStatusEmTransporte(status)) {
                         badgeBg = '#e3fafc';
                         badgeColor = '#0c8599';
                         statusText = 'Em Transporte';
-                      } else if (status.includes('entregue') || status.includes('concluido') || status.includes('finalizada')) {
+                      } else if (isStatusEntregue(status)) {
                         badgeBg = 'rgba(42, 157, 143, 0.1)';
                         badgeColor = '#2a9d8f';
                         statusText = 'Entregue';
@@ -2487,10 +2510,10 @@ export default function Entregas() {
                     })}
                     {entregas.length > 0 && entregas[0].HoraRetornoPrevista && (
                       <tr style={{ background: '#f8f9fa', borderBottom: '1px solid #eaeaea' }}>
-                        <td colSpan={7} style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#495057', textAlign: 'right' }}>
+                        <td colSpan={9} style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#495057', textAlign: 'right' }}>
                           Retorno ao Depósito (Fim da Rota)
                         </td>
-                        <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#6c757d', fontWeight: 600 }}>-</td>
+                        <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#6c757d', fontWeight: 600 }}>—</td>
                         <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#2a9d8f', fontWeight: 600 }}>
                           {formatarHoraFimComData(entregas[0].HoraSaidaPrevista, entregas[0].HoraRetornoPrevista, formDataLote)}
                         </td>
@@ -2605,9 +2628,10 @@ export default function Entregas() {
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
             {entregas.map((entrega, index) => {
-              const statusLower = (entrega.StatusEntrega || entrega.SITUACAOENTREGA || '').toLowerCase();
-              const isEntregue = statusLower.includes('entregue') || statusLower.includes('concluido') || statusLower.includes('concluído');
-              const isEmTransporte = statusLower.includes('transporte') || statusLower.includes('progresso');
+              const rawStatusMob = entrega.StatusEntrega || entrega.SITUACAOENTREGA || '';
+              const isNaoEntregue = isStatusNaoEntregue(rawStatusMob);
+              const isEntregue = isStatusEntregue(rawStatusMob);
+              const isEmTransporte = isStatusEmTransporte(rawStatusMob);
 
               return (
                 <div
@@ -2639,6 +2663,11 @@ export default function Entregas() {
                         Pedido: {entrega.NumeroPedido || 'N/A'} • NF: {entrega.NrNotaFiscal || entrega.NRDOCUMENTO || 'N/A'}
                       </h3>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        {isNaoEntregue && (
+                          <span style={{ fontSize: '0.7rem', background: '#fee2e2', color: '#b91c1c', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
+                            Não Entregue
+                          </span>
+                        )}
                         {isEmTransporte && (
                           <span style={{ fontSize: '0.7rem', background: '#e0f2fe', color: '#0369a1', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
                             Em Transporte
@@ -2670,7 +2699,10 @@ export default function Entregas() {
                           if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]} • `;
                         } catch (e) {}
                         return raw ? `${raw} • ` : '';
-                      })()}Chegada: {entrega.HoraEntregaPrevista || '--:--'} {entrega.TempoPrevistoEntrega ? `(Viagem: ${entrega.TempoPrevistoEntrega} min)` : ''}
+                      })()}Chegada: {entrega.HoraEntregaPrevista || '--:--'} {entrega.TempoPrevistoEntrega ? (() => {
+                        const t = String(entrega.TempoPrevistoEntrega).trim();
+                        return `(Viagem: ${/(min|h)/i.test(t) ? t : `${t} min`})`;
+                      })() : ''}
                     </p>
 
                     {isEntregue && (
@@ -2828,12 +2860,12 @@ export default function Entregas() {
                 <button
                   onClick={() => {
                     const primeira = entregas[0] || {};
-                    const dest = primeira.LocalChegada || primeira.LocalSaida || 'Depósito Central';
-                    const lat = primeira.LatitudeChegada || primeira.LatitudeSaida;
-                    const lng = primeira.LongitudeChegada || primeira.LongitudeSaida;
+                    const dest = primeira.EnderecoLocalChegada || primeira.EnderecoLocalSaida || primeira.LocalChegada || primeira.LocalSaida || 'Depósito Central';
+                    const lat = primeira.LatitudeLocalChegada || primeira.LatitudeLocalSaida || primeira.LatitudeChegada || primeira.LatitudeSaida;
+                    const lng = primeira.LongitudeLocalChegada || primeira.LongitudeLocalSaida || primeira.LongitudeChegada || primeira.LongitudeSaida;
                     setNavModalEntrega({
                       NumeroPedido: 'RETORNO',
-                      NomeCliente: 'Retorno ao Depósito / Base',
+                      NomeCliente: primeira.LocalChegada || primeira.LocalSaida || 'Retorno ao Depósito / Base',
                       EnderecoEntrega: dest,
                       LatitudeEntrega: lat,
                       LongitudeEntrega: lng,
