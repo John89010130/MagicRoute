@@ -41,13 +41,24 @@ router.get('/por-data', async (req: Request, res: Response) => {
       whereConds.push('lot.CodigoMotorista = @codMot');
     }
 
+    const incluirEmAndamento = req.query.incluirEmAndamento === 'true';
+
     if (dataInicial) {
       request.input('dataInicial', sql.VarChar(20), dataInicial);
       request.input('dataFinal', sql.VarChar(20), dataFinal);
+      const emAndamentoSql = incluirEmAndamento
+        ? ` OR EXISTS (
+            SELECT 1 FROM startapp_magicroute..LotesEntregas leAtv
+            WHERE leAtv.IDEmpresa = lot.IDEmpresa
+              AND leAtv.IDLote = lot.IDLote
+              AND UPPER(LTRIM(RTRIM(ISNULL(leAtv.StatusEntrega, '')))) IN ('EM TRANSPORTE', 'EM_ROTA', 'EM ROTA', 'EM PROGRESSO', 'EM ANDAMENTO')
+          )`
+        : '';
       whereConds.push(`(
         lot.DataLote = @dataInicial
         OR TRY_CAST(lot.DataLote AS DATE) BETWEEN TRY_CAST(@dataInicial AS DATE) AND TRY_CAST(@dataFinal AS DATE)
         OR TRY_CAST(ent.DataEntrega AS DATE) BETWEEN TRY_CAST(@dataInicial AS DATE) AND TRY_CAST(@dataFinal AS DATE)
+        ${emAndamentoSql}
       )`);
     }
 
@@ -66,9 +77,9 @@ router.get('/por-data', async (req: Request, res: Response) => {
         lot.HoraSaidaPrevista,
         lot.HoraRetornoPrevista,
         MAX(lot.Observacoes) AS Observacoes,
-        COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Pendente' THEN ent.NumeroPedido END) AS Pendente,
-        COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Entregue' THEN ent.NumeroPedido END) AS Entregue,
-        COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Em Transporte' OR ent.StatusEntrega = 'EM_ROTA' THEN ent.NumeroPedido END) AS EmTransporte,
+        COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) = 'PENDENTE' THEN ent.NumeroPedido END) AS Pendente,
+        COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('ENTREGUE', 'CONCLUIDO', 'CONCLUÍDO', 'FINALIZADA', 'ENTREGA REALIZADA') THEN ent.NumeroPedido END) AS Entregue,
+        COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('EM TRANSPORTE', 'EM_ROTA', 'EM ROTA', 'EM PROGRESSO', 'EM ANDAMENTO') THEN ent.NumeroPedido END) AS EmTransporte,
         COUNT(DISTINCT ent.NumeroPedido) AS Total,
         ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
         lot.StatusRoteirizacao
@@ -80,7 +91,7 @@ router.get('/por-data', async (req: Request, res: Response) => {
       LEFT JOIN startapp_magicroute..LotesEntregas ent ON ent.IDEmpresa = lot.IDEmpresa AND ent.IDLote = lot.IDLote
       WHERE ${whereConds.join(' AND ')}
       GROUP BY lot.IDLote, lot.IDEmpresa, lot.DataLote, lot.CodigoMotorista, lot.HoraSaidaPrevista, lot.HoraRetornoPrevista, lot.Situacao, lot.StatusRoteirizacao
-      ORDER BY lot.IDLote DESC
+      ORDER BY CASE WHEN COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('EM TRANSPORTE', 'EM_ROTA', 'EM ROTA', 'EM PROGRESSO', 'EM ANDAMENTO') THEN ent.NumeroPedido END) > 0 THEN 0 ELSE 1 END, lot.IDLote DESC
     `);
 
     res.json(result.recordset);

@@ -153,7 +153,8 @@ export async function buscarEntregasPorData(
   codigoMotorista: string,
   dataInicial?: string,
   dataFinal?: string,
-  ignorarData?: boolean
+  ignorarData?: boolean,
+  incluirEmAndamento?: boolean
 ) {
   return apiRequest('/BuscaEntregasData', {
     params: {
@@ -161,7 +162,8 @@ export async function buscarEntregasPorData(
       CodigoMotorista: codigoMotorista,
       DataIncial: dataInicial,
       DataFinal: dataFinal,
-      ignorarData: ignorarData ? 'true' : undefined
+      ignorarData: ignorarData ? 'true' : undefined,
+      incluirEmAndamento: incluirEmAndamento ? 'true' : undefined,
     },
   });
 }

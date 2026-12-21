@@ -148,7 +148,9 @@ export default function Rotas() {
         user.idEmpresa,
         '', // Vazio para o Administrador ver todas as rotas
         dataInicial,
-        dataFinal
+        dataFinal,
+        false,
+        periodoFiltro === 'Hoje' // No filtro "Hoje", também exibe rotas em andamento ao vivo mesmo de datas anteriores
       );
       setRotas(result || []);
     } catch (err) {
@@ -185,18 +187,21 @@ export default function Rotas() {
     const pendente = Number(rota.Pendente || 0);
     const entregue = Number(rota.Entregue || 0);
     const emTransporte = Number(rota.EmTransporte || 0);
-    const total = pendente + entregue + emTransporte;
+    const total = Number(rota.Total || (pendente + entregue + emTransporte));
 
     let statusCalculado = 'A iniciar';
     if (total > 0) {
       if (entregue === total) {
         statusCalculado = 'Entregue';
       } else if (entregue > 0 || emTransporte > 0) {
-        statusCalculado = 'Em Transporte';
+        statusCalculado = 'Em Andamento';
       }
     }
 
-    const matchStatus = statusFiltro === 'Todos' || statusCalculado === statusFiltro;
+    const matchStatus =
+      statusFiltro === 'Todos' ||
+      statusCalculado === statusFiltro ||
+      (statusFiltro === 'Em Transporte' && statusCalculado === 'Em Andamento');
 
     return matchBusca && matchBaixa && matchStatus;
   });
@@ -338,7 +343,7 @@ export default function Rotas() {
           >
             <option value="Todos">Status</option>
             <option value="A iniciar">A iniciar</option>
-            <option value="Em Transporte">Em Transporte</option>
+            <option value="Em Andamento">Em Andamento</option>
             <option value="Entregue">Entregue</option>
           </select>
         </div>
@@ -521,10 +526,14 @@ export default function Rotas() {
                       statusTexto = 'Entregue';
                       badgeBg = 'rgba(40, 167, 69, 0.1)';
                       badgeColor = '#28a745';
-                    } else if (entregue > 0 || emTransporte > 0) {
-                      statusTexto = 'Em Transporte';
-                      badgeBg = 'rgba(54, 162, 235, 0.1)';
-                      badgeColor = '#36a2eb';
+                    } else if (emTransporte > 0) {
+                      statusTexto = 'Em Andamento';
+                      badgeBg = 'rgba(16, 185, 129, 0.14)';
+                      badgeColor = '#059669';
+                    } else if (entregue > 0) {
+                      statusTexto = 'Em Andamento';
+                      badgeBg = 'rgba(54, 162, 235, 0.12)';
+                      badgeColor = '#0284c7';
                     }
                   }
 
@@ -568,7 +577,17 @@ export default function Rotas() {
                         </span>
                       </td>
                       <td style={{ padding: '16px 8px', textAlign: 'center' }}>
-                        <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
+                        <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                          {emTransporte > 0 && (
+                            <button
+                              onClick={(e) => { e.stopPropagation(); navigate(`/mapa?idLote=${rota.IDLote}&focarMotorista=true`); }}
+                              style={{ background: '#10b981', border: 'none', color: '#ffffff', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                              title="Abrir mapa focado no motorista em tempo real"
+                            >
+                              <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#ffffff', display: 'inline-block' }} />
+                              Ver ao vivo
+                            </button>
+                          )}
                           <button 
                             onClick={(e) => { e.stopPropagation(); navigate(`/mapa?idLote=${rota.IDLote}`); }}
                             style={{ background: '#e3fafc', border: 'none', color: '#0c8599', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer' }}

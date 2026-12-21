@@ -101,9 +101,9 @@ export default function Dashboard() {
   const [lotesDia, setLotesDia] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const fetchDashboardData = async () => {
+  const fetchDashboardData = async (silent = false) => {
     if (!user) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       // 1. Dashboard KPIs
       const resultDash = await buscarDashboard(user.idEmpresa);
@@ -111,7 +111,7 @@ export default function Dashboard() {
         setData(resultDash[0]);
       }
 
-      // 2. Tabela de entregas em andamento para a data de hoje (fuso local)
+      // 2. Tabela: rotas do dia de hoje + qualquer rota com entrega em andamento no momento
       const today = new Date();
       const yyyy = today.getFullYear();
       const mm = String(today.getMonth() + 1).padStart(2, '0');
@@ -121,18 +121,22 @@ export default function Dashboard() {
         user.idEmpresa,
         '', // Tudo do administrador
         todayStr,
-        todayStr
+        todayStr,
+        false,
+        true // incluirEmAndamento: inclui rotas com entrega Em Progresso/Em Transporte independente da data
       );
       setLotesDia(resultLotes || []);
     } catch (err) {
       console.error('Erro ao buscar dados do dashboard:', err);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchDashboardData();
+    fetchDashboardData(false);
+    const interval = setInterval(() => fetchDashboardData(true), 15000);
+    return () => clearInterval(interval);
   }, [user]);
 
   // Gráficos circulares auxiliares
@@ -197,7 +201,7 @@ export default function Dashboard() {
           <p style={{ fontSize: '0.88rem', color: '#6c757d', margin: '4px 0 0 0', fontWeight: 500 }}>Análise de Entregas Geral</p>
         </div>
         <button 
-          onClick={fetchDashboardData}
+          onClick={() => fetchDashboardData(false)}
           style={{
             background: '#ffffff',
             border: '1.5px solid #eaeaea',
@@ -391,7 +395,7 @@ export default function Dashboard() {
                 Entregas em andamento por motorista
               </h3>
               <p style={{ fontSize: '0.82rem', color: '#6c757d', margin: '4px 0 0 0', fontWeight: 500 }}>
-                Relação atual do motorista para entregas do dia!
+                Rotas do dia e entregas em andamento em tempo real
               </p>
             </div>
             {/* Botão Roxo */}
@@ -432,7 +436,7 @@ export default function Dashboard() {
                 {lotesAgrupados.length === 0 ? (
                   <tr>
                     <td colSpan={5} style={{ padding: '24px 12px', textAlign: 'center', color: '#868e96', fontSize: '0.9rem', fontWeight: 600 }}>
-                      Nenhuma rota cadastrada para o dia de hoje.
+                      Nenhuma rota cadastrada para hoje ou em andamento no momento.
                     </td>
                   </tr>
                 ) : (
@@ -457,16 +461,27 @@ export default function Dashboard() {
                         statusTexto = 'Entregue';
                         badgeBg = 'rgba(40, 167, 69, 0.1)';
                         badgeColor = '#28a745';
-                      } else if (entregue > 0 || emTransporte > 0) {
-                        statusTexto = 'Em Transporte';
-                        badgeBg = 'rgba(54, 162, 235, 0.1)';
-                        badgeColor = '#36a2eb';
+                      } else if (emTransporte > 0) {
+                        statusTexto = 'Em Andamento';
+                        badgeBg = 'rgba(16, 185, 129, 0.14)';
+                        badgeColor = '#059669';
+                      } else if (entregue > 0) {
+                        statusTexto = 'Em Andamento';
+                        badgeBg = 'rgba(54, 162, 235, 0.12)';
+                        badgeColor = '#0284c7';
                       }
                     }
 
                     return (
-                      <tr key={idx} onClick={() => navigate(`/mapa?idLote=${lote.IDLote}`)} style={{ cursor: 'pointer' }}>
-                        <td style={{ fontWeight: 700, color: '#495057' }}>{lote.IDLote}</td>
+                      <tr key={idx} onClick={() => navigate(`/mapa?idLote=${lote.IDLote}${emTransporte > 0 ? '&focarMotorista=true' : ''}`)} style={{ cursor: 'pointer' }}>
+                        <td style={{ fontWeight: 700, color: '#495057' }}>
+                          <div>#{lote.IDLote}</div>
+                          {lote.Observacoes && (
+                            <div style={{ fontSize: '0.72rem', fontWeight: 500, color: '#64748b', marginTop: '2px' }}>
+                              {lote.Observacoes}
+                            </div>
+                          )}
+                        </td>
                         <td>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                             <div style={{ width: '36px', height: '36px', borderRadius: '50%', background: '#f3e8ff', color: '#7c22e8', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: '0.8rem', flexShrink: 0 }}>
@@ -489,18 +504,38 @@ export default function Dashboard() {
                             fontWeight: 700,
                             padding: '5px 12px',
                             borderRadius: '20px',
-                            display: 'inline-block'
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '6px'
                           }}>
+                            {emTransporte > 0 && (
+                              <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#10b981', display: 'inline-block' }} />
+                            )}
                             {statusTexto}
                           </span>
                         </td>
                         <td style={{ textAlign: 'center' }}>
-                          <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
-                            <button 
-                              onClick={(e) => { e.stopPropagation(); navigate(`/mapa?idLote=${lote.IDLote}`); }}
-                              style={{ background: '#e3fafc', border: 'none', color: '#0c8599', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer' }}
+                          <div style={{ display: 'flex', gap: '6px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                            <button
+                              onClick={(e) => { e.stopPropagation(); navigate(`/mapa?idLote=${lote.IDLote}&focarMotorista=true`); }}
+                              style={{
+                                background: '#10b981',
+                                border: 'none',
+                                color: '#ffffff',
+                                padding: '6px 10px',
+                                borderRadius: '6px',
+                                fontSize: '0.75rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                boxShadow: '0 2px 6px rgba(16, 185, 129, 0.25)'
+                              }}
+                              title="Abrir mapa já focado no motorista ao vivo"
                             >
-                              Ver Rota
+                              <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#ffffff', display: 'inline-block' }} />
+                              Ver ao vivo
                             </button>
                             <button 
                               onClick={(e) => { e.stopPropagation(); navigate(`/entregas?idLote=${lote.IDLote}`); }}

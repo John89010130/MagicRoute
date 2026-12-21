@@ -18,6 +18,8 @@ export default function Mapa() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const idLote = searchParams.get('idLote') || '';
+  const autoFocarMotorista = searchParams.get('focarMotorista') === 'true';
+  const autoFocusedRef = useRef<boolean>(false);
   const [entregas, setEntregas] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [routePath, setRoutePath] = useState<Array<{ lat: number; lng: number }>>([]);
@@ -335,10 +337,9 @@ export default function Mapa() {
     });
 
     // Se houver uma entrega em transporte/ativa, buscar a localização mais recente desse pedido específico
-    const inTransit = entregas.find(ent => {
-      const status = (ent.StatusEntrega || ent.STATUSENTREGA || ent.situacaoentrega || '').toLowerCase();
-      return status.includes('transporte');
-    });
+    const inTransit = entregas.find(ent =>
+      isStatusEmTransporte(ent.StatusEntrega || ent.STATUSENTREGA || ent.situacaoentrega)
+    );
 
     if (inTransit) {
       const numPedActive = String(inTransit.NumeroPedido || inTransit.NUMEROPEDIDO || '');
@@ -380,10 +381,9 @@ export default function Mapa() {
   };
 
   const getActiveDelivery = () => {
-    const inTransit = entregas.find(ent => {
-      const status = (ent.StatusEntrega || ent.STATUSENTREGA || ent.situacaoentrega || '').toLowerCase();
-      return status.includes('transporte');
-    });
+    const inTransit = entregas.find(ent =>
+      isStatusEmTransporte(ent.StatusEntrega || ent.STATUSENTREGA || ent.situacaoentrega)
+    );
     if (inTransit) return inTransit;
 
     if (driverLocation) {
@@ -417,9 +417,23 @@ export default function Mapa() {
   const focusOnDriver = () => {
     if (map && driverLocation) {
       map.panTo({ lat: Number(driverLocation.Latitude), lng: Number(driverLocation.Longitude) });
-      map.setZoom(15);
+      map.setZoom(16);
+      setPreserveViewport(true);
     }
   };
+
+  // Se a página foi aberta via botão "Ver ao vivo" (?focarMotorista=true), foca automaticamente no motorista assim que o GPS carregar
+  useEffect(() => {
+    if (!autoFocarMotorista || autoFocusedRef.current || !map || !driverLocation) return;
+    const lat = Number(driverLocation.Latitude);
+    const lng = Number(driverLocation.Longitude);
+    if (!isNaN(lat) && !isNaN(lng) && lat !== 0 && lng !== 0) {
+      autoFocusedRef.current = true;
+      setPreserveViewport(true);
+      map.panTo({ lat, lng });
+      map.setZoom(16);
+    }
+  }, [autoFocarMotorista, map, driverLocation]);
 
   const handleRecenterRoute = () => {
     if (!map || entregas.length === 0) return;
