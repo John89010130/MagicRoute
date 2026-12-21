@@ -1,8 +1,8 @@
 {
-  "version": "1.0.4",
-  "versionCode": 5,
-  "releaseDate": "2026-12-20",
-  "title": "MagicRoute v1.0.4 Disponível!",
-  "notes": "• Novo motor nativo Android de GPS em segundo plano (MagicGpsService): captura e envia localização direto em Java a cada 10s sem depender do WebView.\n• Continua transmitindo normalmente com Waze/Maps em tela cheia, sem janela PiP ou com a tela bloqueada.\n• Fila offline nativa (até 500 pontos) com reenvio automático ao recuperar sinal 4G.\n• Notificação persistente mostrando horário do último envio ao vivo.",
+  "version": "1.0.5",
+  "versionCode": 6,
+  "releaseDate": "2026-12-21",
+  "title": "MagicRoute v1.0.5 — Blindagem de Segurança e Estabilidade",
+  "notes": "• Novo login seguro com sessão autenticada (JWT) e senhas criptografadas.\n• GPS nativo em segundo plano atualizado com autenticação por sessão.\n• Rastreamento contínuo preservado ao trocar de aba no aplicativo.\n• Correções no mapa mobile, botão Voltar ao Depósito, proteção offline e performance.",
   "apkUrl": "https://github.com/John89010130/MagicRoute/raw/main/app-debug.apk"
 }

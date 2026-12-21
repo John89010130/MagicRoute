@@ -1,90 +1,157 @@
 import { Router, Request, Response } from 'express';
-import { execAndRespond, sanitize, requireParam } from '../services/sql.service';
+import { getPool, sql } from '../config/database';
+import { signAuthToken, verifyAndUpgradePassword } from '../middleware/auth';
 
 const router = Router();
 
-// ==========================================
-// AUTENTICAÇÃO - MagicRoute (startapp_magicroute)
-// ==========================================
+const DB_NAME_REGEX = /^[a-zA-Z0-9_]+$/;
 
 /**
  * GET /api/auth/url-cliente
- * Busca empresa pelo CNPJ (MagicRoute)
+ * Busca empresa pelo CNPJ (MagicRoute) - parametrizado e retorna apenas campos públicos necessários
  */
 router.get('/url-cliente', async (req: Request, res: Response) => {
-  const cnpj = sanitize(req.query.CNPJ as string || '');
-  if (!requireParam(cnpj, 'CNPJ', res)) return;
-
-  const query = `SELECT * FROM startapp_magicroute..empresas WHERE CNPJ = '${cnpj}'`;
-  await execAndRespond(query, res);
-});
-
-/**
- * GET /api/auth/busca-usuario
- * Login de usuário (MagicRoute)
- */
-router.get('/busca-usuario', async (req: Request, res: Response) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '');
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
-
-  const rawTipoPessoa = req.query.TipoPessoa as string || '';
-  if (!requireParam(rawTipoPessoa, 'TipoPessoa', res)) return;
-
-  let tipoPessoa = 'M';
-  if (rawTipoPessoa.toLowerCase() === 'administrador' || rawTipoPessoa.toUpperCase() === 'A') {
-    tipoPessoa = 'A';
+  try {
+    const rawCnpj = String(req.query.CNPJ || '').trim();
+    if (!rawCnpj) {
+      return res.status(400).json({ mensagem: 'Parâmetro CNPJ não fornecido.' });
+    }
+    const digits = rawCnpj.replace(/\D/g, '');
+    const pool = await getPool();
+    const result = await pool.request()
+      .input('cnpjRaw', sql.VarChar(40), rawCnpj)
+      .input('cnpjDigits', sql.VarChar(20), digits)
+      .query(`
+        SELECT IDEmpresa, NomeEmpresa, CNPJ
+        FROM startapp_magicroute..Empresas
+        WHERE CNPJ = @cnpjRaw
+           OR REPLACE(REPLACE(REPLACE(CNPJ, '.', ''), '/', ''), '-', '') = @cnpjDigits
+      `);
+    res.json(result.recordset);
+  } catch (err: any) {
+    console.error('[AUTH url-cliente]', err?.message);
+    res.status(500).json({ mensagem: 'Erro ao consultar empresa.' });
   }
-  tipoPessoa = sanitize(tipoPessoa);
+});
 
-  const codigo = sanitize(req.query.Codigo as string || '');
-  if (!requireParam(codigo, 'Codigo', res)) return;
+/**
+ * POST /api/auth/login
+ * Login seguro via POST JSON (senha nunca trafega na URL), validação bcrypt + migração transparente, emite JWT
+ */
+router.post('/login', async (req: Request, res: Response) => {
+  try {
+    const idEmpresa = Number(req.body.IdEmpresa ?? req.body.idEmpresa ?? req.body.IDEmpresa);
+    const rawTipoPessoa = String(req.body.TipoPessoa ?? req.body.tipoPessoa ?? '').trim();
+    const codigo = Number(req.body.Codigo ?? req.body.codigo);
+    const senha = String(req.body.Senha ?? req.body.senha ?? '');
 
-  const senha = sanitize(req.query.Senha as string || '');
-  if (!requireParam(senha, 'Senha', res)) return;
+    if (!idEmpresa || isNaN(idEmpresa) || !codigo || isNaN(codigo) || !senha || !rawTipoPessoa) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Informe empresa, perfil, código e senha.' });
+    }
 
-  const query = `SELECT * FROM startapp_magicroute..Usuarios
-    WHERE idempresa = '${idEmpresa}'
-      AND tipopessoa IN ('${tipoPessoa}', 'A/M')
-      AND codigo = '${codigo}'
-      AND senha = '${senha}'
-      AND (Situacao IS NULL OR UPPER(LTRIM(RTRIM(Situacao))) = 'ATIVO')`;
-  await execAndRespond(query, res);
+    const isAdminLogin = rawTipoPessoa.toLowerCase() === 'administrador' || rawTipoPessoa.toUpperCase() === 'A';
+    const tipoEsperado = isAdminLogin ? 'A' : 'M';
+
+    const pool = await getPool();
+    const result = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigo', sql.Int, codigo)
+      .input('tipoEsperado', sql.VarChar(10), tipoEsperado)
+      .query(`
+        SELECT IDEmpresa, Codigo, Nome, TipoPessoa, Situacao, Senha
+        FROM startapp_magicroute..Usuarios
+        WHERE IDEmpresa = @idEmpresa
+          AND Codigo = @codigo
+          AND TipoPessoa IN (@tipoEsperado, 'A/M')
+      `);
+
+    if (result.recordset.length === 0) {
+      return res.status(401).json({ sucesso: false, mensagem: 'Código, perfil ou senha inválidos.' });
+    }
+
+    const usuario = result.recordset[0];
+    const situacao = String(usuario.Situacao || 'Ativo').trim().toUpperCase();
+    if (situacao !== 'ATIVO') {
+      return res.status(403).json({ sucesso: false, mensagem: 'Usuário inativo. Procure o administrador da empresa.' });
+    }
+
+    const senhaOk = await verifyAndUpgradePassword(senha, String(usuario.Senha || ''), idEmpresa, codigo);
+    if (!senhaOk) {
+      return res.status(401).json({ sucesso: false, mensagem: 'Código, perfil ou senha inválidos.' });
+    }
+
+    const nomeUsuario = String(usuario.Nome || `Usuário #${usuario.Codigo}`);
+    const tipoPessoaAtivo: 'Administrador' | 'Motorista' = isAdminLogin ? 'Administrador' : 'Motorista';
+    const token = signAuthToken({
+      idEmpresa,
+      codigo: Number(usuario.Codigo),
+      nomeUsuario,
+      tipoPessoa: String(usuario.TipoPessoa || tipoEsperado),
+      tipoPessoaAtivo,
+    });
+
+    res.json({
+      sucesso: true,
+      token,
+      usuario: {
+        IDEmpresa: idEmpresa,
+        Codigo: usuario.Codigo,
+        Nome: nomeUsuario,
+        NomeUsuario: nomeUsuario,
+        TipoPessoa: usuario.TipoPessoa,
+        TipoPessoaAtivo: tipoPessoaAtivo,
+        Situacao: usuario.Situacao || 'Ativo',
+      },
+    });
+  } catch (err: any) {
+    console.error('[AUTH login]', err?.message);
+    res.status(500).json({ sucesso: false, mensagem: 'Erro interno ao autenticar.' });
+  }
+});
+
+/**
+ * GET /api/auth/busca-usuario (Descontinuado por segurança - senha não pode trafegar em GET)
+ */
+router.get('/busca-usuario', (_req: Request, res: Response) => {
+  res.status(410).json({ mensagem: 'Endpoint descontinuado por segurança. Utilize POST /api/auth/login.' });
 });
 
 // ==========================================
-// AUTENTICAÇÃO - App Rotas (apps)
+// AUTENTICAÇÃO - App Rotas (apps) - Parametrizado
 // ==========================================
-
-/**
- * GET /api/auth/empresa
- * Busca empresa pelo CNPJ (App Rotas)
- */
 router.get('/empresa', async (req: Request, res: Response) => {
-  const cnpj = sanitize(req.query.cnpj as string || '');
-  if (!requireParam(cnpj, 'cnpj', res)) return;
-
-  const query = `SELECT * FROM apps..Empresas WHERE cnpj = REPLACE(REPLACE(REPLACE(CAST('${cnpj}' AS VARCHAR(100)),'.',''),'/',''),'-','')`;
-  await execAndRespond(query, res);
+  try {
+    const cnpj = String(req.query.cnpj || '').replace(/\D/g, '');
+    if (!cnpj) return res.status(400).json({ mensagem: 'Parâmetro cnpj não fornecido.' });
+    const pool = await getPool();
+    const result = await pool.request()
+      .input('cnpj', sql.VarChar(20), cnpj)
+      .query(`SELECT * FROM apps..Empresas WHERE REPLACE(REPLACE(REPLACE(CAST(cnpj AS VARCHAR(100)),'.',''),'/',''),'-','') = @cnpj`);
+    res.json(result.recordset);
+  } catch (err: any) {
+    console.error('[AUTH empresa]', err?.message);
+    res.status(500).json({ mensagem: 'Erro ao consultar empresa.' });
+  }
 });
 
-/**
- * GET /api/auth/login-motorista
- * Login do motorista (App Rotas)
- */
 router.get('/login-motorista', async (req: Request, res: Response) => {
-  const bd = sanitize(req.query.bd as string || '');
-  if (!requireParam(bd, 'bd', res)) return;
-
-  const codigoMotorista = sanitize(req.query.CodigoMotorista as string || '');
-  if (!requireParam(codigoMotorista, 'CodigoMotorista', res)) return;
-
-  const senhaMotorista = sanitize(req.query.SenhaMotorista as string || '');
-  if (!requireParam(senhaMotorista, 'SenhaMotorista', res)) return;
-
-  const query = `SELECT CODIGOMOTORISTA as Codigo, SenhaMotorista as Senha, nome as Motorista
-    FROM ${bd}..motoristas
-    WHERE CODIGOMOTORISTA = ${codigoMotorista} AND SenhaMotorista = ${senhaMotorista}`;
-  await execAndRespond(query, res);
+  try {
+    const bd = String(req.query.bd || '').trim();
+    const codigoMotorista = Number(req.query.CodigoMotorista);
+    const senhaMotorista = String(req.query.SenhaMotorista || '');
+    if (!bd || !DB_NAME_REGEX.test(bd) || isNaN(codigoMotorista) || !senhaMotorista) {
+      return res.status(400).json({ mensagem: 'Parâmetros inválidos.' });
+    }
+    const pool = await getPool();
+    const result = await pool.request()
+      .input('cod', sql.Int, codigoMotorista)
+      .input('sen', sql.VarChar(100), senhaMotorista)
+      .query(`SELECT CODIGOMOTORISTA as Codigo, nome as Motorista FROM [${bd}]..motoristas WHERE CODIGOMOTORISTA = @cod AND SenhaMotorista = @sen`);
+    res.json(result.recordset);
+  } catch (err: any) {
+    console.error('[AUTH login-motorista]', err?.message);
+    res.status(500).json({ mensagem: 'Erro ao autenticar motorista.' });
+  }
 });
 
 export default router;

@@ -56,7 +56,7 @@ public class MagicGpsService extends Service {
     public static final String EXTRA_NUMERO_PEDIDO = "numeroPedido";
     public static final String EXTRA_NOME_CLIENTE = "nomeCliente";
     public static final String EXTRA_API_URL = "apiUrl";
-    public static final String EXTRA_API_KEY = "apiKey";
+    public static final String EXTRA_AUTH_TOKEN = "authToken";
 
     private LocationManager locationManager;
     private LocationListener locationListener;
@@ -74,7 +74,7 @@ public class MagicGpsService extends Service {
     private String numeroPedido = "";
     private String nomeCliente = "";
     private String apiUrl = "https://api.startapp.net.br";
-    private String apiKey = "minha-chave-secreta-123";
+    private String authToken = "";
 
     @Override
     public void onCreate() {
@@ -103,8 +103,8 @@ public class MagicGpsService extends Service {
             nomeCliente = safeStr(intent.getStringExtra(EXTRA_NOME_CLIENTE));
             String urlExtra = safeStr(intent.getStringExtra(EXTRA_API_URL));
             if (!urlExtra.isEmpty()) apiUrl = urlExtra.replaceAll("/+$", "");
-            String keyExtra = safeStr(intent.getStringExtra(EXTRA_API_KEY));
-            if (!keyExtra.isEmpty()) apiKey = keyExtra;
+            String tokenExtra = safeStr(intent.getStringExtra(EXTRA_AUTH_TOKEN));
+            if (!tokenExtra.isEmpty()) authToken = tokenExtra;
             saveSessionPrefs();
         } else {
             // Reinício automático pelo Android (START_STICKY): recarrega sessão salva
@@ -315,7 +315,9 @@ public class MagicGpsService extends Service {
             conn.setReadTimeout(10000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setRequestProperty("x-api-key", apiKey);
+            if (authToken != null && !authToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + authToken);
+            }
             conn.setRequestProperty("ngrok-skip-browser-warning", "true");
 
             JSONObject body = new JSONObject();
@@ -413,7 +415,7 @@ public class MagicGpsService extends Service {
                 .putString(EXTRA_NUMERO_PEDIDO, numeroPedido)
                 .putString(EXTRA_NOME_CLIENTE, nomeCliente)
                 .putString(EXTRA_API_URL, apiUrl)
-                .putString(EXTRA_API_KEY, apiKey)
+                .putString(EXTRA_AUTH_TOKEN, authToken)
                 .apply();
     }
 
@@ -424,7 +426,7 @@ public class MagicGpsService extends Service {
         numeroPedido = prefs.getString(EXTRA_NUMERO_PEDIDO, "");
         nomeCliente = prefs.getString(EXTRA_NOME_CLIENTE, "");
         apiUrl = prefs.getString(EXTRA_API_URL, "https://api.startapp.net.br");
-        apiKey = prefs.getString(EXTRA_API_KEY, "minha-chave-secreta-123");
+        authToken = prefs.getString(EXTRA_AUTH_TOKEN, "");
     }
 
     private void clearSessionPrefs() {
@@ -433,6 +435,7 @@ public class MagicGpsService extends Service {
                 .remove(EXTRA_ID_LOTE)
                 .remove(EXTRA_NUMERO_PEDIDO)
                 .remove(EXTRA_NOME_CLIENTE)
+                .remove(EXTRA_AUTH_TOKEN)
                 .apply();
     }
 

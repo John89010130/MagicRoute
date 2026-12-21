@@ -5,221 +5,342 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const mssql_1 = __importDefault(require("mssql"));
-const sql_service_1 = require("../services/sql.service");
 const database_1 = require("../config/database");
+const auth_1 = require("../middleware/auth");
+const google_service_1 = require("../services/google.service");
+const routing_service_1 = require("../services/routing.service");
+const logs_routes_1 = require("./logs.routes");
 const router = (0, express_1.Router)();
+const DB_NAME_REGEX = /^[a-zA-Z0-9_]+$/;
 // ==========================================
 // ENTREGAS - MagicRoute (startapp_magicroute)
 // ==========================================
 /**
  * GET /api/entregas/por-data
- * Busca entregas por data (agrupado por lote)
+ * Busca entregas por data (agrupado por lote) - parametrizado e isolado por empresa/motorista
  */
 router.get('/por-data', async (req, res) => {
-    const idEmpresa = (0, sql_service_1.sanitize)(req.query.IdEmpresa || '');
-    if (!(0, sql_service_1.requireParam)(idEmpresa, 'IdEmpresa', res))
-        return;
-    const codigoMotorista = (0, sql_service_1.sanitize)(req.query.CodigoMotorista || '');
-    let dataInicial = (0, sql_service_1.sanitize)(req.query.DataInicial || '');
-    let dataFinal = (0, sql_service_1.sanitize)(req.query.DataFinal || '');
-    if (dataInicial && !dataFinal)
-        dataFinal = dataInicial;
-    let whereConds = [`lot.IDEmpresa = ${idEmpresa}`];
-    if (codigoMotorista) {
-        whereConds.push(`lot.CodigoMotorista = ${codigoMotorista}`);
+    try {
+        const idEmpresa = Number(req.auth?.idEmpresa);
+        if (!idEmpresa || isNaN(idEmpresa)) {
+            return res.status(401).json({ mensagem: 'Sessão inválida.' });
+        }
+        const isMotoristaSessao = req.auth?.tipoPessoaAtivo === 'Motorista' || String(req.auth?.tipoPessoa || '').toUpperCase() === 'M';
+        const codMotRaw = isMotoristaSessao ? String(req.auth?.codigo || '') : String(req.query.CodigoMotorista || '').trim();
+        const codMot = codMotRaw && !isNaN(Number(codMotRaw)) ? Number(codMotRaw) : null;
+        const dataInicial = String(req.query.DataInicial || '').trim();
+        const dataFinal = String(req.query.DataFinal || '').trim() || dataInicial;
+        const pool = await (0, database_1.getPool)();
+        const request = pool.request().input('idEmpresa', mssql_1.default.Int, idEmpresa);
+        const whereConds = ['lot.IDEmpresa = @idEmpresa'];
+        if (codMot !== null && codMot > 0) {
+            request.input('codMot', mssql_1.default.Int, codMot);
+            whereConds.push('lot.CodigoMotorista = @codMot');
+        }
+        if (dataInicial) {
+            request.input('dataInicial', mssql_1.default.VarChar(20), dataInicial);
+            request.input('dataFinal', mssql_1.default.VarChar(20), dataFinal);
+            whereConds.push(`(
+        lot.DataLote = @dataInicial
+        OR TRY_CAST(lot.DataLote AS DATE) BETWEEN TRY_CAST(@dataInicial AS DATE) AND TRY_CAST(@dataFinal AS DATE)
+        OR TRY_CAST(ent.DataEntrega AS DATE) BETWEEN TRY_CAST(@dataInicial AS DATE) AND TRY_CAST(@dataFinal AS DATE)
+      )`);
+        }
+        const result = await request.query(`
+      SELECT
+        lot.IDLote,
+        lot.IDEmpresa,
+        lot.DataLote AS DataEntrega,
+        lot.CodigoMotorista,
+        MAX(u.Nome) AS NomeMotorista,
+        MAX(locSaida.NomeLocal) AS LocalSaida,
+        MAX(locChegada.NomeLocal) AS LocalChegada,
+        MAX(vei.Veiculo) AS Veiculo,
+        MAX(vei.UrlVeiculo) AS UrlVeiculo,
+        MAX(vei.PlacaEntrega) AS PlacaEntrega,
+        lot.HoraSaidaPrevista,
+        lot.HoraRetornoPrevista,
+        MAX(lot.Observacoes) AS Observacoes,
+        COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Pendente' THEN ent.NumeroPedido END) AS Pendente,
+        COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Entregue' THEN ent.NumeroPedido END) AS Entregue,
+        COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Em Transporte' OR ent.StatusEntrega = 'EM_ROTA' THEN ent.NumeroPedido END) AS EmTransporte,
+        COUNT(DISTINCT ent.NumeroPedido) AS Total,
+        ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
+        lot.StatusRoteirizacao
+      FROM startapp_magicroute..Lotes lot
+      LEFT JOIN startapp_magicroute..Usuarios u ON u.IDEmpresa = lot.IDEmpresa AND u.Codigo = CAST(lot.CodigoMotorista AS NVARCHAR) AND u.TipoPessoa IN ('M', 'A/M')
+      LEFT JOIN startapp_magicroute..Veiculos vei ON vei.IdEmpresa = lot.IDEmpresa AND vei.CodigoVeiculo = lot.CodigoVeiculo
+      LEFT JOIN startapp_magicroute..Locais locSaida ON locSaida.IDEmpresa = lot.IDEmpresa AND locSaida.CodigoLocal = lot.CodigoLocalSaida
+      LEFT JOIN startapp_magicroute..Locais locChegada ON locChegada.IDEmpresa = lot.IDEmpresa AND locChegada.CodigoLocal = lot.CodigoLocalChegada
+      LEFT JOIN startapp_magicroute..LotesEntregas ent ON ent.IDEmpresa = lot.IDEmpresa AND ent.IDLote = lot.IDLote
+      WHERE ${whereConds.join(' AND ')}
+      GROUP BY lot.IDLote, lot.IDEmpresa, lot.DataLote, lot.CodigoMotorista, lot.HoraSaidaPrevista, lot.HoraRetornoPrevista, lot.Situacao, lot.StatusRoteirizacao
+      ORDER BY lot.IDLote DESC
+    `);
+        res.json(result.recordset);
     }
-    if (dataInicial) {
-        whereConds.push(`(
-      lot.DataLote = '${dataInicial}'
-      OR TRY_CAST(lot.DataLote AS DATE) BETWEEN TRY_CAST('${dataInicial}' AS DATE) AND TRY_CAST('${dataFinal}' AS DATE)
-      OR TRY_CAST(ent.DataEntrega AS DATE) BETWEEN TRY_CAST('${dataInicial}' AS DATE) AND TRY_CAST('${dataFinal}' AS DATE)
-    )`);
+    catch (err) {
+        console.error('[ENTREGAS por-data]', err?.message);
+        res.status(500).json({ mensagem: 'Erro ao buscar lotes por data.' });
     }
-    const query = `SELECT
-    lot.IDLote,
-    lot.IDEmpresa,
-    lot.DataLote AS DataEntrega,
-    lot.CodigoMotorista,
-    MAX(u.Nome) AS NomeMotorista,
-    MAX(locSaida.NomeLocal) AS LocalSaida,
-    MAX(locChegada.NomeLocal) AS LocalChegada,
-    MAX(vei.Veiculo) AS Veiculo,
-    MAX(vei.UrlVeiculo) AS UrlVeiculo,
-    MAX(vei.PlacaEntrega) AS PlacaEntrega,
-    lot.HoraSaidaPrevista,
-    lot.HoraRetornoPrevista,
-    MAX(lot.Observacoes) AS Observacoes,
-    COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Pendente' THEN ent.NumeroPedido END) AS Pendente,
-    COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Entregue' THEN ent.NumeroPedido END) AS Entregue,
-    COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Em Transporte' OR ent.StatusEntrega = 'EM_ROTA' THEN ent.NumeroPedido END) AS EmTransporte,
-    COUNT(DISTINCT ent.NumeroPedido) AS Total,
-    ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
-    lot.StatusRoteirizacao
-    FROM startapp_magicroute..Lotes lot
-    LEFT JOIN startapp_magicroute..Usuarios u ON u.IDEmpresa = lot.IDEmpresa AND u.Codigo = CAST(lot.CodigoMotorista AS NVARCHAR) AND u.TipoPessoa IN ('M', 'A/M')
-    LEFT JOIN startapp_magicroute..Veiculos vei ON vei.IdEmpresa = lot.IDEmpresa AND vei.CodigoVeiculo = lot.CodigoVeiculo
-    LEFT JOIN startapp_magicroute..Locais locSaida ON locSaida.IDEmpresa = lot.IDEmpresa AND locSaida.CodigoLocal = lot.CodigoLocalSaida
-    LEFT JOIN startapp_magicroute..Locais locChegada ON locChegada.IDEmpresa = lot.IDEmpresa AND locChegada.CodigoLocal = lot.CodigoLocalChegada
-    LEFT JOIN startapp_magicroute..LotesEntregas ent ON ent.IDEmpresa = lot.IDEmpresa AND ent.IDLote = lot.IDLote
-    WHERE ${whereConds.join(' AND ')}
-    GROUP BY lot.IDLote, lot.IDEmpresa, lot.DataLote, lot.CodigoMotorista, lot.HoraSaidaPrevista, lot.HoraRetornoPrevista, lot.Situacao, lot.StatusRoteirizacao
-    ORDER BY lot.IDLote DESC`;
-    await (0, sql_service_1.execAndRespond)(query, res);
 });
 /**
  * GET /api/entregas/por-lote
  * Busca entregas de um lote específico
  */
 router.get('/por-lote', async (req, res) => {
-    const idEmpresa = (0, sql_service_1.sanitize)(req.query.IdEmpresa || '');
-    if (!(0, sql_service_1.requireParam)(idEmpresa, 'IdEmpresa', res))
-        return;
-    const codigoMotorista = (0, sql_service_1.sanitize)(req.query.CodigoMotorista || '');
-    if (!(0, sql_service_1.requireParam)(codigoMotorista, 'CodigoMotorista', res))
-        return;
-    const idLote = (0, sql_service_1.sanitize)(req.query.IDLote || '');
-    if (!(0, sql_service_1.requireParam)(idLote, 'IDLote', res))
-        return;
-    const query = `SELECT * FROM startapp_magicroute..Entregas ent
-    WHERE ent.IDEmpresa = ${idEmpresa} AND ent.CodigoMotorista = ${codigoMotorista} AND ent.IDLote = ${idLote}
-    ORDER BY ent.SequenciaRoteirizada, ent.SequenciaOriginal ASC`;
-    await (0, sql_service_1.execAndRespond)(query, res);
+    try {
+        const idEmpresa = Number(req.auth?.idEmpresa);
+        const idLote = Number(req.query.IDLote);
+        const isMotoristaSessao = req.auth?.tipoPessoaAtivo === 'Motorista' || String(req.auth?.tipoPessoa || '').toUpperCase() === 'M';
+        const codigoMotorista = isMotoristaSessao ? Number(req.auth?.codigo) : Number(req.query.CodigoMotorista);
+        if (!idEmpresa || isNaN(idLote) || isNaN(codigoMotorista)) {
+            return res.status(400).json({ mensagem: 'Parâmetros obrigatórios ausentes ou inválidos.' });
+        }
+        const pool = await (0, database_1.getPool)();
+        const result = await pool.request()
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('codigoMotorista', mssql_1.default.Int, codigoMotorista)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        SELECT * FROM startapp_magicroute..Entregas ent
+        WHERE ent.IDEmpresa = @idEmpresa AND ent.CodigoMotorista = @codigoMotorista AND ent.IDLote = @idLote
+        ORDER BY ent.SequenciaRoteirizada, ent.SequenciaOriginal ASC
+      `);
+        res.json(result.recordset);
+    }
+    catch (err) {
+        console.error('[ENTREGAS por-lote]', err?.message);
+        res.status(500).json({ mensagem: 'Erro ao buscar entregas do lote.' });
+    }
 });
 /**
  * PATCH /api/entregas/salvar-hora-saida
- * Atualiza apenas a hora de saída do lote
+ * Atualiza apenas a hora de saída do lote (Admin)
  */
-router.patch('/salvar-hora-saida', async (req, res) => {
-    const { IDEmpresa, IDLote, HoraSaida } = req.body;
-    if (!IDEmpresa || !IDLote)
+router.patch('/salvar-hora-saida', auth_1.requireAdmin, async (req, res) => {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.body.IDLote);
+    const horaSaida = String(req.body.HoraSaida || '').trim().slice(0, 10);
+    if (!idEmpresa || !idLote || isNaN(idLote)) {
         return res.status(400).json({ sucesso: false, mensagem: 'Faltam parâmetros.' });
+    }
     try {
-        await (0, database_1.executeQuery)(`
-      UPDATE startapp_magicroute..Lotes 
-      SET HoraSaidaPrevista = '${(0, sql_service_1.sanitize)(HoraSaida || '')}'
-      WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}
-    `);
+        const pool = await (0, database_1.getPool)();
+        await pool.request()
+            .input('horaSaida', mssql_1.default.NVarChar(10), horaSaida)
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        UPDATE startapp_magicroute..Lotes
+        SET HoraSaidaPrevista = @horaSaida
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
         res.json({ sucesso: true, mensagem: 'Hora atualizada.' });
     }
     catch (err) {
-        res.status(500).json({ sucesso: false, mensagem: err.message });
+        console.error('[ENTREGAS salvar-hora-saida]', err?.message);
+        res.status(500).json({ sucesso: false, mensagem: 'Erro ao atualizar hora de saída.' });
     }
 });
 /**
  * PATCH /api/entregas/salvar-tempo-atendimento
- * Atualiza apenas o tempo de atendimento (parada) do lote
+ * Atualiza apenas o tempo de atendimento (parada) do lote (Admin)
  */
-router.patch('/salvar-tempo-atendimento', async (req, res) => {
-    const { IDEmpresa, IDLote, TempoAtendimento } = req.body;
-    if (!IDEmpresa || !IDLote)
+router.patch('/salvar-tempo-atendimento', auth_1.requireAdmin, async (req, res) => {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.body.IDLote);
+    const { TempoAtendimento } = req.body;
+    if (!idEmpresa || !idLote || isNaN(idLote)) {
         return res.status(400).json({ sucesso: false, mensagem: 'Faltam parâmetros.' });
+    }
     try {
-        const valorSet = TempoAtendimento === null || TempoAtendimento === '' ? 'NULL' : Number(TempoAtendimento);
-        await (0, database_1.executeQuery)(`
-      UPDATE startapp_magicroute..Lotes 
-      SET TempoAtendimento = ${valorSet}
-      WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}
-    `);
+        const tempoNum = TempoAtendimento === null || TempoAtendimento === '' || TempoAtendimento === undefined ? null : Number(TempoAtendimento);
+        if (tempoNum !== null && isNaN(tempoNum)) {
+            return res.status(400).json({ sucesso: false, mensagem: 'Tempo de atendimento inválido.' });
+        }
+        const pool = await (0, database_1.getPool)();
+        await pool.request()
+            .input('tempo', mssql_1.default.Int, tempoNum)
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        UPDATE startapp_magicroute..Lotes
+        SET TempoAtendimento = @tempo
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
         res.json({ sucesso: true, mensagem: 'Tempo de atendimento atualizado.' });
     }
     catch (err) {
-        res.status(500).json({ sucesso: false, mensagem: err.message });
+        console.error('[ENTREGAS salvar-tempo-atendimento]', err?.message);
+        res.status(500).json({ sucesso: false, mensagem: 'Erro ao atualizar tempo de atendimento.' });
     }
 });
 /**
  * PATCH /api/entregas/alterar-motorista
- * Atualiza o motorista designado para o lote
+ * Atualiza o motorista designado para o lote (Admin)
  */
-router.patch('/alterar-motorista', async (req, res) => {
-    const { IDEmpresa, IDLote, CodigoMotorista } = req.body;
-    if (!IDEmpresa || !IDLote || !CodigoMotorista) {
-        return res.status(400).json({ sucesso: false, mensagem: 'Faltam parâmetros (IDEmpresa, IDLote ou CodigoMotorista).' });
+router.patch('/alterar-motorista', auth_1.requireAdmin, async (req, res) => {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.body.IDLote);
+    const codigoMotorista = Number(req.body.CodigoMotorista);
+    if (!idEmpresa || !idLote || isNaN(idLote) || !codigoMotorista || isNaN(codigoMotorista)) {
+        return res.status(400).json({ sucesso: false, mensagem: 'Faltam parâmetros (IDLote ou CodigoMotorista).' });
     }
     try {
-        await (0, database_1.executeQuery)(`
-      UPDATE startapp_magicroute..Lotes 
-      SET CodigoMotorista = ${Number(CodigoMotorista)}
-      WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}
-    `);
+        const pool = await (0, database_1.getPool)();
+        await pool.request()
+            .input('codMot', mssql_1.default.Int, codigoMotorista)
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        UPDATE startapp_magicroute..Lotes
+        SET CodigoMotorista = @codMot
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
         res.json({ sucesso: true, mensagem: 'Motorista do lote alterado com sucesso.' });
     }
     catch (err) {
-        res.status(500).json({ sucesso: false, mensagem: err.message });
+        console.error('[ENTREGAS alterar-motorista]', err?.message);
+        res.status(500).json({ sucesso: false, mensagem: 'Erro ao alterar motorista do lote.' });
     }
 });
 /**
  * PATCH /api/entregas/salvar-data-lote
- * Atualiza a data do lote inteiro e todas as entregas do lote
+ * Atualiza a data do lote inteiro e todas as entregas do lote (Admin)
  */
-router.patch('/salvar-data-lote', async (req, res) => {
-    const { IDEmpresa, IDLote, DataLote } = req.body;
-    if (!IDEmpresa || !IDLote || !DataLote) {
+router.patch('/salvar-data-lote', auth_1.requireAdmin, async (req, res) => {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.body.IDLote);
+    const rawDate = String(req.body.DataLote || '').trim();
+    if (!idEmpresa || !idLote || isNaN(idLote) || !rawDate) {
         return res.status(400).json({ sucesso: false, mensagem: 'Faltam parâmetros.' });
     }
     try {
-        let dateISO = ''; // YYYY-MM-DD
-        let dateBR = ''; // DD/MM/YYYY
-        const cleanDate = (0, sql_service_1.sanitize)(DataLote);
-        if (cleanDate.includes('-')) {
-            const parts = cleanDate.split('-');
-            dateISO = cleanDate;
+        let dateISO = '';
+        let dateBR = '';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+            const parts = rawDate.split('-');
+            dateISO = rawDate;
             dateBR = `${parts[2]}/${parts[1]}/${parts[0]}`;
         }
-        else if (cleanDate.includes('/')) {
-            const parts = cleanDate.split('/');
+        else if (/^\d{2}\/\d{2}\/\d{4}$/.test(rawDate)) {
+            const parts = rawDate.split('/');
             dateISO = `${parts[2]}-${parts[1]}-${parts[0]}`;
-            dateBR = cleanDate;
+            dateBR = rawDate;
         }
         else {
             return res.status(400).json({ sucesso: false, mensagem: 'Formato de data inválido. Use YYYY-MM-DD ou DD/MM/YYYY.' });
         }
-        await (0, database_1.executeQuery)(`
-      UPDATE startapp_magicroute..Lotes 
-      SET DataLote = '${dateISO}'
-      WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}
-    `);
-        await (0, database_1.executeQuery)(`
-      UPDATE startapp_magicroute..LotesEntregas 
-      SET DataEntrega = '${dateBR}'
-      WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}
-    `);
+        const pool = await (0, database_1.getPool)();
+        await pool.request()
+            .input('dateISO', mssql_1.default.VarChar(10), dateISO)
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        UPDATE startapp_magicroute..Lotes
+        SET DataLote = @dateISO
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
+        await pool.request()
+            .input('dateBR', mssql_1.default.VarChar(20), dateBR)
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        UPDATE startapp_magicroute..LotesEntregas
+        SET DataEntrega = @dateBR
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
         res.json({ sucesso: true, mensagem: 'Data do lote e entregas atualizada.' });
     }
     catch (err) {
-        res.status(500).json({ sucesso: false, mensagem: err.message });
+        console.error('[ENTREGAS salvar-data-lote]', err?.message);
+        res.status(500).json({ sucesso: false, mensagem: 'Erro ao atualizar data do lote.' });
     }
 });
-const google_service_1 = require("../services/google.service");
-const routing_service_1 = require("../services/routing.service");
-const logs_routes_1 = require("./logs.routes");
 /**
  * POST /api/entregas/roteirizar
- * Executa roteirização de um lote
+ * Executa roteirização de um lote (valida permissão quando chamado por Motorista)
  */
 router.post('/roteirizar', async (req, res) => {
-    console.log('--- ROTEIRIZAR BODY ---', req.body);
-    const { IDEmpresa, IDLote, OtimizarRota, HoraSaida, TempoAtendimento } = req.body;
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.body.IDLote);
+    const otimizarRota = Number(req.body.OtimizarRota ?? 1);
+    const { HoraSaida, TempoAtendimento } = req.body;
     let mensagemSucesso = '';
-    // Força a gravação síncrona dos valores na base ANTES de rodar a roteirização para evitar corrida com o onBlur
+    if (!idEmpresa || !idLote || isNaN(idLote)) {
+        return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+    }
+    const pool = await (0, database_1.getPool)();
+    // RBAC: se for Motorista, checar se a empresa permite motorista roteirizar
+    const isMotoristaSessao = req.auth?.tipoPessoaAtivo === 'Motorista' || String(req.auth?.tipoPessoa || '').toUpperCase() === 'M';
+    if (isMotoristaSessao) {
+        const permRes = await pool.request()
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .query(`SELECT ISNULL(PermiteMotoristaRoteirizar, 0) AS Permite FROM startapp_magicroute..Empresas WHERE IDEmpresa = @idEmpresa`);
+        if (!permRes.recordset[0]?.Permite) {
+            return res.status(403).json({ sucesso: false, mensagem: 'A empresa não permite roteirização pelo motorista.' });
+        }
+    }
+    // Helper seguro para atualizar SequenciaRoteirizada parametrizada
+    const atualizarSeqEntrega = async (seqVal, opts) => {
+        const r = pool.request()
+            .input('seqVal', mssql_1.default.Int, seqVal)
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote);
+        const ped = String(opts.ped || '').trim();
+        const nf = String(opts.nf || '').trim();
+        const seqOrig = opts.seqOrig ? Number(opts.seqOrig) : null;
+        if (ped && seqOrig && seqOrig > 0) {
+            r.input('ped', mssql_1.default.NVarChar(50), ped).input('seqOrig', mssql_1.default.Int, seqOrig);
+            await r.query(`UPDATE startapp_magicroute..LotesEntregas SET SequenciaRoteirizada = @seqVal WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND NumeroPedido = @ped AND SequenciaOriginal = @seqOrig`);
+        }
+        else if (ped) {
+            r.input('ped', mssql_1.default.NVarChar(50), ped);
+            await r.query(`UPDATE startapp_magicroute..LotesEntregas SET SequenciaRoteirizada = @seqVal WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND NumeroPedido = @ped`);
+        }
+        else if (seqOrig && seqOrig > 0) {
+            r.input('seqOrig', mssql_1.default.Int, seqOrig);
+            await r.query(`UPDATE startapp_magicroute..LotesEntregas SET SequenciaRoteirizada = @seqVal WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND SequenciaOriginal = @seqOrig`);
+        }
+        else if (nf) {
+            r.input('nf', mssql_1.default.VarChar(50), nf);
+            await r.query(`UPDATE startapp_magicroute..LotesEntregas SET SequenciaRoteirizada = @seqVal WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND NrNotaFiscal = @nf`);
+        }
+    };
+    // Força a gravação síncrona dos valores na base ANTES de rodar a roteirização
     if (HoraSaida !== undefined || TempoAtendimento !== undefined) {
         try {
-            const horaStr = HoraSaida ? `'${(0, sql_service_1.sanitize)(HoraSaida)}'` : 'HoraSaidaPrevista';
-            const tempoStr = TempoAtendimento === '' || TempoAtendimento === null || TempoAtendimento === undefined ? 'NULL' : Number(TempoAtendimento);
-            await (0, database_1.executeQuery)(`
-        UPDATE startapp_magicroute..Lotes 
-        SET HoraSaidaPrevista = ${HoraSaida !== undefined ? horaStr : 'HoraSaidaPrevista'},
-            TempoAtendimento = ${TempoAtendimento !== undefined ? tempoStr : 'TempoAtendimento'}
-        WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}
-      `);
+            const rUp = pool.request()
+                .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+                .input('idLote', mssql_1.default.Int, idLote);
+            const sets = [];
+            if (HoraSaida !== undefined && HoraSaida !== '') {
+                rUp.input('horaSaida', mssql_1.default.NVarChar(10), String(HoraSaida).trim().slice(0, 10));
+                sets.push('HoraSaidaPrevista = @horaSaida');
+            }
+            if (TempoAtendimento !== undefined) {
+                const tempoNum = TempoAtendimento === '' || TempoAtendimento === null ? null : Number(TempoAtendimento);
+                if (tempoNum === null || !isNaN(tempoNum)) {
+                    rUp.input('tempo', mssql_1.default.Int, tempoNum);
+                    sets.push('TempoAtendimento = @tempo');
+                }
+            }
+            if (sets.length > 0) {
+                await rUp.query(`UPDATE startapp_magicroute..Lotes SET ${sets.join(', ')} WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote`);
+            }
         }
         catch (e) {
             console.error('Erro ao salvar campos opcionais antes da roteirizacao', e);
         }
     }
     try {
-        if (Number(OtimizarRota) !== 0) {
-            // 1. Tenta no master2 (onde as procedures estão localizadas)
-            await (0, database_1.executeQuery)(`EXEC master2..ExecutaRoteirizacao ${Number(IDEmpresa)}, ${Number(IDLote)}, ${Number(OtimizarRota)}`);
+        if (otimizarRota !== 0) {
+            await pool.request()
+                .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+                .input('idLote', mssql_1.default.Int, idLote)
+                .input('otimizar', mssql_1.default.Int, otimizarRota)
+                .query(`EXEC master2..ExecutaRoteirizacao @idEmpresa, @idLote, @otimizar`);
             mensagemSucesso = 'Roteirizado via procedure original no master2.';
         }
         else {
@@ -229,43 +350,50 @@ router.post('/roteirizar', async (req, res) => {
     catch (err2) {
         console.warn('Falhou no master2. Tentando no master...', err2.message);
         try {
-            if (Number(OtimizarRota) !== 0) {
-                // 2. Tenta no master (fallback histórico)
-                await (0, database_1.executeQuery)(`EXEC master..ExecutaRoteirizacao ${Number(IDEmpresa)}, ${Number(IDLote)}, ${Number(OtimizarRota)}`);
+            if (otimizarRota !== 0) {
+                await pool.request()
+                    .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+                    .input('idLote', mssql_1.default.Int, idLote)
+                    .input('otimizar', mssql_1.default.Int, otimizarRota)
+                    .query(`EXEC master..ExecutaRoteirizacao @idEmpresa, @idLote, @otimizar`);
                 mensagemSucesso = 'Roteirizado via procedure no master.';
             }
         }
         catch (err) {
             console.warn('Procedure no master não encontrada ou falhou. Rodando fallback inteligente...', err.message);
             try {
-                // ══════════════════════════════════════════════════════════
-                // FALLBACK: Roteirização Inteligente com Janelas de Tempo
-                // ══════════════════════════════════════════════════════════
-                // Buscar entregas com campos de janela de tempo e locais de saída/chegada
-                const queryGet = `SELECT le.IDEmpresa, le.IDLote, le.NrNotaFiscal, le.NumeroPedido, le.SequenciaOriginal,
-                            le.LatitudeEntrega, le.LongitudeEntrega, 
-                            le.DataEntrega, le.DataEntregaExigida, le.HoraEntregaExigida,
-                            le.HoraRecebimentoInicio1, le.HoraRecebimentoFim1,
-                            le.HoraRecebimentoInicio2, le.HoraRecebimentoFim2,
-                            le.StatusEntrega,
-                            loc.Latitude as LatOrigemSaida, loc.Longitude as LngOrigemSaida,
-                            locCheg.Latitude as LatDestinoChegada, locCheg.Longitude as LngDestinoChegada
-                          FROM startapp_magicroute..LotesEntregas le
-                          INNER JOIN startapp_magicroute..Lotes l ON l.IDLote = le.IDLote AND l.IDEmpresa = le.IDEmpresa
-                          LEFT JOIN startapp_magicroute..Locais loc ON loc.CodigoLocal = l.CodigoLocalSaida AND loc.IDEmpresa = l.IDEmpresa
-                          LEFT JOIN startapp_magicroute..Locais locCheg ON locCheg.CodigoLocal = l.CodigoLocalChegada AND locCheg.IDEmpresa = l.IDEmpresa
-                          WHERE le.IDEmpresa = ${Number(IDEmpresa)} AND le.IDLote = ${Number(IDLote)}`;
-                const entregas = await (0, database_1.executeQuery)(queryGet);
+                const entRes = await pool.request()
+                    .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+                    .input('idLote', mssql_1.default.Int, idLote)
+                    .query(`
+            SELECT le.IDEmpresa, le.IDLote, le.NrNotaFiscal, le.NumeroPedido, le.SequenciaOriginal,
+                   le.LatitudeEntrega, le.LongitudeEntrega,
+                   le.DataEntrega, le.DataEntregaExigida, le.HoraEntregaExigida,
+                   le.HoraRecebimentoInicio1, le.HoraRecebimentoFim1,
+                   le.HoraRecebimentoInicio2, le.HoraRecebimentoFim2,
+                   le.StatusEntrega,
+                   loc.Latitude as LatOrigemSaida, loc.Longitude as LngOrigemSaida,
+                   locCheg.Latitude as LatDestinoChegada, locCheg.Longitude as LngDestinoChegada
+            FROM startapp_magicroute..LotesEntregas le
+            INNER JOIN startapp_magicroute..Lotes l ON l.IDLote = le.IDLote AND l.IDEmpresa = le.IDEmpresa
+            LEFT JOIN startapp_magicroute..Locais loc ON loc.CodigoLocal = l.CodigoLocalSaida AND loc.IDEmpresa = l.IDEmpresa
+            LEFT JOIN startapp_magicroute..Locais locCheg ON locCheg.CodigoLocal = l.CodigoLocalChegada AND locCheg.IDEmpresa = l.IDEmpresa
+            WHERE le.IDEmpresa = @idEmpresa AND le.IDLote = @idLote
+          `);
+                const entregas = entRes.recordset || [];
                 if (entregas.length === 0) {
                     return res.json({ sucesso: true, mensagem: 'Nenhuma entrega encontrada para roteirizar.' });
                 }
-                // Buscar configuração de hora de saída e tempo de atendimento
-                const configResult = await (0, database_1.executeQuery)(`
-          SELECT l.HoraSaidaPrevista, l.TempoAtendimento, e.TempoAtendimentoPadrao 
-          FROM startapp_magicroute..Lotes l
-          INNER JOIN startapp_magicroute..Empresas e ON e.IDEmpresa = l.IDEmpresa
-          WHERE l.IDEmpresa = ${Number(IDEmpresa)} AND l.IDLote = ${Number(IDLote)}
-        `);
+                const configRes = await pool.request()
+                    .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+                    .input('idLote', mssql_1.default.Int, idLote)
+                    .query(`
+            SELECT l.HoraSaidaPrevista, l.TempoAtendimento, e.TempoAtendimentoPadrao
+            FROM startapp_magicroute..Lotes l
+            INNER JOIN startapp_magicroute..Empresas e ON e.IDEmpresa = l.IDEmpresa
+            WHERE l.IDEmpresa = @idEmpresa AND l.IDLote = @idLote
+          `);
+                const configResult = configRes.recordset || [];
                 const horaSaidaConfig = HoraSaida || (configResult.length > 0 ? configResult[0].HoraSaidaPrevista : '08:00') || '08:00';
                 let tempoAtendimentoMin = 5;
                 if (configResult.length > 0) {
@@ -274,7 +402,6 @@ router.post('/roteirizar', async (req, res) => {
                     else if (configResult[0].TempoAtendimentoPadrao !== null)
                         tempoAtendimentoMin = configResult[0].TempoAtendimentoPadrao;
                 }
-                // Coordenadas do local de saída e retorno
                 let origemLat = parseFloat(entregas[0].LatOrigemSaida || '0');
                 let origemLng = parseFloat(entregas[0].LngOrigemSaida || '0');
                 let destinoLat = parseFloat(entregas[0].LatDestinoChegada || '0');
@@ -285,14 +412,12 @@ router.post('/roteirizar', async (req, res) => {
                         return false;
                     return s === 'entregue' || s.includes('concluido') || s.includes('finalizada') || s.includes('entrega realizada');
                 };
-                // Filtrar entregas já concluídas (manter posição, não reordenar; "Nao Entregue" segue pendente!)
                 const entregasConcluidas = entregas.filter((e) => isStatusConcluido(e.StatusEntrega));
                 const entregasPendentes = entregas.filter((e) => !isStatusConcluido(e.StatusEntrega));
-                if (Number(OtimizarRota) === 0) {
+                if (otimizarRota === 0) {
                     mensagemSucesso = 'Recálculo de ETAs mantendo a ordem manual.';
                 }
                 else {
-                    // Preparar dados para o serviço de roteirização
                     const pontosParaRoteirizar = entregasPendentes
                         .map((e) => ({
                         NrNotaFiscal: e.NrNotaFiscal || '',
@@ -318,28 +443,17 @@ router.post('/roteirizar', async (req, res) => {
                         return isNaN(lat) || isNaN(lng) || (lat === 0 && lng === 0);
                     });
                     if (pontosParaRoteirizar.length <= 1 && semCoordenadas.length === entregasPendentes.length) {
-                        // Sem coordenadas válidas – atribuir sequência padrão
                         for (let i = 0; i < entregas.length; i++) {
-                            const nf = entregas[i].NrNotaFiscal || '';
-                            const ped = entregas[i].NumeroPedido || '';
-                            const seqOrig = entregas[i].SequenciaOriginal;
-                            let whereMatch = `IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}`;
-                            if (seqOrig) {
-                                whereMatch += ` AND SequenciaOriginal = ${seqOrig}`;
-                            }
-                            else {
-                                whereMatch += ` AND (NrNotaFiscal = '${nf}' OR NumeroPedido = '${ped}')`;
-                            }
-                            await (0, database_1.executeQuery)(`UPDATE startapp_magicroute..LotesEntregas 
-                                  SET SequenciaRoteirizada = ${i + 1} 
-                                  WHERE ${whereMatch}`);
+                            await atualizarSeqEntrega(i + 1, {
+                                ped: entregas[i].NumeroPedido,
+                                nf: entregas[i].NrNotaFiscal,
+                                seqOrig: entregas[i].SequenciaOriginal,
+                            });
                         }
                         mensagemSucesso = 'Roteirizado por ordem padrão (sem coordenadas suficientes).';
                     }
                     else {
-                        // ═══ ROTEIRIZAÇÃO: DEDUPLICAÇÃO DE MESMA COORDENADA + SUPORTE > 25 PARADAS ═══
                         let rotaOtimizada = [];
-                        // Agrupa entregas no mesmo ponto físico (4 casas decimais ~11m) para economizar waypoints e mantê-las juntas
                         const gruposMap = new Map();
                         for (const p of pontosParaRoteirizar) {
                             const key = `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`;
@@ -348,7 +462,6 @@ router.post('/roteirizar', async (req, res) => {
                             gruposMap.get(key).push(p);
                         }
                         const representantes = Array.from(gruposMap.values()).map(g => g[0]);
-                        // Fallback seguro se o Local de Saída não tiver GPS (evita enviar 0,0 — Oceano Atlântico)
                         if ((isNaN(origemLat) || isNaN(origemLng) || (origemLat === 0 && origemLng === 0)) && representantes.length > 0) {
                             origemLat = representantes[0].lat;
                             origemLng = representantes[0].lng;
@@ -364,8 +477,6 @@ router.post('/roteirizar', async (req, res) => {
                             Boolean(String(p.HoraRecebimentoInicio2 || '').trim()) ||
                             Boolean(String(p.HoraRecebimentoFim2 || '').trim()) ||
                             Boolean(String(p.HoraEntregaExigida || '').trim()));
-                        // Google Directions API TSP aceita no máximo 25 waypoints e NÃO respeita janelas de recebimento;
-                        // quando há janelas cadastradas, usamos o otimizador com janelas diretamente!
                         if (representantes.length <= 25 && !temJanelaHorario) {
                             const waypoints = representantes.map(p => ({ lat: p.lat, lng: p.lng }));
                             try {
@@ -376,18 +487,11 @@ router.post('/roteirizar', async (req, res) => {
                                         const key = `${rep.lat.toFixed(4)},${rep.lng.toFixed(4)}`;
                                         rotaOtimizada.push(...(gruposMap.get(key) || [rep]));
                                     }
-                                    console.log(`[GOOGLE MAPS TSP] Rota ordenada (${representantes.length} paradas únicas / ${rotaOtimizada.length} entregas).`);
                                 }
                             }
                             catch (gErr) {
                                 console.warn('[GOOGLE MAPS TSP] Erro ao chamar Google TSP, executando fallback local:', gErr.message);
                             }
-                        }
-                        else if (temJanelaHorario) {
-                            console.log(`[ROTEIRIZAÇÃO] Lote possui janelas de recebimento/horário exigido. Usando otimizador com janelas de tempo.`);
-                        }
-                        else {
-                            console.log(`[ROTEIRIZAÇÃO] Lote com ${representantes.length} paradas únicas (> 25 limite Google TSP). Usando otimizador 2-Opt com janelas e velocidade rodoviária.`);
                         }
                         if (rotaOtimizada.length === 0) {
                             const repsOtimizados = (0, routing_service_1.ordenarPorJanelasDeTempo)(representantes, horaSaidaConfig, tempoAtendimentoMin, origemLat, origemLng);
@@ -396,60 +500,15 @@ router.post('/roteirizar', async (req, res) => {
                                 rotaOtimizada.push(...(gruposMap.get(key) || [rep]));
                             }
                         }
-                        // Gravar sequências das entregas otimizadas
                         let seq = 1;
                         for (const p of rotaOtimizada) {
-                            const nf = p.NrNotaFiscal || '';
-                            const ped = p.NumeroPedido || '';
-                            const seqOrig = p.SequenciaOriginal ? Number(p.SequenciaOriginal) : null;
-                            let whereMatch = `IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}`;
-                            if (ped && seqOrig !== null && seqOrig > 0) {
-                                whereMatch += ` AND NumeroPedido = '${ped}' AND SequenciaOriginal = ${seqOrig}`;
-                            }
-                            else if (ped) {
-                                whereMatch += ` AND NumeroPedido = '${ped}'`;
-                            }
-                            else if (seqOrig !== null && seqOrig > 0) {
-                                whereMatch += ` AND SequenciaOriginal = ${seqOrig}`;
-                            }
-                            else if (nf) {
-                                whereMatch += ` AND NrNotaFiscal = '${nf}'`;
-                            }
-                            await (0, database_1.executeQuery)(`UPDATE startapp_magicroute..LotesEntregas 
-                                  SET SequenciaRoteirizada = ${seq++} 
-                                  WHERE ${whereMatch}`);
+                            await atualizarSeqEntrega(seq++, { ped: p.NumeroPedido, nf: p.NrNotaFiscal, seqOrig: p.SequenciaOriginal });
                         }
-                        // Entregas sem coordenadas: colocar no final
                         for (const e of semCoordenadas) {
-                            const nf = e.NrNotaFiscal || '';
-                            const ped = e.NumeroPedido || '';
-                            const seqOrig = e.SequenciaOriginal;
-                            let whereMatch = `IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}`;
-                            if (seqOrig) {
-                                whereMatch += ` AND SequenciaOriginal = ${seqOrig}`;
-                            }
-                            else {
-                                whereMatch += ` AND (NrNotaFiscal = '${nf}' OR NumeroPedido = '${ped}')`;
-                            }
-                            await (0, database_1.executeQuery)(`UPDATE startapp_magicroute..LotesEntregas 
-                                  SET SequenciaRoteirizada = ${seq++} 
-                                  WHERE ${whereMatch}`);
+                            await atualizarSeqEntrega(seq++, { ped: e.NumeroPedido, nf: e.NrNotaFiscal, seqOrig: e.SequenciaOriginal });
                         }
-                        // Entregas concluídas: manter no final (não reordenar)
                         for (const e of entregasConcluidas) {
-                            const nf = e.NrNotaFiscal || '';
-                            const ped = e.NumeroPedido || '';
-                            const seqOrig = e.SequenciaOriginal;
-                            let whereMatch = `IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}`;
-                            if (seqOrig) {
-                                whereMatch += ` AND SequenciaOriginal = ${seqOrig}`;
-                            }
-                            else {
-                                whereMatch += ` AND (NrNotaFiscal = '${nf}' OR NumeroPedido = '${ped}')`;
-                            }
-                            await (0, database_1.executeQuery)(`UPDATE startapp_magicroute..LotesEntregas 
-                                  SET SequenciaRoteirizada = ${seq++} 
-                                  WHERE ${whereMatch}`);
+                            await atualizarSeqEntrega(seq++, { ped: e.NumeroPedido, nf: e.NrNotaFiscal, seqOrig: e.SequenciaOriginal });
                         }
                         mensagemSucesso = 'Roteirizado com sucesso pelo algoritmo inteligente (janelas de tempo).';
                     }
@@ -457,26 +516,30 @@ router.post('/roteirizar', async (req, res) => {
             }
             catch (fallbackErr) {
                 console.error('Falha geral no fallback da roteirização:', fallbackErr.message);
-                return res.status(500).json({ sucesso: false, mensagem: 'Erro na roteirização: ' + fallbackErr.message });
+                return res.status(500).json({ sucesso: false, mensagem: 'Erro na roteirização.' });
             }
         }
     }
-    // --- CÁLCULO DE ETA (Tempo Estimado) COM GOOGLE MAPS (COM CHUNKING PARA > 25 PARADAS) ---
+    // --- CÁLCULO DE ETA (Tempo Estimado) COM GOOGLE MAPS ---
     try {
-        const entregasOrdenadas = await (0, database_1.executeQuery)(`
-      SELECT e.NrNotaFiscal, e.NumeroPedido, e.SequenciaOriginal, e.LatitudeEntrega, e.LongitudeEntrega, 
-             e.HoraRecebimentoInicio1, e.HoraRecebimentoFim1, 
-             e.HoraRecebimentoInicio2, e.HoraRecebimentoFim2,
-             loc.Latitude as LatitudeLocalSaida, loc.Longitude as LongitudeLocalSaida, 
-             locCheg.Latitude as LatitudeLocalChegada, locCheg.Longitude as LongitudeLocalChegada, 
-             l.HoraSaidaPrevista, l.DataLote
-      FROM startapp_magicroute..LotesEntregas e
-      INNER JOIN startapp_magicroute..Lotes l ON l.IDLote = e.IDLote AND l.IDEmpresa = e.IDEmpresa
-      LEFT JOIN startapp_magicroute..Locais loc ON loc.CodigoLocal = l.CodigoLocalSaida AND loc.IDEmpresa = l.IDEmpresa
-      LEFT JOIN startapp_magicroute..Locais locCheg ON locCheg.CodigoLocal = l.CodigoLocalChegada AND locCheg.IDEmpresa = l.IDEmpresa
-      WHERE e.IDEmpresa = ${Number(IDEmpresa)} AND e.IDLote = ${Number(IDLote)}
-      ORDER BY e.SequenciaRoteirizada ASC, e.SequenciaOriginal ASC
-    `);
+        const entOrdRes = await pool.request()
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        SELECT e.NrNotaFiscal, e.NumeroPedido, e.SequenciaOriginal, e.LatitudeEntrega, e.LongitudeEntrega,
+               e.HoraRecebimentoInicio1, e.HoraRecebimentoFim1,
+               e.HoraRecebimentoInicio2, e.HoraRecebimentoFim2,
+               loc.Latitude as LatitudeLocalSaida, loc.Longitude as LongitudeLocalSaida,
+               locCheg.Latitude as LatitudeLocalChegada, locCheg.Longitude as LongitudeLocalChegada,
+               l.HoraSaidaPrevista, l.DataLote
+        FROM startapp_magicroute..LotesEntregas e
+        INNER JOIN startapp_magicroute..Lotes l ON l.IDLote = e.IDLote AND l.IDEmpresa = e.IDEmpresa
+        LEFT JOIN startapp_magicroute..Locais loc ON loc.CodigoLocal = l.CodigoLocalSaida AND loc.IDEmpresa = l.IDEmpresa
+        LEFT JOIN startapp_magicroute..Locais locCheg ON locCheg.CodigoLocal = l.CodigoLocalChegada AND locCheg.IDEmpresa = l.IDEmpresa
+        WHERE e.IDEmpresa = @idEmpresa AND e.IDLote = @idLote
+        ORDER BY e.SequenciaRoteirizada ASC, e.SequenciaOriginal ASC
+      `);
+        const entregasOrdenadas = entOrdRes.recordset || [];
         if (entregasOrdenadas.length > 0) {
             const e = entregasOrdenadas[0];
             let latSaida = parseFloat(e.LatitudeLocalSaida);
@@ -505,7 +568,6 @@ router.post('/roteirizar', async (req, res) => {
             if (paradas.length > 0) {
                 const origemFinal = { lat: latSaida, lng: lngSaida };
                 const destinoFinal = { lat: latChegada, lng: lngChegada };
-                // Helper Haversine com velocidade adaptativa (urbana 35 km/h vs rodoviária 65 km/h)
                 const calcDist = (lat1, lon1, lat2, lon2) => {
                     const R = 6371;
                     const dLat = (lat2 - lat1) * Math.PI / 180;
@@ -529,7 +591,6 @@ router.post('/roteirizar', async (req, res) => {
                         distance: { value: Math.round(distKm * 1000) }
                     };
                 };
-                // Divide as paradas em blocos de até 23 waypoints intermediários para nunca estourar o limite de 25 do Google
                 const CHUNK_SIZE = 23;
                 const legs = [];
                 let cursorOrigem = origemFinal;
@@ -562,25 +623,27 @@ router.post('/roteirizar', async (req, res) => {
                     if (e.DataLote) {
                         const dRaw = new Date(e.DataLote);
                         if (!isNaN(dRaw.getTime())) {
-                            // Usa componentes UTC do campo DATE do SQL Server para não recuar 1 dia no fuso UTC-3
                             dataBase = new Date(dRaw.getUTCFullYear(), dRaw.getUTCMonth(), dRaw.getUTCDate(), 0, 0, 0, 0);
                         }
                     }
                     const horaInicioRaw = req.body.HoraSaida || e.HoraSaidaPrevista || '08:00';
                     if (horaInicioRaw) {
-                        const [h, m] = horaInicioRaw.split(':');
+                        const [h, m] = String(horaInicioRaw).split(':');
                         if (h && m) {
                             dataBase.setHours(parseInt(h, 10), parseInt(m, 10), 0, 0);
                         }
                     }
                     const horaSaidaInicial = `${dataBase.getHours().toString().padStart(2, '0')}:${dataBase.getMinutes().toString().padStart(2, '0')}`;
-                    // Buscar configuração de tempo
-                    const configResult = await (0, database_1.executeQuery)(`
-              SELECT l.TempoAtendimento, e.TempoAtendimentoPadrao 
+                    const cfgRes = await pool.request()
+                        .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+                        .input('idLote', mssql_1.default.Int, idLote)
+                        .query(`
+              SELECT l.TempoAtendimento, e.TempoAtendimentoPadrao
               FROM startapp_magicroute..Lotes l
               INNER JOIN startapp_magicroute..Empresas e ON e.IDEmpresa = l.IDEmpresa
-              WHERE l.IDEmpresa = ${Number(IDEmpresa)} AND l.IDLote = ${Number(IDLote)}
+              WHERE l.IDEmpresa = @idEmpresa AND l.IDLote = @idLote
             `);
+                    const configResult = cfgRes.recordset || [];
                     let tempoAtendimentoMinutos = 5;
                     if (configResult.length > 0) {
                         if (configResult[0].TempoAtendimento !== null) {
@@ -595,10 +658,8 @@ router.post('/roteirizar', async (req, res) => {
                         if (legs[i]) {
                             const duracaoSegundos = legs[i].duration.value;
                             const distanciaMetros = legs[i].distance.value;
-                            const distanciaKm = (distanciaMetros / 1000).toFixed(2);
-                            // Soma a viagem (Date faz virada automática de dia em rotas rodoviárias longas!)
+                            const distanciaKm = Number((distanciaMetros / 1000).toFixed(2));
                             dataBase.setSeconds(dataBase.getSeconds() + duracaoSegundos);
-                            // Aplicar tempo de espera de janelas de atendimento no ETA real
                             const entOrd = paradas[i].entOrd;
                             if (entOrd) {
                                 const p1 = (0, routing_service_1.parseHoraRaw)(entOrd.HoraRecebimentoInicio1);
@@ -613,24 +674,18 @@ router.post('/roteirizar', async (req, res) => {
                                         const i1Min = p1.h * 60 + p1.m;
                                         const f1Min = pf1.h * 60 + pf1.m;
                                         const i2Min = p2.h * 60 + p2.m;
-                                        if (curMinOfDay < i1Min) {
+                                        if (curMinOfDay < i1Min)
                                             dataBase.setHours(p1.h, p1.m, 0, 0);
-                                        }
-                                        else if (curMinOfDay > f1Min && curMinOfDay < i2Min) {
+                                        else if (curMinOfDay > f1Min && curMinOfDay < i2Min)
                                             dataBase.setHours(p2.h, p2.m, 0, 0);
-                                        }
                                     }
                                     else if (w1Def) {
-                                        const i1Min = p1.h * 60 + p1.m;
-                                        if (curMinOfDay < i1Min) {
+                                        if (curMinOfDay < p1.h * 60 + p1.m)
                                             dataBase.setHours(p1.h, p1.m, 0, 0);
-                                        }
                                     }
                                     else if (w2Def) {
-                                        const i2Min = p2.h * 60 + p2.m;
-                                        if (curMinOfDay < i2Min) {
+                                        if (curMinOfDay < p2.h * 60 + p2.m)
                                             dataBase.setHours(p2.h, p2.m, 0, 0);
-                                        }
                                     }
                                 }
                             }
@@ -639,42 +694,55 @@ router.post('/roteirizar', async (req, res) => {
                             const totalMin = Math.floor(duracaoSegundos / 60);
                             const tempoFormatado = totalMin >= 60 ? `${Math.floor(totalMin / 60)}h ${totalMin % 60}m` : `${totalMin} min`;
                             const curItem = paradas[i];
-                            let whereMatch = `IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}`;
+                            const rEta = pool.request()
+                                .input('tempoPrev', mssql_1.default.NVarChar(50), tempoFormatado)
+                                .input('distKm', mssql_1.default.Float, distanciaKm)
+                                .input('dataPrev', mssql_1.default.VarChar(20), dataFormatada)
+                                .input('horaPrev', mssql_1.default.VarChar(10), horaFormatada)
+                                .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+                                .input('idLote', mssql_1.default.Int, idLote);
+                            let whereClause = 'IDEmpresa = @idEmpresa AND IDLote = @idLote';
                             if (curItem.ped && curItem.seqOrig) {
-                                whereMatch += ` AND NumeroPedido = '${(0, sql_service_1.sanitize)(curItem.ped)}' AND SequenciaOriginal = ${Number(curItem.seqOrig)}`;
+                                rEta.input('ped', mssql_1.default.NVarChar(50), String(curItem.ped)).input('seqOrig', mssql_1.default.Int, Number(curItem.seqOrig));
+                                whereClause += ' AND NumeroPedido = @ped AND SequenciaOriginal = @seqOrig';
                             }
                             else if (curItem.ped) {
-                                whereMatch += ` AND NumeroPedido = '${(0, sql_service_1.sanitize)(curItem.ped)}'`;
+                                rEta.input('ped', mssql_1.default.NVarChar(50), String(curItem.ped));
+                                whereClause += ' AND NumeroPedido = @ped';
                             }
                             else if (curItem.seqOrig) {
-                                whereMatch += ` AND SequenciaOriginal = ${Number(curItem.seqOrig)}`;
+                                rEta.input('seqOrig', mssql_1.default.Int, Number(curItem.seqOrig));
+                                whereClause += ' AND SequenciaOriginal = @seqOrig';
                             }
                             else {
-                                whereMatch += ` AND NrNotaFiscal = '${(0, sql_service_1.sanitize)(curItem.nf)}'`;
+                                rEta.input('nf', mssql_1.default.VarChar(50), String(curItem.nf));
+                                whereClause += ' AND NrNotaFiscal = @nf';
                             }
-                            await (0, database_1.executeQuery)(`
-                  UPDATE startapp_magicroute..LotesEntregas 
-                  SET TempoPrevistoEntrega = '${tempoFormatado}', 
-                      DistanciaPrevista = ${distanciaKm}, 
-                      DataEntregaPrevista = '${dataFormatada}', 
-                      HoraEntregaPrevista = '${horaFormatada}'
-                  WHERE ${whereMatch}
-                `);
-                            // Soma o tempo de atendimento antes de ir pra próxima parada
+                            await rEta.query(`
+                UPDATE startapp_magicroute..LotesEntregas
+                SET TempoPrevistoEntrega = @tempoPrev,
+                    DistanciaPrevista = @distKm,
+                    DataEntregaPrevista = @dataPrev,
+                    HoraEntregaPrevista = @horaPrev
+                WHERE ${whereClause}
+              `);
                             dataBase.setSeconds(dataBase.getSeconds() + tempoAtendimentoSegundos);
                         }
                     }
-                    // A última leg é o trecho da última entrega de volta para a base (depósito)
                     const legRetorno = legs[paradas.length];
                     if (legRetorno) {
                         dataBase.setSeconds(dataBase.getSeconds() + legRetorno.duration.value);
                     }
                     const horaRetornoFinal = `${dataBase.getHours().toString().padStart(2, '0')}:${dataBase.getMinutes().toString().padStart(2, '0')}`;
-                    // Salvar Início e Fim no Lote
-                    await (0, database_1.executeQuery)(`
-              UPDATE startapp_magicroute..Lotes 
-              SET HoraSaidaPrevista = '${horaSaidaInicial}', HoraRetornoPrevista = '${horaRetornoFinal}'
-              WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}
+                    await pool.request()
+                        .input('horaSaida', mssql_1.default.NVarChar(10), horaSaidaInicial)
+                        .input('horaRetorno', mssql_1.default.NVarChar(10), horaRetornoFinal)
+                        .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+                        .input('idLote', mssql_1.default.Int, idLote)
+                        .query(`
+              UPDATE startapp_magicroute..Lotes
+              SET HoraSaidaPrevista = @horaSaida, HoraRetornoPrevista = @horaRetorno
+              WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
             `);
                 }
             }
@@ -683,18 +751,16 @@ router.post('/roteirizar', async (req, res) => {
     catch (etaErr) {
         console.error('Erro ao calcular ETAs:', etaErr);
     }
-    // Registrar Log de Roteirização/Reordenação
     try {
-        const isOtimizacao = Number(OtimizarRota) !== 0;
-        const acaoLog = isOtimizacao ? 'REORDENACAO_ROTA' : 'REORDENACAO_ROTA';
+        const isOtimizacao = otimizarRota !== 0;
         const descLog = isOtimizacao
-            ? `Otimizou inteligentemente a rota do Lote #${IDLote}.`
-            : `Alterou manualmente a sequência de entregas do Lote #${IDLote}.`;
+            ? `Otimizou inteligentemente a rota do Lote #${idLote}.`
+            : `Alterou manualmente a sequência de entregas do Lote #${idLote}.`;
         await (0, logs_routes_1.registrarLogInterno)({
-            idEmpresa: Number(IDEmpresa),
-            idLote: Number(IDLote),
-            usuario: req.body.UsuarioNome || 'Admin',
-            tipoAcao: acaoLog,
+            idEmpresa,
+            idLote,
+            usuario: req.auth?.nomeUsuario || req.body.UsuarioNome || 'Admin',
+            tipoAcao: 'REORDENACAO_ROTA',
             descricao: descLog
         });
     }
@@ -705,59 +771,75 @@ router.post('/roteirizar', async (req, res) => {
 });
 /**
  * POST /api/entregas/gravar-evento
- * Grava data/hora de evento (início/fim entrega)
+ * Grava data/hora de evento (início/fim entrega) - parametrizado e isolado por empresa
  */
 router.post('/gravar-evento', async (req, res) => {
-    const { CodigoUsuario, CodigoMotorista, TipoEvento, Chave } = req.body;
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const codigoUsuario = String(req.auth?.codigo ?? req.body.CodigoUsuario ?? '').trim();
+    const codigoMotorista = String(req.body.CodigoMotorista || req.auth?.codigo || '').trim();
+    const tipoEvento = String(req.body.TipoEvento || '').trim();
+    const chave = String(req.body.Chave || '').trim();
+    if (!idEmpresa || !tipoEvento || !chave) {
+        return res.status(400).json({ sucesso: false, mensagem: 'Parâmetros obrigatórios ausentes.' });
+    }
     try {
-        await (0, database_1.executeQuery)(`EXEC startapp_magicroute..GravaDataEvento '${(0, sql_service_1.sanitize)(CodigoUsuario || '')}', '${(0, sql_service_1.sanitize)(CodigoMotorista || '')}', '${(0, sql_service_1.sanitize)(TipoEvento || '')}', '${(0, sql_service_1.sanitize)(Chave || '')}'`);
-        // Registrar log descritivo no banco de dados
-        try {
-            const cleanChave = (0, sql_service_1.sanitize)(Chave || '');
-            const deliveryResult = await (0, database_1.executeQuery)(`
-        SELECT IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente
+        const pool = await (0, database_1.getPool)();
+        // Validar que a entrega pertence à empresa do token (multi-tenant)
+        const deliveryRes = await pool.request()
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('chave', mssql_1.default.NVarChar(150), chave)
+            .query(`
+        SELECT TOP 1 IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente
         FROM startapp_magicroute..LotesEntregas
-        WHERE CONCAT(IDEmpresa, IDLote, NumeroPedido) = '${cleanChave}'
-           OR CONCAT(IDEmpresa, IDLote, NrNotaFiscal) = '${cleanChave}'
+        WHERE IDEmpresa = @idEmpresa
+          AND (CONCAT(IDEmpresa, IDLote, NumeroPedido) = @chave OR CONCAT(IDEmpresa, IDLote, NrNotaFiscal) = @chave)
       `);
-            if (deliveryResult.length > 0) {
-                const del = deliveryResult[0];
-                let desc = '';
-                let acao = 'OUTRO';
-                if (TipoEvento === 'InicioEntrega') {
-                    desc = `Iniciou o deslocamento para a entrega do pedido ${del.NumeroPedido} (Cliente: ${del.NomeCliente}).`;
-                    acao = 'INICIO_ENTREGA';
-                }
-                else if (TipoEvento === 'FimEntrega') {
-                    desc = `Finalizou a entrega do pedido ${del.NumeroPedido} para o cliente ${del.NomeCliente}.`;
-                    acao = 'ENTREGUE';
-                }
-                else if (TipoEvento === 'LimpaInicioFinalEntrega') {
-                    desc = `Reabriu/Reiniciou a entrega do pedido ${del.NumeroPedido} (Cliente: ${del.NomeCliente}).`;
-                    acao = 'ALTERACAO_ADM';
-                }
-                if (desc) {
-                    let motoristaNome = `Motorista #${CodigoMotorista}`;
-                    try {
-                        const userResult = await (0, database_1.executeQuery)(`
-              SELECT Nome FROM startapp_magicroute..Usuarios 
-              WHERE Codigo = '${(0, sql_service_1.sanitize)(CodigoMotorista)}' AND IDEmpresa = ${Number(del.IDEmpresa)}
-            `);
-                        if (userResult.length > 0) {
-                            motoristaNome = userResult[0].Nome;
-                        }
+        if (deliveryRes.recordset.length === 0) {
+            return res.status(404).json({ sucesso: false, mensagem: 'Entrega não encontrada para esta empresa.' });
+        }
+        await pool.request()
+            .input('codUsu', mssql_1.default.VarChar(50), codigoUsuario)
+            .input('codMot', mssql_1.default.VarChar(50), codigoMotorista)
+            .input('tipoEvt', mssql_1.default.VarChar(50), tipoEvento)
+            .input('chave', mssql_1.default.VarChar(150), chave)
+            .query(`EXEC startapp_magicroute..GravaDataEvento @codUsu, @codMot, @tipoEvt, @chave`);
+        try {
+            const del = deliveryRes.recordset[0];
+            let desc = '';
+            let acao = 'OUTRO';
+            if (tipoEvento === 'InicioEntrega') {
+                desc = `Iniciou o deslocamento para a entrega do pedido ${del.NumeroPedido} (Cliente: ${del.NomeCliente}).`;
+                acao = 'INICIO_ENTREGA';
+            }
+            else if (tipoEvento === 'FimEntrega') {
+                desc = `Finalizou a entrega do pedido ${del.NumeroPedido} para o cliente ${del.NomeCliente}.`;
+                acao = 'ENTREGUE';
+            }
+            else if (tipoEvento === 'LimpaInicioFinalEntrega') {
+                desc = `Reabriu/Reiniciou a entrega do pedido ${del.NumeroPedido} (Cliente: ${del.NomeCliente}).`;
+                acao = 'ALTERACAO_ADM';
+            }
+            if (desc) {
+                let motoristaNome = req.auth?.nomeUsuario || `Motorista #${codigoMotorista}`;
+                try {
+                    const userRes = await pool.request()
+                        .input('codMot', mssql_1.default.Int, Number(codigoMotorista) || 0)
+                        .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+                        .query(`SELECT TOP 1 Nome FROM startapp_magicroute..Usuarios WHERE Codigo = @codMot AND IDEmpresa = @idEmpresa`);
+                    if (userRes.recordset.length > 0 && userRes.recordset[0].Nome) {
+                        motoristaNome = userRes.recordset[0].Nome;
                     }
-                    catch (e) {
-                        console.error('Erro ao buscar nome do motorista para log:', e);
-                    }
-                    await (0, logs_routes_1.registrarLogInterno)({
-                        idEmpresa: Number(del.IDEmpresa),
-                        idLote: Number(del.IDLote),
-                        usuario: motoristaNome,
-                        tipoAcao: acao,
-                        descricao: desc
-                    });
                 }
+                catch (e) {
+                    console.error('Erro ao buscar nome do motorista para log:', e);
+                }
+                await (0, logs_routes_1.registrarLogInterno)({
+                    idEmpresa,
+                    idLote: Number(del.IDLote),
+                    usuario: motoristaNome,
+                    tipoAcao: acao,
+                    descricao: desc
+                });
             }
         }
         catch (logErr) {
@@ -766,73 +848,73 @@ router.post('/gravar-evento', async (req, res) => {
         res.json({ sucesso: true });
     }
     catch (err) {
-        console.error('[ERRO SQL]', err.message);
-        res.status(500).json({ sucesso: false, error: err.message });
+        console.error('[ERRO gravar-evento]', err?.message);
+        res.status(500).json({ sucesso: false, mensagem: 'Erro ao gravar evento da entrega.' });
     }
 });
 // ==========================================
-// LOTES E ENTREGAS PENDENTES - App Rotas
+// LOTES E ENTREGAS PENDENTES - App Rotas (Parametrizado)
 // ==========================================
-/**
- * GET /api/entregas/lotes
- * Busca lotes de entrega por data (App Rotas - banco dinâmico)
- */
 router.get('/lotes', async (req, res) => {
-    const bd = (0, sql_service_1.sanitize)(req.query.bd || '');
-    if (!(0, sql_service_1.requireParam)(bd, 'bd', res))
-        return;
-    const codigoMotorista = (0, sql_service_1.sanitize)(req.query.CodigoMotorista || '');
-    if (!(0, sql_service_1.requireParam)(codigoMotorista, 'CodigoMotorista', res))
-        return;
-    const dataEntrega = (0, sql_service_1.sanitize)(req.query.DataEntrega || '');
-    if (!(0, sql_service_1.requireParam)(dataEntrega, 'DataEntrega', res))
-        return;
-    const query = `SELECT
-    idlote,
-    sai.Nome as NomeLocal,
-    sai.horariosaida,
-    vei.veiculo,
-    vei.urlfoto,
-    vei.placa,
-    DataEntrega,
-    COUNT(IDENTREGA) as QuantidadeEntregas,
-    SUM(Peso) as Peso,
-    (SELECT COUNT(IDENTREGA) FROM ${bd}..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Pendente' AND ent.codigomotorista = lote.codigomotorista) as Pendentes,
-    (SELECT COUNT(IDENTREGA) FROM ${bd}..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Entregue' AND ent.codigomotorista = lote.codigomotorista) as Entregues,
-    (SELECT COUNT(IDENTREGA) FROM ${bd}..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Não Entregue' AND ent.codigomotorista = lote.codigomotorista) as [Não Entregues]
-    FROM ${bd}..entregas Lote
-    LEFT JOIN ${bd}..LocalSaidas sai ON sai.idlocal = lote.idlocalsaida
-    LEFT JOIN ${bd}..veiculos vei ON vei.codigoveiculo = lote.codigoveiculo
-    WHERE codigomotorista = ${codigoMotorista}
-      AND (SELECT COUNT(IDENTREGA) FROM ${bd}..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Pendente' AND ent.codigomotorista = lote.codigomotorista) > 0
-      AND dataentrega = CAST('${dataEntrega}' AS DATE)
-    GROUP BY idlote, codigomotorista, dataentrega, idlocalsaida, sai.nome, vei.veiculo, vei.urlfoto, vei.placa, sai.horariosaida`;
-    await (0, sql_service_1.execAndRespond)(query, res);
+    try {
+        const bd = String(req.query.bd || '').trim();
+        const codigoMotorista = Number(req.query.CodigoMotorista);
+        const dataEntrega = String(req.query.DataEntrega || '').trim();
+        if (!bd || !DB_NAME_REGEX.test(bd) || isNaN(codigoMotorista) || !dataEntrega) {
+            return res.status(400).json({ mensagem: 'Parâmetros inválidos.' });
+        }
+        const pool = await (0, database_1.getPool)();
+        const result = await pool.request()
+            .input('codMot', mssql_1.default.Int, codigoMotorista)
+            .input('dataEnt', mssql_1.default.VarChar(20), dataEntrega)
+            .query(`
+        SELECT idlote, sai.Nome as NomeLocal, sai.horariosaida, vei.veiculo, vei.urlfoto, vei.placa, DataEntrega,
+               COUNT(IDENTREGA) as QuantidadeEntregas, SUM(Peso) as Peso,
+               (SELECT COUNT(IDENTREGA) FROM [${bd}]..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Pendente' AND ent.codigomotorista = lote.codigomotorista) as Pendentes,
+               (SELECT COUNT(IDENTREGA) FROM [${bd}]..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Entregue' AND ent.codigomotorista = lote.codigomotorista) as Entregues,
+               (SELECT COUNT(IDENTREGA) FROM [${bd}]..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = N'Não Entregue' AND ent.codigomotorista = lote.codigomotorista) as [Não Entregues]
+        FROM [${bd}]..entregas Lote
+        LEFT JOIN [${bd}]..LocalSaidas sai ON sai.idlocal = lote.idlocalsaida
+        LEFT JOIN [${bd}]..veiculos vei ON vei.codigoveiculo = lote.codigoveiculo
+        WHERE codigomotorista = @codMot
+          AND (SELECT COUNT(IDENTREGA) FROM [${bd}]..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Pendente' AND ent.codigomotorista = lote.codigomotorista) > 0
+          AND dataentrega = CAST(@dataEnt AS DATE)
+        GROUP BY idlote, codigomotorista, dataentrega, idlocalsaida, sai.nome, vei.veiculo, vei.urlfoto, vei.placa, sai.horariosaida
+      `);
+        res.json(result.recordset);
+    }
+    catch (err) {
+        console.error('[ENTREGAS lotes]', err?.message);
+        res.status(500).json({ mensagem: 'Erro ao consultar lotes.' });
+    }
 });
-/**
- * GET /api/entregas/pendentes
- * Busca entregas pendentes de um lote (App Rotas)
- */
 router.get('/pendentes', async (req, res) => {
-    const bd = (0, sql_service_1.sanitize)(req.query.bd || '');
-    if (!(0, sql_service_1.requireParam)(bd, 'bd', res))
-        return;
-    const idLote = (0, sql_service_1.sanitize)(req.query.IdLote || '');
-    if (!(0, sql_service_1.requireParam)(idLote, 'IdLote', res))
-        return;
-    const query = `SELECT * FROM ${bd}..Entregas
-    WHERE IDLOTE = ${idLote} AND situacaoentrega = 'Pendente'
-    ORDER BY sequenciaforcada, sequencia ASC`;
-    await (0, sql_service_1.execAndRespond)(query, res);
+    try {
+        const bd = String(req.query.bd || '').trim();
+        const idLote = Number(req.query.IdLote);
+        if (!bd || !DB_NAME_REGEX.test(bd) || isNaN(idLote)) {
+            return res.status(400).json({ mensagem: 'Parâmetros inválidos.' });
+        }
+        const pool = await (0, database_1.getPool)();
+        const result = await pool.request()
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`SELECT * FROM [${bd}]..Entregas WHERE IDLOTE = @idLote AND situacaoentrega = 'Pendente' ORDER BY sequenciaforcada, sequencia ASC`);
+        res.json(result.recordset);
+    }
+    catch (err) {
+        console.error('[ENTREGAS pendentes]', err?.message);
+        res.status(500).json({ mensagem: 'Erro ao consultar pendentes.' });
+    }
 });
 /**
- * POST /api/entregas/importar-lote
- * Importa uma lista de entregas em lote para um IDLote
+ * POST /api/entregas/importar-lote (Admin, 100% parametrizado)
  */
-router.post('/importar-lote', async (req, res) => {
-    console.log('[importar-lote] body recebido:', req.body);
-    const { IdEmpresa, IDLote, Entregas, UsuarioNome } = req.body;
-    if (!IdEmpresa || !IDLote || !Array.isArray(Entregas) || Entregas.length === 0) {
+router.post('/importar-lote', auth_1.requireAdmin, async (req, res) => {
+    const idEmp = Number(req.auth?.idEmpresa);
+    const idLot = Number(req.body.IDLote);
+    const Entregas = req.body.Entregas;
+    const usuarioNome = String(req.auth?.nomeUsuario || req.body.UsuarioNome || 'Admin').slice(0, 50);
+    if (!idEmp || !idLot || isNaN(idLot) || !Array.isArray(Entregas) || Entregas.length === 0) {
         return res.status(400).json({ sucesso: false, erro: 'Parâmetros inválidos ou lista de entregas vazia.' });
     }
     try {
@@ -840,75 +922,94 @@ router.post('/importar-lote', async (req, res) => {
         const transaction = pool.transaction();
         await transaction.begin();
         try {
-            // 1. Obter maior sequencia original atual
-            const seqResult = await transaction.request().query(`
-        SELECT ISNULL(MAX(SequenciaOriginal), 0) AS MaxSeq 
-        FROM startapp_magicroute..LotesEntregas 
-        WHERE IDEmpresa = ${Number(IdEmpresa)} AND IDLote = ${Number(IDLote)}
-      `);
+            const seqResult = await transaction.request()
+                .input('idEmp', mssql_1.default.Int, idEmp)
+                .input('idLot', mssql_1.default.Int, idLot)
+                .query(`
+          SELECT ISNULL(MAX(SequenciaOriginal), 0) AS MaxSeq
+          FROM startapp_magicroute..LotesEntregas
+          WHERE IDEmpresa = @idEmp AND IDLote = @idLot
+        `);
             let seq = seqResult.recordset[0].MaxSeq || 0;
             const today = new Date();
-            const dd = String(today.getDate()).padStart(2, '0');
-            const mm = String(today.getMonth() + 1).padStart(2, '0');
-            const yyyy = today.getFullYear();
-            const hojeStr = `${dd}/${mm}/${yyyy}`;
+            const hojeStr = `${String(today.getDate()).padStart(2, '0')}/${String(today.getMonth() + 1).padStart(2, '0')}/${today.getFullYear()}`;
             for (const entrega of Entregas) {
                 seq++;
-                const pedido = (0, sql_service_1.sanitize)(String(entrega.NumeroPedido || ''));
-                const nota = (0, sql_service_1.sanitize)(String(entrega.NrNotaFiscal || ''));
-                const cliente = (0, sql_service_1.sanitize)(String(entrega.NomeCliente || ''));
-                const endereco = (0, sql_service_1.sanitize)(String(entrega.EnderecoEntrega || ''));
-                const bairro = (0, sql_service_1.sanitize)(String(entrega.Bairro || ''));
-                const cidade = (0, sql_service_1.sanitize)(String(entrega.Cidade || ''));
-                const cep = (0, sql_service_1.sanitize)(String(entrega.CEP || ''));
-                const uf = (0, sql_service_1.sanitize)(String(entrega.UFEntrega || 'SP'));
-                const valor = Number(entrega.ValorRecebido || 0);
-                const pagamento = (0, sql_service_1.sanitize)(String(entrega.TipoPagamento || 'A Faturar'));
-                const obs = (0, sql_service_1.sanitize)(String(entrega.Observacoes || ''));
-                let dataEntrega = (0, sql_service_1.sanitize)(String(entrega.DataEntrega || hojeStr));
+                const pedido = String(entrega.NumeroPedido || '').trim().slice(0, 50);
+                const nota = String(entrega.NrNotaFiscal || '').trim().slice(0, 50);
+                const cliente = String(entrega.NomeCliente || '').trim().slice(0, 50);
+                const endereco = String(entrega.EnderecoEntrega || '').trim().slice(0, 255);
+                const bairro = String(entrega.Bairro || '').trim().slice(0, 50);
+                const cidade = String(entrega.Cidade || '').trim().slice(0, 50);
+                const cep = String(entrega.CEP || '').trim().slice(0, 10);
+                const uf = String(entrega.UFEntrega || 'SP').trim().slice(0, 10);
+                const valor = Number(entrega.ValorRecebido || 0) || 0;
+                const pagamento = String(entrega.TipoPagamento || 'A Faturar').trim().slice(0, 50);
+                const obs = String(entrega.Observacoes || '').trim().slice(0, 255);
+                let dataEntrega = String(entrega.DataEntrega || hojeStr).trim();
                 if (dataEntrega.includes('-')) {
                     const parts = dataEntrega.split('-');
                     dataEntrega = `${parts[2]}/${parts[1]}/${parts[0]}`;
                 }
-                const lat = entrega.LatitudeEntrega !== undefined && entrega.LatitudeEntrega !== '' ? `'${(0, sql_service_1.sanitize)(String(entrega.LatitudeEntrega))}'` : 'NULL';
-                const lng = entrega.LongitudeEntrega !== undefined && entrega.LongitudeEntrega !== '' ? `'${(0, sql_service_1.sanitize)(String(entrega.LongitudeEntrega))}'` : 'NULL';
-                const horaInicio1 = (0, sql_service_1.sanitize)(String(entrega.HoraRecebimentoInicio1 || ''));
-                const horaFim1 = (0, sql_service_1.sanitize)(String(entrega.HoraRecebimentoFim1 || ''));
-                const horaInicio2 = (0, sql_service_1.sanitize)(String(entrega.HoraRecebimentoInicio2 || ''));
-                const horaFim2 = (0, sql_service_1.sanitize)(String(entrega.HoraRecebimentoFim2 || ''));
-                // Validação extra no backend
+                const lat = entrega.LatitudeEntrega !== undefined && entrega.LatitudeEntrega !== '' ? String(entrega.LatitudeEntrega).trim() : null;
+                const lng = entrega.LongitudeEntrega !== undefined && entrega.LongitudeEntrega !== '' ? String(entrega.LongitudeEntrega).trim() : null;
+                const horaInicio1 = String(entrega.HoraRecebimentoInicio1 || '').trim().slice(0, 50);
+                const horaFim1 = String(entrega.HoraRecebimentoFim1 || '').trim().slice(0, 50);
+                const horaInicio2 = String(entrega.HoraRecebimentoInicio2 || '').trim().slice(0, 50);
+                const horaFim2 = String(entrega.HoraRecebimentoFim2 || '').trim().slice(0, 50);
                 if (!pedido || !nota || !cliente) {
                     throw new Error(`Dados obrigatórios ausentes para o cliente ${cliente || '(Desconhecido)'}.`);
                 }
-                if (!endereco && (lat === 'NULL' || lng === 'NULL')) {
+                if (!endereco && (!lat || !lng)) {
                     throw new Error(`Entrega do pedido ${pedido} deve possuir Endereço ou Latitude e Longitude.`);
                 }
-                const queryInsert = `
-          INSERT INTO startapp_magicroute..LotesEntregas (
-            IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente, EnderecoEntrega, 
-            Bairro, Cidade, CEP, StatusEntrega, DataPedido, DataEntrega, 
-            StatusRoteirizacao, SequenciaOriginal, SequenciaRoteirizada, DataCriacao, UFEntrega, Pais,
-            ValorRecebido, TipoPagamento, Observacoes, DocumentoRecebedor, NomeRecebimento,
-            UsuarioCriacao, LatitudeEntrega, LongitudeEntrega,
-            HoraRecebimentoInicio1, HoraRecebimentoFim1, HoraRecebimentoInicio2, HoraRecebimentoFim2
-          ) VALUES (
-            ${Number(IdEmpresa)}, ${Number(IDLote)}, '${pedido}', '${nota}', '${cliente}', '${endereco}', 
-            '${bairro}', '${cidade}', '${cep}', 'Pendente', '${hojeStr}', '${dataEntrega}', 
-            'Pendente', ${seq}, ${seq}, '${hojeStr}', '${uf}', 'Brasil',
-            ${valor}, '${pagamento}', '${obs}', '', '',
-            1, ${lat}, ${lng},
-            '${horaInicio1}', '${horaFim1}', '${horaInicio2}', '${horaFim2}'
-          )
-        `;
-                await transaction.request().query(queryInsert);
+                await transaction.request()
+                    .input('idEmp', mssql_1.default.Int, idEmp)
+                    .input('idLot', mssql_1.default.Int, idLot)
+                    .input('pedido', mssql_1.default.NVarChar(50), pedido)
+                    .input('nota', mssql_1.default.VarChar(50), nota)
+                    .input('cliente', mssql_1.default.VarChar(50), cliente)
+                    .input('endereco', mssql_1.default.NVarChar(255), endereco)
+                    .input('bairro', mssql_1.default.NVarChar(50), bairro)
+                    .input('cidade', mssql_1.default.NVarChar(50), cidade)
+                    .input('cep', mssql_1.default.NVarChar(10), cep)
+                    .input('hojeStr', mssql_1.default.VarChar(50), hojeStr)
+                    .input('dataEntrega', mssql_1.default.VarChar(50), dataEntrega)
+                    .input('seq', mssql_1.default.Int, seq)
+                    .input('uf', mssql_1.default.NVarChar(10), uf)
+                    .input('valor', mssql_1.default.Decimal(18, 2), valor)
+                    .input('pagamento', mssql_1.default.NVarChar(50), pagamento)
+                    .input('obs', mssql_1.default.NVarChar(255), obs)
+                    .input('lat', mssql_1.default.VarChar(100), lat)
+                    .input('lng', mssql_1.default.VarChar(100), lng)
+                    .input('hIni1', mssql_1.default.NVarChar(50), horaInicio1)
+                    .input('hFim1', mssql_1.default.NVarChar(50), horaFim1)
+                    .input('hIni2', mssql_1.default.NVarChar(50), horaInicio2)
+                    .input('hFim2', mssql_1.default.NVarChar(50), horaFim2)
+                    .query(`
+            INSERT INTO startapp_magicroute..LotesEntregas (
+              IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente, EnderecoEntrega,
+              Bairro, Cidade, CEP, StatusEntrega, DataPedido, DataEntrega,
+              StatusRoteirizacao, SequenciaOriginal, SequenciaRoteirizada, DataCriacao, UFEntrega, Pais,
+              ValorRecebido, TipoPagamento, Observacoes, DocumentoRecebedor, NomeRecebimento,
+              UsuarioCriacao, LatitudeEntrega, LongitudeEntrega,
+              HoraRecebimentoInicio1, HoraRecebimentoFim1, HoraRecebimentoInicio2, HoraRecebimentoFim2
+            ) VALUES (
+              @idEmp, @idLot, @pedido, @nota, @cliente, @endereco,
+              @bairro, @cidade, @cep, 'Pendente', @hojeStr, @dataEntrega,
+              'Pendente', @seq, @seq, @hojeStr, @uf, 'Brasil',
+              @valor, @pagamento, @obs, '', '',
+              1, @lat, @lng,
+              @hIni1, @hFim1, @hIni2, @hFim2
+            )
+          `);
             }
             await transaction.commit();
-            // Gravar log da importação em lote
             try {
                 await (0, logs_routes_1.registrarLogInterno)({
-                    idEmpresa: Number(IdEmpresa),
-                    idLote: Number(IDLote),
-                    usuario: (0, sql_service_1.sanitize)(UsuarioNome || 'Admin'),
+                    idEmpresa: idEmp,
+                    idLote: idLot,
+                    usuario: usuarioNome,
                     tipoAcao: 'ALTERACAO_ADM',
                     descricao: `Importou ${Entregas.length} entregas em lote a partir de planilha.`
                 });
@@ -970,17 +1071,17 @@ function normalizarDataFlexivel(raw) {
  * POST /api/entregas/importar-rotas-excel
  * Cria ou atualiza uma ou mais rotas (Lotes + LotesEntregas) a partir de planilha Excel/CSV exportada do ERP.
  */
-router.post('/importar-rotas-excel', async (req, res) => {
-    const { IdEmpresa, UsuarioNome, CodigoUsuario, RemoverAusentes, Rotas } = req.body || {};
-    const idEmp = Number(IdEmpresa);
+router.post('/importar-rotas-excel', auth_1.requireAdmin, async (req, res) => {
+    const { UsuarioNome, CodigoUsuario, RemoverAusentes, Rotas } = req.body || {};
+    const idEmp = Number(req.auth?.idEmpresa);
     if (!idEmp || isNaN(idEmp) || !Array.isArray(Rotas) || Rotas.length === 0) {
         return res.status(400).json({
             sucesso: false,
-            erro: 'Parâmetros inválidos: informe IdEmpresa e pelo menos uma rota com entregas.'
+            erro: 'Parâmetros inválidos: informe pelo menos uma rota com entregas.'
         });
     }
-    const codUsu = Number(CodigoUsuario) || 1;
-    const nomeUsu = String(UsuarioNome || 'Admin').slice(0, 50);
+    const codUsu = Number(req.auth?.codigo ?? CodigoUsuario) || 1;
+    const nomeUsu = String(req.auth?.nomeUsuario || UsuarioNome || 'Admin').slice(0, 50);
     const removerAusentes = Boolean(RemoverAusentes);
     try {
         const pool = await (0, database_1.getPool)();
@@ -1039,11 +1140,12 @@ router.post('/importar-rotas-excel', async (req, res) => {
               WHERE IDEmpresa = @idEmp AND Codigo = @codMot
             `);
                     if (checkMot.recordset.length === 0) {
+                        const senhaHash = await (0, auth_1.hashPassword)(String(codMotorista));
                         await transaction.request()
                             .input('idEmp', mssql_1.default.Int, idEmp)
                             .input('codMot', mssql_1.default.Int, codMotorista)
                             .input('nome', mssql_1.default.VarChar(50), nomeMotorista)
-                            .input('senha', mssql_1.default.VarChar(50), String(codMotorista))
+                            .input('senha', mssql_1.default.VarChar(200), senhaHash)
                             .query(`
                 INSERT INTO startapp_magicroute..Usuarios (IDEmpresa, TipoPessoa, Codigo, Nome, Situacao, Senha)
                 VALUES (@idEmp, 'M', @codMot, @nome, 'Ativo', @senha)
@@ -1351,7 +1453,7 @@ router.post('/importar-rotas-excel', async (req, res) => {
                     await (0, logs_routes_1.registrarLogInterno)({
                         idEmpresa: idEmp,
                         idLote: item.idLote,
-                        usuario: (0, sql_service_1.sanitize)(nomeUsu),
+                        usuario: nomeUsu,
                         tipoAcao: 'ALTERACAO_ADM',
                         descricao: `${acaoTxt} a Rota #${item.idLote} via Excel (${item.entregasInseridas} inseridas, ${item.entregasAtualizadas} atualizadas, ${item.entregasPreservadas} preservadas${item.entregasRemovidas ? `, ${item.entregasRemovidas} removidas` : ''}).`
                     });
@@ -1380,25 +1482,31 @@ router.post('/importar-rotas-excel', async (req, res) => {
 });
 /**
  * PATCH /api/entregas/finalizar-lote
- * Dar baixa / finalizar um lote de entrega
+ * Dar baixa / finalizar um lote de entrega (Admin)
  */
-router.patch('/finalizar-lote', async (req, res) => {
-    const { IDEmpresa, IDLote, UsuarioNome } = req.body;
-    if (!IDEmpresa || !IDLote)
+router.patch('/finalizar-lote', auth_1.requireAdmin, async (req, res) => {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.body.IDLote);
+    if (!idEmpresa || !idLote || isNaN(idLote)) {
         return res.status(400).json({ sucesso: false, mensagem: 'Faltam parâmetros obrigatórios.' });
+    }
     try {
-        await (0, database_1.executeQuery)(`
-      UPDATE startapp_magicroute..Lotes 
-      SET Situacao = 'Concluido'
-      WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}
-    `);
+        const pool = await (0, database_1.getPool)();
+        await pool.request()
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        UPDATE startapp_magicroute..Lotes
+        SET Situacao = 'Concluido'
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
         try {
             await (0, logs_routes_1.registrarLogInterno)({
-                idEmpresa: Number(IDEmpresa),
-                idLote: Number(IDLote),
-                usuario: (0, sql_service_1.sanitize)(UsuarioNome || 'Admin'),
+                idEmpresa,
+                idLote,
+                usuario: req.auth?.nomeUsuario || req.body.UsuarioNome || 'Admin',
                 tipoAcao: 'ALTERACAO_ADM',
-                descricao: `Deu baixa / finalizou o Lote #${IDLote}.`
+                descricao: `Deu baixa / finalizou o Lote #${idLote}.`
             });
         }
         catch (logErr) {
@@ -1407,30 +1515,37 @@ router.patch('/finalizar-lote', async (req, res) => {
         res.json({ sucesso: true, mensagem: 'Lote finalizado com sucesso.' });
     }
     catch (err) {
-        res.status(500).json({ sucesso: false, mensagem: err.message });
+        console.error('[ENTREGAS finalizar-lote]', err?.message);
+        res.status(500).json({ sucesso: false, mensagem: 'Erro ao finalizar lote.' });
     }
 });
 /**
  * PATCH /api/entregas/reabrir-lote
- * Reabre um lote finalizado
+ * Reabre um lote finalizado (Admin)
  */
-router.patch('/reabrir-lote', async (req, res) => {
-    const { IDEmpresa, IDLote, UsuarioNome } = req.body;
-    if (!IDEmpresa || !IDLote)
+router.patch('/reabrir-lote', auth_1.requireAdmin, async (req, res) => {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.body.IDLote);
+    if (!idEmpresa || !idLote || isNaN(idLote)) {
         return res.status(400).json({ sucesso: false, mensagem: 'Faltam parâmetros obrigatórios.' });
+    }
     try {
-        await (0, database_1.executeQuery)(`
-      UPDATE startapp_magicroute..Lotes 
-      SET Situacao = 'Em Aberto'
-      WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}
-    `);
+        const pool = await (0, database_1.getPool)();
+        await pool.request()
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        UPDATE startapp_magicroute..Lotes
+        SET Situacao = 'Em Aberto'
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
         try {
             await (0, logs_routes_1.registrarLogInterno)({
-                idEmpresa: Number(IDEmpresa),
-                idLote: Number(IDLote),
-                usuario: (0, sql_service_1.sanitize)(UsuarioNome || 'Admin'),
+                idEmpresa,
+                idLote,
+                usuario: req.auth?.nomeUsuario || req.body.UsuarioNome || 'Admin',
                 tipoAcao: 'ALTERACAO_ADM',
-                descricao: `Reabriu o Lote #${IDLote}.`
+                descricao: `Reabriu o Lote #${idLote}.`
             });
         }
         catch (logErr) {
@@ -1439,7 +1554,8 @@ router.patch('/reabrir-lote', async (req, res) => {
         res.json({ sucesso: true, mensagem: 'Lote reaberto com sucesso.' });
     }
     catch (err) {
-        res.status(500).json({ sucesso: false, mensagem: err.message });
+        console.error('[ENTREGAS reabrir-lote]', err?.message);
+        res.status(500).json({ sucesso: false, mensagem: 'Erro ao reabrir lote.' });
     }
 });
 exports.default = router;

@@ -1,12 +1,10 @@
 import { Router, Request, Response } from 'express';
-import { executeQuery } from '../config/database';
-import { sanitize, requireParam } from '../services/sql.service';
+import { getPool, sql } from '../config/database';
 
 const router = Router();
 
 /**
- * Função utilitária para registrar log no banco do SQL Server.
- * Pode ser chamada internamente ou via API.
+ * Função utilitária parametrizada para registrar log no SQL Server.
  */
 export async function registrarLogInterno(params: {
   idEmpresa: number;
@@ -16,38 +14,38 @@ export async function registrarLogInterno(params: {
   descricao: string;
 }) {
   try {
-    const cleanUser = sanitize(params.usuario || 'Sistema');
-    const cleanAcao = sanitize(params.tipoAcao || 'ACAO');
-    const cleanDesc = sanitize(params.descricao || '');
-    const loteVal = params.idLote ? Number(params.idLote) : 'NULL';
-
-    const query = `
-      INSERT INTO startapp_magicroute..LogsMagicRoute (IDEmpresa, IDLote, Usuario, TipoAcao, Descricao, DataCriacao, Lido)
-      VALUES (${Number(params.idEmpresa)}, ${loteVal}, '${cleanUser}', '${cleanAcao}', '${cleanDesc}', GETDATE(), 0)
-    `;
-    await executeQuery(query);
+    const pool = await getPool();
+    await pool.request()
+      .input('idEmpresa', sql.Int, Number(params.idEmpresa))
+      .input('idLote', sql.Int, params.idLote ? Number(params.idLote) : null)
+      .input('usuario', sql.NVarChar(150), String(params.usuario || 'Sistema').slice(0, 150))
+      .input('tipoAcao', sql.NVarChar(60), String(params.tipoAcao || 'ACAO').slice(0, 60))
+      .input('descricao', sql.NVarChar(sql.MAX), String(params.descricao || ''))
+      .query(`
+        INSERT INTO startapp_magicroute..LogsMagicRoute (IDEmpresa, IDLote, Usuario, TipoAcao, Descricao, DataCriacao, Lido)
+        VALUES (@idEmpresa, @idLote, @usuario, @tipoAcao, @descricao, GETDATE(), 0)
+      `);
   } catch (err: any) {
-    console.error('[ERRO REGISTRAR LOG]', err.message);
+    console.error('[ERRO REGISTRAR LOG]', err?.message);
   }
 }
 
 /**
  * POST /api/logs/criar
- * Cria um novo registro de log
  */
 router.post('/criar', async (req: Request, res: Response) => {
-  const { IDEmpresa, IDLote, Usuario, TipoAcao, Descricao } = req.body;
-  
-  if (!IDEmpresa) {
-    return res.status(400).json({ sucesso: false, erro: 'IDEmpresa é obrigatório.' });
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  if (!idEmpresa || isNaN(idEmpresa)) {
+    return res.status(401).json({ sucesso: false, erro: 'Sessão inválida.' });
   }
 
+  const { IDLote, Usuario, TipoAcao, Descricao } = req.body;
   await registrarLogInterno({
-    idEmpresa: Number(IDEmpresa),
+    idEmpresa,
     idLote: IDLote ? Number(IDLote) : null,
-    usuario: Usuario || 'Sistema',
+    usuario: Usuario || req.auth?.nomeUsuario || 'Sistema',
     tipoAcao: TipoAcao || 'OUTRO',
-    descricao: Descricao || ''
+    descricao: Descricao || '',
   });
 
   return res.json({ sucesso: true });
@@ -55,77 +53,89 @@ router.post('/criar', async (req: Request, res: Response) => {
 
 /**
  * GET /api/logs
- * Recupera logs da empresa (e opcionalmente do lote)
  */
 router.get('/', async (req: Request, res: Response) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '');
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
-
-  const idLote = req.query.IDLote ? Number(req.query.IDLote) : null;
-  const apenasNaoLidos = req.query.ApenasNaoLidos === 'true';
-  const limite = req.query.Limite ? Number(req.query.Limite) : 50;
-
   try {
-    let query = `
-      SELECT TOP ${limite} IDLog, IDEmpresa, IDLote, Usuario, TipoAcao, Descricao, DataCriacao, Lido
-      FROM startapp_magicroute..LogsMagicRoute
-      WHERE IDEmpresa = ${Number(idEmpresa)}
-    `;
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    if (!idEmpresa || isNaN(idEmpresa)) {
+      return res.status(401).json({ sucesso: false, erro: 'Sessão inválida.' });
+    }
 
+    const idLote = req.query.IDLote ? Number(req.query.IDLote) : null;
+    const apenasNaoLidos = req.query.ApenasNaoLidos === 'true';
+    const limiteRaw = req.query.Limite ? Number(req.query.Limite) : 50;
+    const limite = Math.max(1, Math.min(200, isNaN(limiteRaw) ? 50 : limiteRaw));
+
+    const pool = await getPool();
+    const request = pool.request()
+      .input('limite', sql.Int, limite)
+      .input('idEmpresa', sql.Int, idEmpresa);
+
+    let where = 'WHERE IDEmpresa = @idEmpresa';
     if (idLote !== null && !isNaN(idLote)) {
-      query += ` AND IDLote = ${idLote}`;
+      request.input('idLote', sql.Int, idLote);
+      where += ' AND IDLote = @idLote';
     }
-
     if (apenasNaoLidos) {
-      query += ` AND Lido = 0`;
+      where += ' AND Lido = 0';
     }
 
-    query += ` ORDER BY IDLog DESC`;
+    const result = await request.query(`
+      SELECT TOP (@limite) IDLog, IDEmpresa, IDLote, Usuario, TipoAcao, Descricao, DataCriacao, Lido
+      FROM startapp_magicroute..LogsMagicRoute
+      ${where}
+      ORDER BY IDLog DESC
+    `);
 
-    const logs = await executeQuery(query);
-    res.json(logs);
+    res.json(result.recordset);
   } catch (err: any) {
-    console.error('[ERRO BUSCAR LOGS]', err.message);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('[ERRO BUSCAR LOGS]', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao buscar logs.' });
   }
 });
 
 /**
  * POST /api/logs/marcar-lidos
- * Marca os logs como lidos
  */
 router.post('/marcar-lidos', async (req: Request, res: Response) => {
-  const { IDEmpresa, IDLote, IDs } = req.body;
-  
-  const cleanEmpresa = Number(IDEmpresa);
-  if (!IDEmpresa || isNaN(cleanEmpresa)) {
-    return res.status(400).json({ sucesso: false, erro: 'IDEmpresa é obrigatória e deve ser um número válido.' });
-  }
-
   try {
-    let query = `
-      UPDATE startapp_magicroute..LogsMagicRoute
-      SET Lido = 1
-      WHERE IDEmpresa = ${cleanEmpresa} AND Lido = 0
-    `;
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    if (!idEmpresa || isNaN(idEmpresa)) {
+      return res.status(401).json({ sucesso: false, erro: 'Sessão inválida.' });
+    }
+
+    const { IDLote, IDs } = req.body;
+    const pool = await getPool();
+    const request = pool.request().input('idEmpresa', sql.Int, idEmpresa);
+    let where = 'WHERE IDEmpresa = @idEmpresa AND Lido = 0';
 
     const cleanLote = Number(IDLote);
     if (IDLote !== undefined && IDLote !== null && IDLote !== 'undefined' && IDLote !== 'null' && !isNaN(cleanLote)) {
-      query += ` AND IDLote = ${cleanLote}`;
+      request.input('idLote', sql.Int, cleanLote);
+      where += ' AND IDLote = @idLote';
     }
 
     if (Array.isArray(IDs) && IDs.length > 0) {
-      const idsSanitized = IDs.map(Number).filter(id => !isNaN(id)).join(',');
-      if (idsSanitized) {
-        query += ` AND IDLog IN (${idsSanitized})`;
+      const validIds = IDs.map(Number).filter((id) => Number.isInteger(id) && id > 0);
+      if (validIds.length > 0) {
+        const placeholders = validIds.map((val, i) => {
+          request.input(`id${i}`, sql.Int, val);
+          return `@id${i}`;
+        });
+        where += ` AND IDLog IN (${placeholders.join(',')})`;
       }
     }
 
-    await executeQuery(query);
+    await request.query(`
+      UPDATE startapp_magicroute..LogsMagicRoute
+      SET Lido = 1
+      ${where}
+    `);
+
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('[ERRO MARCAR LIDOS]', err.message);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('[ERRO MARCAR LIDOS]', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao marcar logs como lidos.' });
   }
 });
 

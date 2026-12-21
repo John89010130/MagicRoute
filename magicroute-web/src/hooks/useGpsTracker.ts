@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { gravarPontoGPS } from '../services/api';
+import { getAuthToken } from '../contexts/AuthContext';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
 interface BackgroundGeolocationPlugin {
@@ -28,7 +29,7 @@ interface MagicPipPlugin {
     numeroPedido: string;
     nomeCliente?: string;
     apiUrl?: string;
-    apiKey?: string;
+    authToken?: string;
   }): Promise<{ started: boolean; reason?: string }>;
   stopNativeGps(): Promise<{ stopped: boolean }>;
   openNavigationWithPiP(options: {
@@ -346,7 +347,7 @@ export function useGpsTracker() {
           numeroPedido,
           nomeCliente,
           apiUrl: apiUrlBase,
-          apiKey: 'minha-chave-secreta-123',
+          authToken: getAuthToken(),
         });
         adicionarGpsLog(`[MagicGpsService Nativo] started=${resNative?.started}${resNative?.reason ? ` (${resNative.reason})` : ''}`);
         if (resNative?.started) {

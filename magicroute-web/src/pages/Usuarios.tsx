@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { listarUsuarios, adicionarUsuario, editarUsuario, excluirUsuario } from '../services/api';
-import { Truck, Shield, Users, Plus, Edit, Trash2, ShieldAlert, Key, Eye, EyeOff, Loader2 } from 'lucide-react';
+import { Truck, Shield, Users, Plus, Edit, Trash2, ShieldAlert, Key, Loader2 } from 'lucide-react';
 
 const compressAndConvertBase64 = (file: File): Promise<string> => {
   return new Promise((resolve, reject) => {
@@ -65,8 +65,6 @@ export default function Usuarios() {
   const [formValidadeCnh, setFormValidadeCnh] = useState('');
   const [formCategoriaCnh, setFormCategoriaCnh] = useState('AB');
 
-  const [showSenhaId, setShowSenhaId] = useState<string | null>(null);
-
   useEffect(() => {
     fetchUsuarios();
   }, [user]);
@@ -103,7 +101,7 @@ export default function Usuarios() {
     setSelectedUsuario(u);
     setFormCodigo(String(u.Codigo));
     setFormNome(u.Nome || '');
-    setFormSenha(u.Senha || '');
+    setFormSenha('');
     setFormUrlFoto(u.UrlFoto || u.urlfoto || '');
     setFormTipoPessoa(u.TipoPessoa || u.tipopessoa || 'M');
     setFormSituacao(u.Situacao || u.situacao || 'Ativo');
@@ -149,8 +147,8 @@ export default function Usuarios() {
 
   const handleEditSubmit = async () => {
     if (!user || !selectedUsuario) return;
-    if (!formNome || !formSenha) {
-      alert('Nome e Senha são obrigatórios!');
+    if (!formNome) {
+      alert('Nome é obrigatório!');
       return;
     }
     setFormLoading(true);
@@ -161,7 +159,7 @@ export default function Usuarios() {
         TipoPessoaOriginal: selectedUsuario.TipoPessoa || selectedUsuario.tipopessoa,
         Codigo: Number(formCodigo),
         Nome: formNome,
-        Senha: formSenha,
+        Senha: formSenha.trim(),
         UrlFoto: formUrlFoto,
         TipoPessoa: formTipoPessoa,
         Situacao: formSituacao,
@@ -316,12 +314,14 @@ export default function Usuarios() {
                 />
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', boxSizing: 'border-box' }}>
-                <label style={{ fontSize: '0.72rem', fontWeight: 700, color: '#495057' }}>Senha *</label>
-                <input 
-                  type="password" 
-                  value={formSenha} 
+                <label style={{ fontSize: '0.72rem', fontWeight: 700, color: '#495057' }}>
+                  {isNew ? 'Senha *' : 'Nova Senha (opcional)'}
+                </label>
+                <input
+                  type="password"
+                  value={formSenha}
                   onChange={(e) => setFormSenha(e.target.value)}
-                  placeholder="Senha"
+                  placeholder={isNew ? 'Senha' : 'Vazio mantém a atual'}
                   style={{ width: '100%', boxSizing: 'border-box', padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #ced4da', outline: 'none', background: '#ffffff', fontSize: '0.85rem' }}
                 />
               </div>
@@ -546,7 +546,6 @@ export default function Usuarios() {
               <tbody>
                 {usuarios.map((u, index) => {
                   const uid = `${u.Codigo}-${u.TipoPessoa || u.tipopessoa}`;
-                  const isSenhaVisivel = showSenhaId === uid;
                   const tipo = u.TipoPessoa || u.tipopessoa || 'M';
                   const situacao = u.Situacao || u.situacao || 'Ativo';
 
@@ -567,18 +566,9 @@ export default function Usuarios() {
                       </td>
                       <td style={{ padding: '16px 20px' }}>{renderBadge(tipo)}</td>
                       <td style={{ padding: '16px 20px', color: '#495057' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span style={{ fontFamily: isSenhaVisivel ? 'monospace' : 'sans-serif', letterSpacing: isSenhaVisivel ? '0' : '3px', fontSize: isSenhaVisivel ? '0.85rem' : '1.1rem' }}>
-                            {isSenhaVisivel ? u.Senha : '••••'}
-                          </span>
-                          <button 
-                            onClick={() => setShowSenhaId(isSenhaVisivel ? null : uid)}
-                            style={{ background: 'none', border: 'none', padding: '4px', cursor: 'pointer', color: '#868e96', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-                            title={isSenhaVisivel ? "Ocultar senha" : "Ver senha"}
-                          >
-                            {isSenhaVisivel ? <EyeOff size={14} /> : <Eye size={14} />}
-                          </button>
-                        </div>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: '#f1f5f9', color: '#475569', padding: '4px 8px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 600 }}>
+                          <Key size={12} /> Protegida
+                        </span>
                       </td>
                       <td style={{ padding: '16px 20px' }}>
                         <span style={{

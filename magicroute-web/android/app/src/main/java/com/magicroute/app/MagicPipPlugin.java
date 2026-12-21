@@ -74,7 +74,7 @@ public class MagicPipPlugin extends Plugin {
         final String numeroPedido = call.getString("numeroPedido", "");
         final String nomeCliente = call.getString("nomeCliente", "");
         final String apiUrl = call.getString("apiUrl", "https://api.startapp.net.br");
-        final String apiKey = call.getString("apiKey", "minha-chave-secreta-123");
+        final String authToken = call.getString("authToken", "");
 
         final MainActivity act = getMainActivity();
         if (act == null) {
@@ -109,7 +109,7 @@ public class MagicPipPlugin extends Plugin {
                 svc.putExtra(MagicGpsService.EXTRA_NUMERO_PEDIDO, numeroPedido);
                 svc.putExtra(MagicGpsService.EXTRA_NOME_CLIENTE, nomeCliente);
                 svc.putExtra(MagicGpsService.EXTRA_API_URL, apiUrl);
-                svc.putExtra(MagicGpsService.EXTRA_API_KEY, apiKey);
+                svc.putExtra(MagicGpsService.EXTRA_AUTH_TOKEN, authToken);
 
                 ContextCompat.startForegroundService(act, svc);
                 act.setDeliveryActiveState(true);

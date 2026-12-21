@@ -9,9 +9,9 @@ const router = Router();
  */
 router.post('/gps-point', async (req: Request, res: Response) => {
   try {
-    const idEmpresa = Number(req.body.IDEmpresa || req.body.idEmpresa);
+    const idEmpresa = Number(req.auth?.idEmpresa);
     if (!idEmpresa || isNaN(idEmpresa)) {
-      res.status(400).json({ message: 'IDEmpresa é obrigatório e numérico' });
+      res.status(401).json({ message: 'Sessão inválida para envio de GPS.' });
       return;
     }
 
@@ -72,25 +72,23 @@ router.get('/gps-points/:idLote', async (req: Request, res: Response) => {
       return;
     }
 
-    const rawEmp = req.query.idEmpresa ?? req.query.IdEmpresa ?? req.query.IDEmpresa;
-    const idEmpresa = rawEmp !== undefined && String(rawEmp).trim() !== '' ? Number(rawEmp) : null;
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    if (!idEmpresa || isNaN(idEmpresa)) {
+      res.status(401).json({ message: 'Sessão inválida para consulta de GPS.' });
+      return;
+    }
 
     const pool = await getPool();
     const request = pool.request();
     request.input('idLote', sql.Int, idLote);
-
-    let whereClause = 'WHERE IDLote = @idLote';
-    if (idEmpresa !== null && !isNaN(idEmpresa) && idEmpresa > 0) {
-      request.input('idEmpresa', sql.Int, idEmpresa);
-      whereClause += ' AND IDEmpresa = @idEmpresa';
-    }
+    request.input('idEmpresa', sql.Int, idEmpresa);
 
     const result = await request.query(`
       SELECT ID, IDEmpresa, IDLote, NumeroPedido, Latitude, Longitude, Accuracy,
              CONVERT(varchar, DataRegistro, 126) as DataRegistroISO,
              DataRegistro
       FROM startapp_magicroute..caminhos_gps
-      ${whereClause}
+      WHERE IDLote = @idLote AND IDEmpresa = @idEmpresa
       ORDER BY ID ASC
     `);
 

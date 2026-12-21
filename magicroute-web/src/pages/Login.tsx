@@ -125,22 +125,24 @@ export default function Login() {
         senha
       );
 
-      if (result && result.length > 0) {
-        const dbTipo = result[0].TipoPessoa || result[0].tipopessoa || (tipoPessoa === 'Administrador' ? 'A' : 'M');
+      if (result && result.sucesso && result.token && result.usuario) {
+        const u = result.usuario;
+        const dbTipo = u.TipoPessoa || (tipoPessoa === 'Administrador' ? 'A' : 'M');
         login({
           idEmpresa: String(info.IDEmpresa),
           nomeEmpresa: info.NomeEmpresa || info.Empresa || 'Empresa',
           cnpj: cnpj,
           urlApi: info.UrlAPI || '',
           tipoPessoa: dbTipo,
-          tipoPessoaAtivo: tipoPessoa,
-          codigo: String(result[0].Codigo || codigo),
-          nomeUsuario: result[0].Nome || result[0].Motorista || 'Usuário',
+          tipoPessoaAtivo: u.TipoPessoaAtivo || tipoPessoa,
+          codigo: String(u.Codigo || codigo),
+          nomeUsuario: u.Nome || u.NomeUsuario || 'Usuário',
+          token: result.token,
         });
         const targetPath = tipoPessoa === 'Motorista' ? '/inicio' : '/dashboard';
         navigate(targetPath);
       } else {
-        setError('Código ou senha inválidos.');
+        setError(result?.mensagem || 'Código, perfil ou senha inválidos.');
       }
     } catch (err: any) {
       setError(err.message || 'Erro ao realizar login. Tente novamente.');
@@ -171,29 +173,31 @@ export default function Login() {
         padding: '40px 28px',
         position: 'relative',
       }}>
-        {/* Botão de engrenagem para configurar API */}
-        <button
-          type="button"
-          onClick={() => setShowApiConfig(!showApiConfig)}
-          style={{
-            position: 'absolute',
-            top: '20px',
-            right: '20px',
-            background: 'none',
-            border: 'none',
-            color: '#adb5bd',
-            cursor: 'pointer',
-            padding: '4px',
-            transition: 'color 0.2s',
-          }}
-          onMouseEnter={(e) => (e.currentTarget.style.color = '#8c2cf5')}
-          onMouseLeave={(e) => (e.currentTarget.style.color = '#adb5bd')}
-          title="Configurar URL da API"
-        >
-          <Settings size={20} />
-        </button>
+        {/* Botão de engrenagem para configurar API (oculto em produção por segurança) */}
+        {!import.meta.env.PROD && (
+          <button
+            type="button"
+            onClick={() => setShowApiConfig(!showApiConfig)}
+            style={{
+              position: 'absolute',
+              top: '20px',
+              right: '20px',
+              background: 'none',
+              border: 'none',
+              color: '#adb5bd',
+              cursor: 'pointer',
+              padding: '4px',
+              transition: 'color 0.2s',
+            }}
+            onMouseEnter={(e) => (e.currentTarget.style.color = '#8c2cf5')}
+            onMouseLeave={(e) => (e.currentTarget.style.color = '#adb5bd')}
+            title="Configurar URL da API"
+          >
+            <Settings size={20} />
+          </button>
+        )}
 
-        {showApiConfig && (
+        {!import.meta.env.PROD && showApiConfig && (
           <div style={{
             background: '#f8f9fa',
             padding: '16px',

@@ -1,6 +1,5 @@
 import { Capacitor } from '@capacitor/core';
-
-const API_KEY = 'minha-chave-secreta-123';
+import { getAuthToken } from '../contexts/AuthContext';
 
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
@@ -58,25 +57,27 @@ async function apiRequest<T = any>(endpoint: string, options: RequestOptions = {
   });
   url += `?${searchParams.toString()}`;
 
-  const headers: HeadersInit = {
-    'x-api-key': API_KEY,
+  const headers: Record<string, string> = {
     'ngrok-skip-browser-warning': 'true',
   };
+  const token = getAuthToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
 
   const fetchOptions: RequestInit = {
     method,
     headers,
     cache: 'no-store', // Prevent aggressive browser caching of GET requests
-    credentials: 'include', // Enviar cookies (como o do ngrok) nas requisições CORS
+    credentials: 'include',
     keepalive: options.keepalive,
   };
 
   if (body) {
     if (method === 'POST' && !options.json) {
-      // Simular form-urlencoded (como o Flutter fazia)
       headers['Content-Type'] = 'application/x-www-form-urlencoded';
       fetchOptions.body = new URLSearchParams(
-        Object.entries(body).reduce((acc, [k, v]) => ({ ...acc, [k]: String(v) }), {})
+        Object.entries(body).reduce((acc, [k, v]) => ({ ...acc, [k]: v === undefined || v === null ? '' : String(v) }), {} as Record<string, string>)
       );
     } else {
       headers['Content-Type'] = 'application/json';
@@ -91,8 +92,22 @@ async function apiRequest<T = any>(endpoint: string, options: RequestOptions = {
     let errMsg = `Erro ${response.status}`;
     try {
       const errorData = JSON.parse(text);
-      errMsg = errorData.message || errorData.mensagem || errMsg;
+      errMsg = errorData.message || errorData.mensagem || errorData.erro || errMsg;
     } catch (e) {}
+
+    // Sessão expirada ou inválida (fora do endpoint de login): limpa estado e volta para o Login
+    if (response.status === 401 && !endpoint.includes('/auth/login')) {
+      try {
+        localStorage.removeItem('magicroute_user');
+        localStorage.removeItem('gps_tracking_active');
+        window.dispatchEvent(new CustomEvent('parar-gps'));
+        window.dispatchEvent(new CustomEvent('magicroute:unauthorized'));
+        if (typeof window !== 'undefined' && window.location.hash !== '#/' && window.location.hash !== '') {
+          window.location.hash = '#/';
+        }
+      } catch {}
+    }
+
     throw new Error(errMsg);
   }
 
@@ -112,8 +127,10 @@ export async function buscarEmpresaPorCNPJ(cnpj: string) {
 }
 
 export async function loginUsuario(idEmpresa: string, tipoPessoa: string, codigo: string, senha: string) {
-  return apiRequest('/BuscaUsuario', {
-    params: { IdEmpresa: idEmpresa, TipoPessoa: tipoPessoa, Codigo: codigo, Senha: senha },
+  return apiRequest('/api/auth/login', {
+    method: 'POST',
+    json: true,
+    body: { IdEmpresa: idEmpresa, TipoPessoa: tipoPessoa, Codigo: codigo, Senha: senha },
   });
 }
 

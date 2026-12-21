@@ -1,57 +1,126 @@
 import 'dotenv/config';
-import express, { Request, Response, NextFunction } from 'express';
+import express, { Request, Response } from 'express';
 import cors from 'cors';
-import { getPool, executeQuery } from './config/database';
-import { apiKeyAuth } from './middleware/auth';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import { getPool, sql } from './config/database';
+import {
+  jwtAuthMiddleware,
+  requireAdmin,
+  hashPassword,
+  ensureSecuritySchema,
+} from './middleware/auth';
 import authRoutes from './routes/auth.routes';
 import entregasRoutes from './routes/entregas.routes';
 import dashboardRoutes from './routes/dashboard.routes';
 import configuracoesRoutes from './routes/configuracoes.routes';
 import logsRoutes, { registrarLogInterno } from './routes/logs.routes';
 import gpsRoutes from './routes/gps.routes';
+import { geocodeAddress } from './services/google.service';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
+const DB_NAME_REGEX = /^[a-zA-Z0-9_]+$/;
+
+// Cache de tentativas de geocodificação (evita queimar cota no polling de 10s para endereços sem match)
+const GEOCODE_TTL_MS = 15 * 60 * 1000;
+const geocodeAttemptCache = new Map<string, number>();
+
+function canAttemptGeocode(key: string): boolean {
+  const now = Date.now();
+  const last = geocodeAttemptCache.get(key);
+  if (last && now - last < GEOCODE_TTL_MS) {
+    return false;
+  }
+  geocodeAttemptCache.set(key, now);
+  if (geocodeAttemptCache.size > 5000) {
+    for (const [k, ts] of geocodeAttemptCache.entries()) {
+      if (now - ts >= GEOCODE_TTL_MS) geocodeAttemptCache.delete(k);
+    }
+  }
+  return true;
+}
 
 // ==========================================
-// Middlewares globais
+// Middlewares globais de segurança
 // ==========================================
-const allowedOrigins = (process.env.CORS_ORIGINS || 'https://magicroute.startapp.net.br,http://localhost:5173,http://localhost:3000,http://localhost:4173,capacitor://localhost,https://localhost')
+app.set('trust proxy', 1);
+
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+}));
+
+const allowedOrigins = (
+  process.env.CORS_ORIGINS ||
+  'https://magicroute.startapp.net.br,http://localhost:5173,http://localhost:3000,http://localhost:4173,capacitor://localhost,https://localhost'
+)
   .split(',')
   .map((o) => o.trim())
   .filter(Boolean);
 
 app.use(cors({
   origin: (origin, callback) => {
-    // Permite apps nativos / curl (sem Origin) e origens autorizadas ou localhost dev
-    if (!origin || allowedOrigins.includes(origin) || /^http:\/\/localhost(:\d+)?$/.test(origin) || /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(origin)) {
+    if (
+      !origin ||
+      allowedOrigins.includes(origin) ||
+      /^http:\/\/localhost(:\d+)?$/.test(origin) ||
+      /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(origin)
+    ) {
       callback(null, true);
     } else {
       callback(new Error(`Origem não autorizada pelo CORS: ${origin}`));
     }
   },
-  credentials: true
+  credentials: true,
 }));
+
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// API Key auth (exceto rotas públicas)
-app.use('/api', apiKeyAuth);
+// Rate limit específico para login (proteção contra força bruta)
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { sucesso: false, mensagem: 'Muitas tentativas de login. Aguarde alguns minutos e tente novamente.' },
+});
+app.use('/api/auth/login', loginLimiter);
+
+// Rate limit geral da API (generoso para polling de 10s + GPS de múltiplos motoristas)
+const generalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 600,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { mensagem: 'Limite de requisições excedido. Tente novamente em instantes.' },
+});
+app.use(generalLimiter);
+
+// Autenticação JWT + isolamento multi-tenant (enforceTenant) GLOBAL em todas as rotas
+app.use(jwtAuthMiddleware);
 
 // ==========================================
-// Health check
+// Health check (com validação real do banco)
 // ==========================================
 app.get('/', (_req, res) => {
   res.json({ message: 'API MagicRoute TypeScript funcionando! 🚀' });
 });
 
-app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+app.get('/api/health', async (_req, res) => {
+  try {
+    const pool = await getPool();
+    await pool.request().query('SELECT 1 AS ok');
+    res.json({ status: 'ok', database: 'connected', timestamp: new Date().toISOString() });
+  } catch (err: any) {
+    console.error('[HEALTH] Falha na verificação do banco:', err?.message);
+    res.status(503).json({ status: 'degraded', database: 'disconnected', timestamp: new Date().toISOString() });
+  }
 });
 
 // ==========================================
-// Rotas
-// ========== NOVAS ROTAS PADRÃO (RESTful API) ==========
+// Rotas RESTful
+// ==========================================
 app.use('/api/auth', authRoutes);
 app.use('/api/entregas', entregasRoutes);
 app.use('/api/dashboard', dashboardRoutes);
@@ -60,81 +129,12 @@ app.use('/api/logs', logsRoutes);
 app.use('/api/gps', gpsRoutes);
 
 // ==========================================
-// Manter compatibilidade com endpoints antigos
-// (Para que o front existente continue funcionando durante a migração)
+// Helpers internos parametrizados
 // ==========================================
-import { execAndRespond, sanitize, requireParam } from './services/sql.service';
-import { geocodeAddress } from './services/google.service';
-
-/**
- * Monta filtro seguro para identificar uma entrega única em LotesEntregas.
- * Prioriza NumeroPedido (e SequenciaOriginal) para evitar colisões quando NrNotaFiscal é repetido (ex: 999999).
- */
-function buildEntregaMatchWhere(opts: { numeroPedido?: string; nrNotaFiscal?: string; sequenciaOriginal?: number | null }): string {
-  const ped = sanitize(String(opts.numeroPedido || '')).trim();
-  const nf = sanitize(String(opts.nrNotaFiscal || '')).trim();
-  const seq = Number(opts.sequenciaOriginal);
-
-  if (ped && !isNaN(seq) && seq > 0) {
-    return `NumeroPedido = '${ped}' AND SequenciaOriginal = ${seq}`;
-  }
-  if (ped) {
-    return `NumeroPedido = '${ped}'`;
-  }
-  if (!isNaN(seq) && seq > 0) {
-    return `SequenciaOriginal = ${seq}`;
-  }
-  if (nf) {
-    return `NrNotaFiscal = '${nf}'`;
-  }
-  return '';
-}
-
-// Endpoints legados MagicRoute
-app.get('/Inicio', (_req, res) => {
-  res.json({ message: 'API MAGIC ROUTE Funcionando!' });
-});
-
-app.get('/UrlCliente', async (req, res) => {
-  const cnpj = sanitize(req.query.CNPJ as string || '');
-  if (!requireParam(cnpj, 'CNPJ', res)) return;
-  await execAndRespond(`SELECT * FROM startapp_magicroute..empresas WHERE CNPJ = '${cnpj}'`, res);
-});
-
-app.get('/BuscaUsuario', async (req, res) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '');
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
-  const rawTipoPessoa = req.query.TipoPessoa as string || '';
-  if (!requireParam(rawTipoPessoa, 'TipoPessoa', res)) return;
-  
-  let tipoPessoa = 'M';
-  if (rawTipoPessoa.toLowerCase() === 'administrador' || rawTipoPessoa.toUpperCase() === 'A') {
-    tipoPessoa = 'A';
-  }
-  tipoPessoa = sanitize(tipoPessoa);
-
-  const codigo = sanitize(req.query.Codigo as string || '');
-  if (!requireParam(codigo, 'Codigo', res)) return;
-  const senha = sanitize(req.query.Senha as string || '');
-  if (!requireParam(senha, 'Senha', res)) return;
-
-  await execAndRespond(
-    `SELECT * FROM startapp_magicroute..Usuarios
-     WHERE idempresa = '${idEmpresa}'
-       AND tipopessoa IN ('${tipoPessoa}', 'A/M')
-       AND codigo = '${codigo}'
-       AND senha = '${senha}'
-       AND (Situacao IS NULL OR UPPER(LTRIM(RTRIM(Situacao))) = 'ATIVO')`,
-    res
-  );
-});
-
 function normalizarDataParaISO(dataStr: string): string {
   if (!dataStr) return '';
   const trimmed = dataStr.trim();
-  if (trimmed.includes('-')) {
-    return trimmed;
-  }
+  if (trimmed.includes('-')) return trimmed;
   if (trimmed.includes('/')) {
     const parts = trimmed.split('/');
     if (parts.length === 3) {
@@ -145,104 +145,219 @@ function normalizarDataParaISO(dataStr: string): string {
   return trimmed;
 }
 
-app.get('/BuscaEntregasData', async (req, res) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '');
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
-  const codigoMotorista = sanitize(req.query.CodigoMotorista as string || '');
+function parseOptionalCoordNum(val: any): number | null {
+  if (val === null || val === undefined) return null;
+  const s = String(val).trim();
+  if (!s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') return null;
+  const n = Number(s.replace(',', '.'));
+  return isNaN(n) ? null : n;
+}
 
-  let dataInicial = sanitize(req.query.DataIncial as string || req.query.DataInicial as string || '');
-  if (!dataInicial) {
-    const today = new Date();
-    dataInicial = `${today.getFullYear()}-${(today.getMonth() + 1).toString().padStart(2, '0')}-${today.getDate().toString().padStart(2, '0')}`;
+function parseAtivoFlag(val: any): number {
+  if (val === false || val === 0) return 0;
+  const s = String(val ?? '').trim().toLowerCase();
+  if (s === 'false' || s === '0') return 0;
+  return 1;
+}
+
+function isMotoristaSession(req: Request): boolean {
+  return req.auth?.tipoPessoaAtivo === 'Motorista' || String(req.auth?.tipoPessoa || '').toUpperCase() === 'M';
+}
+
+function addEntregaMatchParams(
+  request: any,
+  opts: { numeroPedido?: string; nrNotaFiscal?: string; sequenciaOriginal?: number | null }
+): string {
+  const ped = String(opts.numeroPedido || '').trim();
+  const nf = String(opts.nrNotaFiscal || '').trim();
+  const seq = Number(opts.sequenciaOriginal);
+
+  if (ped && !isNaN(seq) && seq > 0) {
+    request.input('matchPed', sql.NVarChar(50), ped);
+    request.input('matchSeq', sql.Int, seq);
+    return 'NumeroPedido = @matchPed AND SequenciaOriginal = @matchSeq';
   }
-  let dataFinal = sanitize(req.query.DataFinal as string || '') || dataInicial;
-
-  const dInicialISO = normalizarDataParaISO(dataInicial);
-  const dFinalISO = normalizarDataParaISO(dataFinal);
-
-  let whereConds = [`lot.IDEmpresa = ${idEmpresa}`];
-
-  if (codigoMotorista && codigoMotorista !== 'undefined' && codigoMotorista !== 'null' && codigoMotorista.trim() !== '') {
-    whereConds.push(`lot.CodigoMotorista = ${codigoMotorista}`);
+  if (ped) {
+    request.input('matchPed', sql.NVarChar(50), ped);
+    return 'NumeroPedido = @matchPed';
   }
-
-  if (req.query.ignorarData !== 'true' && dInicialISO) {
-    whereConds.push(`(
-      lot.DataLote = '${dInicialISO}'
-      OR TRY_CAST(lot.DataLote AS DATE) BETWEEN TRY_CAST('${dInicialISO}' AS DATE) AND TRY_CAST('${dFinalISO}' AS DATE)
-      OR TRY_CAST(ent.DataEntrega AS DATE) BETWEEN TRY_CAST('${dInicialISO}' AS DATE) AND TRY_CAST('${dFinalISO}' AS DATE)
-    )`);
+  if (!isNaN(seq) && seq > 0) {
+    request.input('matchSeq', sql.Int, seq);
+    return 'SequenciaOriginal = @matchSeq';
   }
+  if (nf) {
+    request.input('matchNf', sql.VarChar(50), nf);
+    return 'NrNotaFiscal = @matchNf';
+  }
+  return '';
+}
 
-  const query = `SELECT
-    lot.IDLote,
-    lot.IDEmpresa,
-    lot.DataLote AS DataEntrega,
-    lot.CodigoMotorista,
-    MAX(u.Nome) AS NomeMotorista,
-    MAX(locSaida.NomeLocal) AS LocalSaida,
-    MAX(locChegada.NomeLocal) AS LocalChegada,
-    MAX(vei.Veiculo) AS Veiculo,
-    MAX(vei.UrlVeiculo) AS UrlVeiculo,
-    MAX(vei.PlacaEntrega) AS PlacaEntrega,
-    lot.HoraSaidaPrevista,
-    lot.HoraRetornoPrevista,
-    MAX(lot.Observacoes) AS Observacoes,
-    COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Pendente' THEN ent.NumeroPedido END) AS Pendente,
-    COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Entregue' THEN ent.NumeroPedido END) AS Entregue,
-    COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Em Transporte' OR ent.StatusEntrega = 'EM_ROTA' THEN ent.NumeroPedido END) AS EmTransporte,
-    COUNT(DISTINCT ent.NumeroPedido) AS Total,
-    ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
-    lot.StatusRoteirizacao
-    FROM startapp_magicroute..Lotes lot
-    LEFT JOIN startapp_magicroute..Usuarios u ON u.IDEmpresa = lot.IDEmpresa AND u.Codigo = CAST(lot.CodigoMotorista AS NVARCHAR) AND u.TipoPessoa IN ('M', 'A/M')
-    LEFT JOIN startapp_magicroute..Veiculos vei ON vei.IdEmpresa = lot.IDEmpresa AND vei.CodigoVeiculo = lot.CodigoVeiculo
-    LEFT JOIN startapp_magicroute..Locais locSaida ON locSaida.IDEmpresa = lot.IDEmpresa AND locSaida.CodigoLocal = lot.CodigoLocalSaida
-    LEFT JOIN startapp_magicroute..Locais locChegada ON locChegada.IDEmpresa = lot.IDEmpresa AND locChegada.CodigoLocal = lot.CodigoLocalChegada
-    LEFT JOIN startapp_magicroute..LotesEntregas ent ON ent.IDEmpresa = lot.IDEmpresa AND ent.IDLote = lot.IDLote
-    WHERE ${whereConds.join(' AND ')}
-    GROUP BY lot.IDLote, lot.IDEmpresa, lot.DataLote, lot.CodigoMotorista, lot.HoraSaidaPrevista, lot.HoraRetornoPrevista, lot.Situacao, lot.StatusRoteirizacao
-    ORDER BY lot.IDLote DESC`;
-
-  await execAndRespond(query, res);
+// ==========================================
+// Endpoints legados compatíveis (100% parametrizados + JWT + RBAC)
+// ==========================================
+app.get('/Inicio', (_req, res) => {
+  res.json({ message: 'API MAGIC ROUTE Funcionando!' });
 });
 
-app.get('/BuscaEntregasIDLote', async (req, res) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '');
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
-  const idLote = sanitize(req.query.IDLote as string || '');
-  if (!requireParam(idLote, 'IDLote', res)) return;
-
-  const codigoMotorista = sanitize(req.query.CodigoMotorista as string || '');
-  let filterQuery = `WHERE ent.IDEmpresa = ${idEmpresa} AND ent.IDLote = ${idLote}`;
-  
-  if (codigoMotorista && codigoMotorista !== 'undefined' && codigoMotorista !== 'null' && codigoMotorista.trim() !== '') {
-    filterQuery += ` AND ent.CodigoMotorista = ${codigoMotorista}`;
-  }
-
+app.get('/UrlCliente', async (req: Request, res: Response) => {
   try {
+    const rawCnpj = String(req.query.CNPJ || '').trim();
+    if (!rawCnpj) {
+      return res.status(400).json({ mensagem: 'Parâmetro CNPJ não fornecido.' });
+    }
+    const digits = rawCnpj.replace(/\D/g, '');
     const pool = await getPool();
-    const result = await pool.request().query(
-      `SELECT ent.*, ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote, lot.Observacoes AS ObservacoesLote
-       FROM startapp_magicroute..Entregas ent 
-       LEFT JOIN startapp_magicroute..Lotes lot ON lot.IDEmpresa = ent.IDEmpresa AND lot.IDLote = ent.IDLote
-       ${filterQuery} 
-       ORDER BY ent.SequenciaRoteirizada, ent.SequenciaOriginal ASC`
-    );
-    
+    const result = await pool.request()
+      .input('cnpjRaw', sql.VarChar(40), rawCnpj)
+      .input('cnpjDigits', sql.VarChar(20), digits)
+      .query(`
+        SELECT IDEmpresa, NomeEmpresa, CNPJ
+        FROM startapp_magicroute..Empresas
+        WHERE CNPJ = @cnpjRaw
+           OR REPLACE(REPLACE(REPLACE(CNPJ, '.', ''), '/', ''), '-', '') = @cnpjDigits
+      `);
+    res.json(result.recordset);
+  } catch (err: any) {
+    console.error('[UrlCliente]', err?.message);
+    res.status(500).json({ mensagem: 'Erro ao consultar empresa.' });
+  }
+});
+
+app.get('/BuscaUsuario', (_req: Request, res: Response) => {
+  res.status(410).json({
+    mensagem: 'Endpoint descontinuado por segurança. Atualize o aplicativo e utilize POST /api/auth/login.',
+  });
+});
+
+app.get('/BuscaEntregasData', async (req: Request, res: Response) => {
+  try {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    if (!idEmpresa || isNaN(idEmpresa)) {
+      return res.status(401).json({ mensagem: 'Sessão inválida.' });
+    }
+
+    const codMotRaw = isMotoristaSession(req)
+      ? String(req.auth?.codigo || '')
+      : String(req.query.CodigoMotorista || '').trim();
+    const codMot = codMotRaw && codMotRaw !== 'undefined' && codMotRaw !== 'null' && !isNaN(Number(codMotRaw))
+      ? Number(codMotRaw)
+      : null;
+
+    let dataInicial = String(req.query.DataIncial || req.query.DataInicial || '').trim();
+    if (!dataInicial) {
+      const today = new Date();
+      dataInicial = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    }
+    const dataFinal = String(req.query.DataFinal || '').trim() || dataInicial;
+    const dInicialISO = normalizarDataParaISO(dataInicial);
+    const dFinalISO = normalizarDataParaISO(dataFinal);
+
+    const pool = await getPool();
+    const request = pool.request().input('idEmpresa', sql.Int, idEmpresa);
+    const whereConds = ['lot.IDEmpresa = @idEmpresa'];
+
+    if (codMot !== null && codMot > 0) {
+      request.input('codMot', sql.Int, codMot);
+      whereConds.push('lot.CodigoMotorista = @codMot');
+    }
+
+    if (req.query.ignorarData !== 'true' && dInicialISO) {
+      request.input('dInicial', sql.VarChar(20), dInicialISO);
+      request.input('dFinal', sql.VarChar(20), dFinalISO);
+      whereConds.push(`(
+        lot.DataLote = @dInicial
+        OR TRY_CAST(lot.DataLote AS DATE) BETWEEN TRY_CAST(@dInicial AS DATE) AND TRY_CAST(@dFinal AS DATE)
+        OR TRY_CAST(ent.DataEntrega AS DATE) BETWEEN TRY_CAST(@dInicial AS DATE) AND TRY_CAST(@dFinal AS DATE)
+      )`);
+    }
+
+    const result = await request.query(`
+      SELECT
+        lot.IDLote,
+        lot.IDEmpresa,
+        lot.DataLote AS DataEntrega,
+        lot.CodigoMotorista,
+        MAX(u.Nome) AS NomeMotorista,
+        MAX(locSaida.NomeLocal) AS LocalSaida,
+        MAX(locChegada.NomeLocal) AS LocalChegada,
+        MAX(vei.Veiculo) AS Veiculo,
+        MAX(vei.UrlVeiculo) AS UrlVeiculo,
+        MAX(vei.PlacaEntrega) AS PlacaEntrega,
+        lot.HoraSaidaPrevista,
+        lot.HoraRetornoPrevista,
+        MAX(lot.Observacoes) AS Observacoes,
+        COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Pendente' THEN ent.NumeroPedido END) AS Pendente,
+        COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Entregue' THEN ent.NumeroPedido END) AS Entregue,
+        COUNT(DISTINCT CASE WHEN ent.StatusEntrega = 'Em Transporte' OR ent.StatusEntrega = 'EM_ROTA' THEN ent.NumeroPedido END) AS EmTransporte,
+        COUNT(DISTINCT ent.NumeroPedido) AS Total,
+        ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
+        lot.StatusRoteirizacao
+      FROM startapp_magicroute..Lotes lot
+      LEFT JOIN startapp_magicroute..Usuarios u ON u.IDEmpresa = lot.IDEmpresa AND u.Codigo = CAST(lot.CodigoMotorista AS NVARCHAR) AND u.TipoPessoa IN ('M', 'A/M')
+      LEFT JOIN startapp_magicroute..Veiculos vei ON vei.IdEmpresa = lot.IDEmpresa AND vei.CodigoVeiculo = lot.CodigoVeiculo
+      LEFT JOIN startapp_magicroute..Locais locSaida ON locSaida.IDEmpresa = lot.IDEmpresa AND locSaida.CodigoLocal = lot.CodigoLocalSaida
+      LEFT JOIN startapp_magicroute..Locais locChegada ON locChegada.IDEmpresa = lot.IDEmpresa AND locChegada.CodigoLocal = lot.CodigoLocalChegada
+      LEFT JOIN startapp_magicroute..LotesEntregas ent ON ent.IDEmpresa = lot.IDEmpresa AND ent.IDLote = lot.IDLote
+      WHERE ${whereConds.join(' AND ')}
+      GROUP BY lot.IDLote, lot.IDEmpresa, lot.DataLote, lot.CodigoMotorista, lot.HoraSaidaPrevista, lot.HoraRetornoPrevista, lot.Situacao, lot.StatusRoteirizacao
+      ORDER BY lot.IDLote DESC
+    `);
+
+    res.json(result.recordset);
+  } catch (err: any) {
+    console.error('[BuscaEntregasData]', err?.message);
+    res.status(500).json({ mensagem: 'Erro ao consultar rotas.' });
+  }
+});
+
+app.get('/BuscaEntregasIDLote', async (req: Request, res: Response) => {
+  try {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.query.IDLote);
+    if (!idEmpresa || isNaN(idLote)) {
+      return res.status(400).json({ mensagem: 'IDLote inválido.' });
+    }
+
+    const codMotRaw = isMotoristaSession(req)
+      ? String(req.auth?.codigo || '')
+      : String(req.query.CodigoMotorista || '').trim();
+    const codMot = codMotRaw && codMotRaw !== 'undefined' && codMotRaw !== 'null' && !isNaN(Number(codMotRaw))
+      ? Number(codMotRaw)
+      : null;
+
+    const pool = await getPool();
+    const request = pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote);
+
+    let filterQuery = 'WHERE ent.IDEmpresa = @idEmpresa AND ent.IDLote = @idLote';
+    if (codMot !== null && codMot > 0) {
+      request.input('codMot', sql.Int, codMot);
+      filterQuery += ' AND ent.CodigoMotorista = @codMot';
+    }
+
+    const result = await request.query(`
+      SELECT ent.*, ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote, lot.Observacoes AS ObservacoesLote
+      FROM startapp_magicroute..Entregas ent
+      LEFT JOIN startapp_magicroute..Lotes lot ON lot.IDEmpresa = ent.IDEmpresa AND lot.IDLote = ent.IDLote
+      ${filterQuery}
+      ORDER BY ent.SequenciaRoteirizada, ent.SequenciaOriginal ASC
+    `);
+
     const entregas = result.recordset || [];
-    
-    // Identificar se existem entregas sem coordenadas
-    const semCoords = entregas.filter(ent => {
+
+    const semCoords = entregas.filter((ent: any) => {
       const lat = Number(ent.LatitudeEntrega);
       const lng = Number(ent.LongitudeEntrega);
       return isNaN(lat) || isNaN(lng) || lat === 0 || lng === 0;
     });
 
     if (semCoords.length > 0) {
-      console.log(`[Geocodificação Backend] Encontradas ${semCoords.length} entregas sem coordenadas. Geocodificando...`);
-      for (let i = 0; i < semCoords.length; i++) {
-        const ent = semCoords[i];
+      for (const ent of semCoords) {
+        const cacheKey = `${idEmpresa}:${idLote}:${ent.NumeroPedido || ent.NrNotaFiscal || ent.SequenciaOriginal}`;
+        if (!canAttemptGeocode(cacheKey)) {
+          continue;
+        }
         try {
           const geo = await geocodeAddress({
             endereco: ent.EnderecoEntrega || '',
@@ -254,23 +369,23 @@ app.get('/BuscaEntregasIDLote', async (req, res) => {
           });
 
           if (geo && !isNaN(geo.lat) && !isNaN(geo.lng)) {
-            console.log(`[Geocodificação Backend] (${geo.provedor}/${geo.precisao}) ${ent.EnderecoEntrega}, ${ent.Cidade}-${ent.UFEntrega} -> ${geo.lat}, ${geo.lng}`);
-
-            const matchWhere = buildEntregaMatchWhere({
+            const rUp = pool.request()
+              .input('lat', sql.VarChar(100), String(geo.lat))
+              .input('lng', sql.VarChar(100), String(geo.lng))
+              .input('idEmpresa', sql.Int, idEmpresa)
+              .input('idLote', sql.Int, idLote);
+            const matchWhere = addEntregaMatchParams(rUp, {
               numeroPedido: ent.NumeroPedido,
               nrNotaFiscal: ent.NrNotaFiscal,
               sequenciaOriginal: ent.SequenciaOriginal,
             });
-
             if (matchWhere) {
-              await pool.request().query(`
+              await rUp.query(`
                 UPDATE startapp_magicroute..LotesEntregas
-                SET LatitudeEntrega = '${geo.lat}',
-                    LongitudeEntrega = '${geo.lng}'
-                WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND ${matchWhere}
+                SET LatitudeEntrega = @lat, LongitudeEntrega = @lng
+                WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${matchWhere}
               `);
             }
-
             ent.LatitudeEntrega = String(geo.lat);
             ent.LongitudeEntrega = String(geo.lng);
           }
@@ -282,252 +397,187 @@ app.get('/BuscaEntregasIDLote', async (req, res) => {
 
     res.json(entregas);
   } catch (err: any) {
-    console.error('Erro ao buscar e geocodificar entregas:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao buscar entregas do lote:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao buscar entregas do lote.' });
   }
 });
 
-app.post('/RoteirizaIDLote', async (req, res) => {
-  const { IDEmpresa, IDLote, OtimizarRota } = req.body;
+app.post('/RoteirizaIDLote', async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+  const otimizarRota = Number(req.body.OtimizarRota ?? 1);
 
-  if (Number(OtimizarRota) === 0) {
+  if (!idEmpresa || !idLote || isNaN(idLote)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+  }
+
+  const pool = await getPool();
+  if (isMotoristaSession(req)) {
+    const permRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`SELECT ISNULL(PermiteMotoristaRoteirizar, 0) AS Permite FROM startapp_magicroute..Empresas WHERE IDEmpresa = @idEmpresa`);
+    if (!permRes.recordset[0]?.Permite) {
+      return res.status(403).json({ sucesso: false, mensagem: 'A empresa não permite roteirização pelo motorista.' });
+    }
+  }
+
+  if (otimizarRota === 0) {
     return res.json({ sucesso: true, mensagem: 'Ordem manual preservada.' });
   }
 
   try {
-    // 1. Tenta no master2 (onde as procedures estão localizadas)
-    await executeQuery(`EXEC master2..ExecutaRoteirizacao ${Number(IDEmpresa)}, ${Number(IDLote)}, ${Number(OtimizarRota)}`);
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .input('otimizar', sql.Int, otimizarRota)
+      .query(`EXEC master2..ExecutaRoteirizacao @idEmpresa, @idLote, @otimizar`);
     return res.json({ sucesso: true, mensagem: 'Roteirizado via procedure original no master2.' });
   } catch (err2: any) {
-    console.warn('Falhou no master2. Tentando no master...', err2.message);
     try {
-      // 2. Tenta no master (fallback histórico)
-      await executeQuery(`EXEC master..ExecutaRoteirizacao ${Number(IDEmpresa)}, ${Number(IDLote)}, ${Number(OtimizarRota)}`);
+      await pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('idLote', sql.Int, idLote)
+        .input('otimizar', sql.Int, otimizarRota)
+        .query(`EXEC master..ExecutaRoteirizacao @idEmpresa, @idLote, @otimizar`);
       return res.json({ sucesso: true, mensagem: 'Roteirizado via procedure no master.' });
-    } catch (err: any) {
-      console.warn('Procedure no master não encontrada ou falhou. Rodando fallback local...', err.message);
-      
-      try {
-        // Fallback: Roteirização interna por proximidade geográfica (Vizinho Mais Próximo)
-        // 1. Buscar entregas do lote
-        const queryGet = `SELECT IDEmpresa, IDLote, NrNotaFiscal, LatitudeEntrega, LongitudeEntrega 
-                          FROM startapp_magicroute..Entregas 
-                          WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)}`;
-        const entregas = await executeQuery(queryGet);
-        
-        if (entregas.length === 0) {
-          return res.json({ sucesso: true, mensagem: 'Nenhuma entrega encontrada para roteirizar.' });
-        }
-        
-        // 2. Filtrar pontos válidos
-        const pontosValidos = entregas.map(e => ({
-          ...e,
-          lat: parseFloat(e.LatitudeEntrega || '0'),
-          lng: parseFloat(e.LongitudeEntrega || '0'),
-        })).filter(p => !isNaN(p.lat) && !isNaN(p.lng) && p.lat !== 0 && p.lng !== 0);
-        
-        if (pontosValidos.length <= 1) {
-          // Se tem 1 ou menos pontos com coordenadas, ordena pela ordem original
-          for (let i = 0; i < entregas.length; i++) {
-            const nf = entregas[i].NrNotaFiscal || entregas[i].NrDocumento || '';
-            await executeQuery(`UPDATE startapp_magicroute..LotesEntregas 
-                                SET SequenciaRoteirizada = ${i + 1} 
-                                WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)} AND (NrNotaFiscal = '${nf}' OR NumeroPedido = '${nf}')`);
-          }
-          return res.json({ sucesso: true, mensagem: 'Roteirizado por ordem padrão (sem coordenadas suficientes).' });
-        }
-        
-        // 3. Algoritmo de Vizinho Mais Próximo (Nearest Neighbor)
-        const rotaOrdenada: any[] = [];
-        const naoVisitados = [...pontosValidos];
-        
-        // Começa pelo primeiro
-        let atual = naoVisitados.shift()!;
-        rotaOrdenada.push(atual);
-        
-        const obterDistancia = (p1: any, p2: any) => {
-          return Math.sqrt(Math.pow(p1.lat - p2.lat, 2) + Math.pow(p1.lng - p2.lng, 2));
-        };
-        
-        while (naoVisitados.length > 0) {
-          let indiceMaisProximo = 0;
-          let distMinima = obterDistancia(atual, naoVisitados[0]);
-          
-          for (let i = 1; i < naoVisitados.length; i++) {
-            const dist = obterDistancia(atual, naoVisitados[i]);
-            if (dist < distMinima) {
-              distMinima = dist;
-              indiceMaisProximo = i;
-            }
-          }
-          
-          atual = naoVisitados.splice(indiceMaisProximo, 1)[0];
-          rotaOrdenada.push(atual);
-        }
-        
-        // 4. Gravar a nova sequência no banco de dados para os pontos válidos
-        for (let idx = 0; idx < rotaOrdenada.length; idx++) {
-          const p = rotaOrdenada[idx];
-          const nf = p.NrNotaFiscal || p.NrDocumento || '';
-          await executeQuery(`UPDATE startapp_magicroute..LotesEntregas 
-                              SET SequenciaRoteirizada = ${idx + 1} 
-                              WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)} AND (NrNotaFiscal = '${nf}' OR NumeroPedido = '${nf}')`);
-        }
-        
-        // Se houver pontos sem coordenadas, coloca no final
-        const nfsOrdenadas = new Set(rotaOrdenada.map(p => p.NrNotaFiscal || p.NrDocumento || ''));
-        let idxSemCoord = rotaOrdenada.length + 1;
-        for (const e of entregas) {
-          const nf = e.NrNotaFiscal || e.NrDocumento || '';
-          if (!nfsOrdenadas.has(nf)) {
-            await executeQuery(`UPDATE startapp_magicroute..LotesEntregas 
-                                SET SequenciaRoteirizada = ${idxSemCoord++} 
-                                WHERE IDEmpresa = ${Number(IDEmpresa)} AND IDLote = ${Number(IDLote)} AND (NrNotaFiscal = '${nf}' OR NumeroPedido = '${nf}')`);
-          }
-        }
-        
-        return res.json({ sucesso: true, mensagem: 'Roteirizado com sucesso pelo algoritmo local (fallback).' });
-        
-      } catch (fallbackErr: any) {
-        console.error('Falha geral no fallback da roteirização:', fallbackErr.message);
-        return res.status(500).json({ sucesso: false, mensagem: 'Erro na roteirização: ' + fallbackErr.message });
-      }
+    } catch {
+      return res.status(500).json({ sucesso: false, mensagem: 'Use /api/entregas/roteirizar para roteirização completa.' });
     }
   }
 });
 
-app.post('/AtualizaSequencia', async (req, res) => {
-  let { IDEmpresa, IDLote, NrNotaFiscal, NumeroPedido, SequenciaOriginal, Sequencia, Sequencias } = req.body;
-  
+app.post('/AtualizaSequencia', async (req: Request, res: Response) => {
+  const idEmp = Number(req.auth?.idEmpresa);
+  const idLot = Number(req.body.IDLote);
+  let { NrNotaFiscal, NumeroPedido, SequenciaOriginal, Sequencia, Sequencias } = req.body;
+
+  if (!idEmp || !idLot || isNaN(idLot)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+  }
+
   try {
-    const idEmp = Number(IDEmpresa);
-    const idLot = Number(IDLote);
+    const pool = await getPool();
+    if (isMotoristaSession(req)) {
+      const permRes = await pool.request()
+        .input('idEmpresa', sql.Int, idEmp)
+        .query(`SELECT ISNULL(PermiteMotoristaRoteirizar, 0) AS Permite FROM startapp_magicroute..Empresas WHERE IDEmpresa = @idEmpresa`);
+      if (!permRes.recordset[0]?.Permite) {
+        return res.status(403).json({ sucesso: false, mensagem: 'A empresa não permite reordenação pelo motorista.' });
+      }
+    }
 
     if (typeof Sequencias === 'string') {
       try {
         Sequencias = JSON.parse(Sequencias);
-      } catch (e) {}
+      } catch {}
     }
+
+    const updateOne = async (seqVal: number, item: any) => {
+      const r = pool.request()
+        .input('seqVal', sql.Int, seqVal)
+        .input('idEmp', sql.Int, idEmp)
+        .input('idLot', sql.Int, idLot);
+      const match = addEntregaMatchParams(r, {
+        numeroPedido: item.NumeroPedido ?? item.numeroPedido,
+        nrNotaFiscal: item.NrNotaFiscal ?? item.nrNotaFiscal,
+        sequenciaOriginal: item.SequenciaOriginal ?? item.sequenciaOriginal,
+      });
+      if (!match) return false;
+      await r.query(`UPDATE startapp_magicroute..LotesEntregas SET SequenciaRoteirizada = @seqVal WHERE IDEmpresa = @idEmp AND IDLote = @idLot AND ${match}`);
+      return true;
+    };
 
     if (Array.isArray(Sequencias) && Sequencias.length > 0) {
       for (const item of Sequencias) {
         const seqNum = Number(item.Sequencia ?? item.sequencia);
-        const seqOrig = Number(item.SequenciaOriginal ?? item.sequenciaOriginal);
-        const cleanNF = sanitize(item.NrNotaFiscal || item.nrNotaFiscal || '');
-        const cleanPedido = sanitize(item.NumeroPedido || item.numeroPedido || '');
-
-        let whereMatch = '';
-        if (!isNaN(seqOrig) && seqOrig > 0) {
-          whereMatch = `AND SequenciaOriginal = ${seqOrig}`;
-        } else if (cleanNF && cleanPedido) {
-          whereMatch = `AND NrNotaFiscal = '${cleanNF}' AND NumeroPedido = '${cleanPedido}'`;
-        } else if (cleanNF) {
-          whereMatch = `AND NrNotaFiscal = '${cleanNF}'`;
-        } else if (cleanPedido) {
-          whereMatch = `AND NumeroPedido = '${cleanPedido}'`;
-        } else {
-          continue;
+        if (!isNaN(seqNum)) {
+          await updateOne(seqNum, item);
         }
-
-        await executeQuery(
-          `UPDATE startapp_magicroute..LotesEntregas 
-           SET SequenciaRoteirizada = ${seqNum} 
-           WHERE IDEmpresa = ${idEmp} AND IDLote = ${idLot} ${whereMatch}`
-        );
       }
       return res.json({ sucesso: true, mensagem: 'Sequências do lote atualizadas em lote com sucesso.' });
     }
 
-    const cleanNF = sanitize(NrNotaFiscal || '');
-    const cleanPedido = sanitize(NumeroPedido || '');
-    const seqOrig = Number(SequenciaOriginal);
-
-    let whereMatch = '';
-    if (!isNaN(seqOrig) && seqOrig > 0) {
-      whereMatch = `AND SequenciaOriginal = ${seqOrig}`;
-    } else if (cleanNF && cleanPedido) {
-      whereMatch = `AND NrNotaFiscal = '${cleanNF}' AND NumeroPedido = '${cleanPedido}'`;
-    } else if (cleanNF) {
-      whereMatch = `AND NrNotaFiscal = '${cleanNF}'`;
-    } else if (cleanPedido) {
-      whereMatch = `AND NumeroPedido = '${cleanPedido}'`;
-    } else {
-      return res.status(400).json({ sucesso: false, mensagem: 'Identificador da entrega (SequenciaOriginal, NrNotaFiscal ou NumeroPedido) é obrigatório.' });
+    const ok = await updateOne(Number(Sequencia), { NrNotaFiscal, NumeroPedido, SequenciaOriginal });
+    if (!ok) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Identificador da entrega é obrigatório.' });
     }
-
-    await executeQuery(
-      `UPDATE startapp_magicroute..LotesEntregas 
-       SET SequenciaRoteirizada = ${Number(Sequencia)} 
-       WHERE IDEmpresa = ${idEmp} AND IDLote = ${idLot} ${whereMatch}`
-    );
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('[ERRO SQL]', err.message);
-    res.status(500).json({ sucesso: false, error: err.message });
+    console.error('[AtualizaSequencia]', err?.message);
+    res.status(500).json({ sucesso: false, mensagem: 'Erro ao atualizar sequência.' });
   }
 });
 
-app.get('/Dashboard', async (req, res) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '');
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
-  await execAndRespond(`SELECT * FROM startapp_magicroute..DadosDashBoard(${idEmpresa})`, res);
+app.get('/Dashboard', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const pool = await getPool();
+    const result = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`SELECT * FROM startapp_magicroute..DadosDashBoard(@idEmpresa)`);
+    res.json(result.recordset);
+  } catch (err: any) {
+    console.error('[Dashboard]', err?.message);
+    res.status(500).json({ mensagem: 'Erro ao carregar dashboard.' });
+  }
 });
 
-app.post('/GravaDataHora', async (req, res) => {
-  const { CodigoUsuario, CodigoMotorista, TipoEvento, Chave } = req.body;
-  try {
-    await executeQuery(
-      `EXEC startapp_magicroute..GravaDataEvento '${sanitize(CodigoUsuario || '')}', '${sanitize(CodigoMotorista || '')}', '${sanitize(TipoEvento || '')}', '${sanitize(Chave || '')}'`
-    );
+app.post('/GravaDataHora', async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const codigoUsuario = String(req.auth?.codigo ?? req.body.CodigoUsuario ?? '').trim();
+  const codigoMotorista = String(req.body.CodigoMotorista || req.auth?.codigo || '').trim();
+  const tipoEvento = String(req.body.TipoEvento || '').trim();
+  const chave = String(req.body.Chave || '').trim();
 
-    // Registrar log descritivo no banco de dados
-    try {
-      const cleanChave = sanitize(Chave || '');
-      const deliveryResult = await executeQuery(`
-        SELECT IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente
+  if (!idEmpresa || !tipoEvento || !chave) {
+    return res.status(400).json({ sucesso: false, mensagem: 'Parâmetros obrigatórios ausentes.' });
+  }
+
+  try {
+    const pool = await getPool();
+    const deliveryRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('chave', sql.NVarChar(150), chave)
+      .query(`
+        SELECT TOP 1 IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente
         FROM startapp_magicroute..LotesEntregas
-        WHERE CONCAT(IDEmpresa, IDLote, NumeroPedido) = '${cleanChave}'
-           OR CONCAT(IDEmpresa, IDLote, NrNotaFiscal) = '${cleanChave}'
+        WHERE IDEmpresa = @idEmpresa
+          AND (CONCAT(IDEmpresa, IDLote, NumeroPedido) = @chave OR CONCAT(IDEmpresa, IDLote, NrNotaFiscal) = @chave)
       `);
 
-      if (deliveryResult.length > 0) {
-        const del = deliveryResult[0];
-        let desc = '';
-        let acao = 'OUTRO';
+    if (deliveryRes.recordset.length === 0) {
+      return res.status(404).json({ sucesso: false, mensagem: 'Entrega não encontrada para esta empresa.' });
+    }
 
-        if (TipoEvento === 'InicioEntrega') {
-          desc = `Iniciou o deslocamento para a entrega do pedido ${del.NumeroPedido} (Cliente: ${del.NomeCliente}).`;
-          acao = 'INICIO_ENTREGA';
-        } else if (TipoEvento === 'FimEntrega') {
-          desc = `Finalizou a entrega do pedido ${del.NumeroPedido} para o cliente ${del.NomeCliente}.`;
-          acao = 'ENTREGUE';
-        } else if (TipoEvento === 'LimpaInicioFinalEntrega') {
-          desc = `Reabriu/Reiniciou a entrega do pedido ${del.NumeroPedido} (Cliente: ${del.NomeCliente}).`;
-          acao = 'ALTERACAO_ADM';
-        }
+    await pool.request()
+      .input('codUsu', sql.VarChar(50), codigoUsuario)
+      .input('codMot', sql.VarChar(50), codigoMotorista)
+      .input('tipoEvt', sql.VarChar(50), tipoEvento)
+      .input('chave', sql.VarChar(150), chave)
+      .query(`EXEC startapp_magicroute..GravaDataEvento @codUsu, @codMot, @tipoEvt, @chave`);
 
-        if (desc) {
-          let motoristaNome = `Motorista #${CodigoMotorista}`;
-          try {
-            const userResult = await executeQuery(`
-              SELECT Nome FROM startapp_magicroute..Usuarios 
-              WHERE Codigo = '${sanitize(CodigoMotorista)}' AND IDEmpresa = ${Number(del.IDEmpresa)}
-            `);
-            if (userResult.length > 0) {
-              motoristaNome = userResult[0].Nome;
-            }
-          } catch (e) {
-            console.error('Erro ao buscar nome do motorista para log:', e);
-          }
-
-          await registrarLogInterno({
-            idEmpresa: Number(del.IDEmpresa),
-            idLote: Number(del.IDLote),
-            usuario: motoristaNome,
-            tipoAcao: acao,
-            descricao: desc
-          });
-        }
+    try {
+      const del = deliveryRes.recordset[0];
+      let desc = '';
+      let acao = 'OUTRO';
+      if (tipoEvento === 'InicioEntrega') {
+        desc = `Iniciou o deslocamento para a entrega do pedido ${del.NumeroPedido} (Cliente: ${del.NomeCliente}).`;
+        acao = 'INICIO_ENTREGA';
+      } else if (tipoEvento === 'FimEntrega') {
+        desc = `Finalizou a entrega do pedido ${del.NumeroPedido} para o cliente ${del.NomeCliente}.`;
+        acao = 'ENTREGUE';
+      } else if (tipoEvento === 'LimpaInicioFinalEntrega') {
+        desc = `Reabriu/Reiniciou a entrega do pedido ${del.NumeroPedido} (Cliente: ${del.NomeCliente}).`;
+        acao = 'ALTERACAO_ADM';
+      }
+      if (desc) {
+        await registrarLogInterno({
+          idEmpresa,
+          idLote: Number(del.IDLote),
+          usuario: req.auth?.nomeUsuario || `Motorista #${codigoMotorista}`,
+          tipoAcao: acao,
+          descricao: desc,
+        });
       }
     } catch (logErr) {
       console.error('Erro ao gerar log automático em GravaDataHora:', logErr);
@@ -535,139 +585,153 @@ app.post('/GravaDataHora', async (req, res) => {
 
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('[ERRO SQL]', err.message);
-    res.status(500).json({ sucesso: false, error: err.message });
+    console.error('[GravaDataHora]', err?.message);
+    res.status(500).json({ sucesso: false, mensagem: 'Erro ao gravar evento.' });
   }
 });
 
-// Endpoints legados App Rotas
-app.get('/empresa', async (req, res) => {
-  const cnpj = sanitize(req.query.cnpj as string || '');
-  if (!requireParam(cnpj, 'cnpj', res)) return;
-  await execAndRespond(`SELECT * FROM apps..Empresas WHERE cnpj = REPLACE(REPLACE(REPLACE(CAST('${cnpj}' AS VARCHAR(100)),'.',''),'/',''),'-','')`, res);
+// Endpoints legados App Rotas (parametrizados e validados)
+app.get('/empresa', async (req: Request, res: Response) => {
+  try {
+    const cnpj = String(req.query.cnpj || '').replace(/\D/g, '');
+    if (!cnpj) return res.status(400).json({ mensagem: 'Parâmetro cnpj não fornecido.' });
+    const pool = await getPool();
+    const result = await pool.request()
+      .input('cnpj', sql.VarChar(20), cnpj)
+      .query(`SELECT * FROM apps..Empresas WHERE REPLACE(REPLACE(REPLACE(CAST(cnpj AS VARCHAR(100)),'.',''),'/',''),'-','') = @cnpj`);
+    res.json(result.recordset);
+  } catch (err: any) {
+    console.error('[empresa]', err?.message);
+    res.status(500).json({ mensagem: 'Erro ao consultar empresa.' });
+  }
 });
 
-app.get('/LoginMotorista', async (req, res) => {
-  const bd = sanitize(req.query.bd as string || '');
-  if (!requireParam(bd, 'bd', res)) return;
-  const codigoMotorista = sanitize(req.query.CodigoMotorista as string || '');
-  if (!requireParam(codigoMotorista, 'CodigoMotorista', res)) return;
-  const senhaMotorista = sanitize(req.query.SenhaMotorista as string || '');
-  if (!requireParam(senhaMotorista, 'SenhaMotorista', res)) return;
-  await execAndRespond(
-    `SELECT CODIGOMOTORISTA as Codigo, SenhaMotorista as Senha, nome as Motorista FROM ${bd}..motoristas WHERE CODIGOMOTORISTA = ${codigoMotorista} AND SenhaMotorista = ${senhaMotorista}`,
-    res
-  );
+app.get('/Lotes', async (req: Request, res: Response) => {
+  try {
+    const bd = String(req.query.bd || '').trim();
+    const codigoMotorista = Number(req.query.CodigoMotorista);
+    const dataEntrega = String(req.query.DataEntrega || '').trim();
+    if (!bd || !DB_NAME_REGEX.test(bd) || isNaN(codigoMotorista) || !dataEntrega) {
+      return res.status(400).json({ mensagem: 'Parâmetros inválidos.' });
+    }
+    const pool = await getPool();
+    const result = await pool.request()
+      .input('codMot', sql.Int, codigoMotorista)
+      .input('dataEnt', sql.VarChar(20), dataEntrega)
+      .query(`
+        SELECT idlote, sai.Nome as NomeLocal, sai.horariosaida, vei.veiculo, vei.urlfoto, vei.placa, DataEntrega,
+               COUNT(IDENTREGA) as QuantidadeEntregas, SUM(Peso) as Peso,
+               (SELECT COUNT(IDENTREGA) FROM [${bd}]..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Pendente' AND ent.codigomotorista = lote.codigomotorista) as Pendentes,
+               (SELECT COUNT(IDENTREGA) FROM [${bd}]..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Entregue' AND ent.codigomotorista = lote.codigomotorista) as Entregues,
+               (SELECT COUNT(IDENTREGA) FROM [${bd}]..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = N'Não Entregue' AND ent.codigomotorista = lote.codigomotorista) as [Não Entregues]
+        FROM [${bd}]..entregas Lote
+        LEFT JOIN [${bd}]..LocalSaidas sai ON sai.idlocal = lote.idlocalsaida
+        LEFT JOIN [${bd}]..veiculos vei ON vei.codigoveiculo = lote.codigoveiculo
+        WHERE codigomotorista = @codMot
+          AND (SELECT COUNT(IDENTREGA) FROM [${bd}]..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Pendente' AND ent.codigomotorista = lote.codigomotorista) > 0
+          AND dataentrega = CAST(@dataEnt AS DATE)
+        GROUP BY idlote, codigomotorista, dataentrega, idlocalsaida, sai.nome, vei.veiculo, vei.urlfoto, vei.placa, sai.horariosaida
+      `);
+    res.json(result.recordset);
+  } catch (err: any) {
+    console.error('[Lotes]', err?.message);
+    res.status(500).json({ mensagem: 'Erro ao consultar lotes.' });
+  }
 });
 
-app.get('/Lotes', async (req, res) => {
-  const bd = sanitize(req.query.bd as string || '');
-  if (!requireParam(bd, 'bd', res)) return;
-  const codigoMotorista = sanitize(req.query.CodigoMotorista as string || '');
-  if (!requireParam(codigoMotorista, 'CodigoMotorista', res)) return;
-  const dataEntrega = sanitize(req.query.DataEntrega as string || '');
-  if (!requireParam(dataEntrega, 'DataEntrega', res)) return;
-
-  const query = `SELECT idlote, sai.Nome as NomeLocal, sai.horariosaida, vei.veiculo, vei.urlfoto, vei.placa, DataEntrega,
-    COUNT(IDENTREGA) as QuantidadeEntregas, SUM(Peso) as Peso,
-    (SELECT COUNT(IDENTREGA) FROM ${bd}..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Pendente' AND ent.codigomotorista = lote.codigomotorista) as Pendentes,
-    (SELECT COUNT(IDENTREGA) FROM ${bd}..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Entregue' AND ent.codigomotorista = lote.codigomotorista) as Entregues,
-    (SELECT COUNT(IDENTREGA) FROM ${bd}..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = N'Não Entregue' AND ent.codigomotorista = lote.codigomotorista) as [Não Entregues]
-    FROM ${bd}..entregas Lote
-    LEFT JOIN ${bd}..LocalSaidas sai ON sai.idlocal = lote.idlocalsaida
-    LEFT JOIN ${bd}..veiculos vei ON vei.codigoveiculo = lote.codigoveiculo
-    WHERE codigomotorista = ${codigoMotorista}
-    AND (SELECT COUNT(IDENTREGA) FROM ${bd}..Entregas ent WHERE ent.idlote = lote.idlote AND situacaoentrega = 'Pendente' AND ent.codigomotorista = lote.codigomotorista) > 0
-    AND dataentrega = CAST('${dataEntrega}' AS DATE)
-    GROUP BY idlote, codigomotorista, dataentrega, idlocalsaida, sai.nome, vei.veiculo, vei.urlfoto, vei.placa, sai.horariosaida`;
-  await execAndRespond(query, res);
+app.get('/EntregasPendentes', async (req: Request, res: Response) => {
+  try {
+    const bd = String(req.query.bd || '').trim();
+    const idLote = Number(req.query.IdLote);
+    if (!bd || !DB_NAME_REGEX.test(bd) || isNaN(idLote)) {
+      return res.status(400).json({ mensagem: 'Parâmetros inválidos.' });
+    }
+    const pool = await getPool();
+    const result = await pool.request()
+      .input('idLote', sql.Int, idLote)
+      .query(`SELECT * FROM [${bd}]..Entregas WHERE IDLOTE = @idLote AND situacaoentrega = 'Pendente' ORDER BY sequenciaforcada, sequencia ASC`);
+    res.json(result.recordset);
+  } catch (err: any) {
+    console.error('[EntregasPendentes]', err?.message);
+    res.status(500).json({ mensagem: 'Erro ao consultar entregas pendentes.' });
+  }
 });
 
-app.get('/EntregasPendentes', async (req, res) => {
-  const bd = sanitize(req.query.bd as string || '');
-  if (!requireParam(bd, 'bd', res)) return;
-  const idLote = sanitize(req.query.IdLote as string || '');
-  if (!requireParam(idLote, 'IdLote', res)) return;
-  await execAndRespond(`SELECT * FROM ${bd}..Entregas WHERE IDLOTE = ${idLote} AND situacaoentrega = 'Pendente' ORDER BY sequenciaforcada, sequencia ASC`, res);
-});
+// ==========================================
+// Gestão de Lotes e Entregas (Admin)
+// ==========================================
+app.post('/CriaLote', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const codigoMotorista = parseInt(String(req.body.CodigoMotorista ?? '1'), 10) || 1;
+  const codigoVeiculo = parseInt(String(req.body.CodigoVeiculo ?? '1'), 10) || 1;
+  const codigoUsuario = Number(req.auth?.codigo ?? req.body.CodigoUsuario ?? 1) || 1;
 
-app.post('/CriaLote', async (req, res) => {
-  console.log('[CriaLote] body recebido:', req.body);
-
-  const idEmpresa       = sanitize(String(req.body.IdEmpresa       ?? '1'));
-  const codigoMotorista = sanitize(String(req.body.CodigoMotorista ?? '1'));
-  const codigoVeiculo   = sanitize(String(req.body.CodigoVeiculo   ?? '1'));
-  const codigoUsuario   = sanitize(String(req.body.CodigoUsuario   ?? '1'));
-
-  // Garante que LocalSaida e LocalChegada usem o valor real mesmo quando for "0"
-  const rawLocalSaida   = req.body.CodigoLocalSaida   !== undefined && req.body.CodigoLocalSaida   !== '' ? req.body.CodigoLocalSaida   : '0';
+  const rawLocalSaida = req.body.CodigoLocalSaida !== undefined && req.body.CodigoLocalSaida !== '' ? req.body.CodigoLocalSaida : '0';
   const rawLocalChegada = req.body.CodigoLocalChegada !== undefined && req.body.CodigoLocalChegada !== '' ? req.body.CodigoLocalChegada : rawLocalSaida;
-
-  const codigoLocalSaida   = parseInt(String(rawLocalSaida),   10) || 0;
+  const codigoLocalSaida = parseInt(String(rawLocalSaida), 10) || 0;
   const codigoLocalChegada = parseInt(String(rawLocalChegada), 10) || 0;
-
-  console.log(`[CriaLote] LocalSaida=${codigoLocalSaida}, LocalChegada=${codigoLocalChegada}, Motorista=${codigoMotorista}, Veiculo=${codigoVeiculo}`);
 
   try {
     const pool = await getPool();
-
-    // 1. Obter o próximo IDLote
-    const maxResult = await pool.request().query(`
-      SELECT ISNULL(MAX(IDLote), 100) + 1 AS NovoIDLote
-      FROM startapp_magicroute..Lotes
-      WHERE IDEmpresa = ${idEmpresa}
-    `);
+    const maxResult = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`SELECT ISNULL(MAX(IDLote), 100) + 1 AS NovoIDLote FROM startapp_magicroute..Lotes WHERE IDEmpresa = @idEmpresa`);
     const novoIdLote = maxResult.recordset[0].NovoIDLote;
 
-    // 2. Inserir apenas o cabeçalho do lote (sem entregas fictícias)
-    await pool.request().query(`
-      INSERT INTO startapp_magicroute..Lotes (
-        IDEmpresa, IDLote, DataLote, CodigoMotorista, CodigoLocalSaida, CodigoLocalChegada,
-        Observacoes, DataCriacao, CodigoUsuarioCriacao, Situacao, QuantidadeRoteirizacao,
-        StatusRoteirizacao, CodigoVeiculo
-      ) VALUES (
-        ${parseInt(idEmpresa)}, ${novoIdLote}, GETDATE(), ${parseInt(codigoMotorista)},
-        ${codigoLocalSaida}, ${codigoLocalChegada},
-        '', GETDATE(), ${parseInt(codigoUsuario)}, 'Em Aberto', 0,
-        'Pendente', ${parseInt(codigoVeiculo)}
-      )
-    `);
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('novoIdLote', sql.Int, novoIdLote)
+      .input('codMot', sql.Int, codigoMotorista)
+      .input('locSaida', sql.Int, codigoLocalSaida)
+      .input('locChegada', sql.Int, codigoLocalChegada)
+      .input('codUsu', sql.Int, codigoUsuario)
+      .input('codVei', sql.Int, codigoVeiculo)
+      .query(`
+        INSERT INTO startapp_magicroute..Lotes (
+          IDEmpresa, IDLote, DataLote, CodigoMotorista, CodigoLocalSaida, CodigoLocalChegada,
+          Observacoes, DataCriacao, CodigoUsuarioCriacao, Situacao, QuantidadeRoteirizacao,
+          StatusRoteirizacao, CodigoVeiculo
+        ) VALUES (
+          @idEmpresa, @novoIdLote, GETDATE(), @codMot,
+          @locSaida, @locChegada,
+          '', GETDATE(), @codUsu, 'Em Aberto', 0,
+          'Pendente', @codVei
+        )
+      `);
 
-    console.log(`[CriaLote] Lote ${novoIdLote} criado com sucesso.`);
     res.json({ sucesso: true, novoIdLote });
   } catch (err: any) {
-    console.error('Erro ao criar lote:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao criar lote:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao criar lote.' });
   }
 });
 
+app.post('/AdicionarEntrega', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+  const nrNotaFiscal = String(req.body.NrNotaFiscal || '').trim().slice(0, 50);
+  const numeroPedido = String(req.body.NumeroPedido || '').trim().slice(0, 50);
+  const nomeCliente = String(req.body.NomeCliente || '').trim().slice(0, 50);
+  const enderecoEntrega = String(req.body.EnderecoEntrega || '').trim().slice(0, 255);
+  const bairro = String(req.body.Bairro || '').trim().slice(0, 50);
+  const cidade = String(req.body.Cidade || '').trim().slice(0, 50);
+  const cep = String(req.body.CEP || '').trim().slice(0, 10);
+  const ufEntrega = String(req.body.UFEntrega || 'SP').trim().slice(0, 10);
+  const valorRecebido = Number(req.body.ValorRecebido || 0) || 0;
+  const tipoPagamento = String(req.body.TipoPagamento || 'A Faturar').trim().slice(0, 50);
+  const statusEntrega = String(req.body.StatusEntrega || 'Pendente').trim().slice(0, 50);
+  const observacoes = String(req.body.Observacoes || '').trim().slice(0, 255);
+  const documentoRecebedor = String(req.body.DocumentoRecebedor || '').trim().slice(0, 50);
+  const nomeRecebimento = String(req.body.NomeRecebimento || '').trim().slice(0, 50);
+  const dataEntregaExigida = String(req.body.DataEntregaExigida || '').trim().slice(0, 50);
+  const horaEntregaExigida = String(req.body.HoraEntregaExigida || '').trim().slice(0, 50);
+  const horaRecebimentoInicio1 = String(req.body.HoraRecebimentoInicio1 || '').trim().slice(0, 50);
+  const horaRecebimentoFim1 = String(req.body.HoraRecebimentoFim1 || '').trim().slice(0, 50);
+  const horaRecebimentoInicio2 = String(req.body.HoraRecebimentoInicio2 || '').trim().slice(0, 50);
+  const horaRecebimentoFim2 = String(req.body.HoraRecebimentoFim2 || '').trim().slice(0, 50);
+  let dataEntrega = String(req.body.DataEntrega || '').trim();
 
-app.post('/AdicionarEntrega', async (req, res) => {
-  const idEmpresa = sanitize(req.body.IdEmpresa || '1');
-  const idLote = sanitize(req.body.IDLote || '');
-  const nrNotaFiscal = sanitize(req.body.NrNotaFiscal || '');
-  const numeroPedido = sanitize(req.body.NumeroPedido || '');
-  const nomeCliente = sanitize(req.body.NomeCliente || '');
-  const enderecoEntrega = sanitize(req.body.EnderecoEntrega || '');
-  const bairro = sanitize(req.body.Bairro || '');
-  const cidade = sanitize(req.body.Cidade || '');
-  const cep = sanitize(req.body.CEP || '');
-  const ufEntrega = sanitize(req.body.UFEntrega || 'SP');
-  const valorRecebido = Number(req.body.ValorRecebido || 0);
-  const tipoPagamento = sanitize(req.body.TipoPagamento || 'A Faturar');
-  const statusEntrega = sanitize(req.body.StatusEntrega || 'Pendente');
-  const observacoes = sanitize(req.body.Observacoes || '');
-  const documentoRecebedor = sanitize(req.body.DocumentoRecebedor || '');
-  const nomeRecebimento = sanitize(req.body.NomeRecebimento || '');
-  const dataEntregaExigida = sanitize(req.body.DataEntregaExigida || '');
-  const horaEntregaExigida = sanitize(req.body.HoraEntregaExigida || '');
-  const horaRecebimentoInicio1 = sanitize(req.body.HoraRecebimentoInicio1 || '');
-  const horaRecebimentoFim1 = sanitize(req.body.HoraRecebimentoFim1 || '');
-  const horaRecebimentoInicio2 = sanitize(req.body.HoraRecebimentoInicio2 || '');
-  const horaRecebimentoFim2 = sanitize(req.body.HoraRecebimentoFim2 || '');
-  let dataEntrega = sanitize(req.body.DataEntrega || '');
-
-  if (!idLote || !nrNotaFiscal || !numeroPedido) {
+  if (!idLote || isNaN(idLote) || !nrNotaFiscal || !numeroPedido) {
     return res.status(400).json({ sucesso: false, erro: 'IDLote, NrNotaFiscal e NumeroPedido são obrigatórios.' });
   }
 
@@ -678,88 +742,103 @@ app.post('/AdicionarEntrega', async (req, res) => {
 
   try {
     const pool = await getPool();
-    
-    // Obter maior sequencia atual
-    const seqResult = await pool.request().query(`
-      SELECT ISNULL(MAX(SequenciaOriginal), 0) + 1 AS NovaSeq 
-      FROM startapp_magicroute..LotesEntregas 
-      WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote}
-    `);
+    const seqResult = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .query(`SELECT ISNULL(MAX(SequenciaOriginal), 0) + 1 AS NovaSeq FROM startapp_magicroute..LotesEntregas WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote`);
     const novaSeq = seqResult.recordset[0].NovaSeq;
 
     const today = new Date();
-    const dd = String(today.getDate()).padStart(2, '0');
-    const mm = String(today.getMonth() + 1).padStart(2, '0');
-    const yyyy = today.getFullYear();
-    const hojeStr = `${dd}/${mm}/${yyyy}`;
+    const hojeStr = `${String(today.getDate()).padStart(2, '0')}/${String(today.getMonth() + 1).padStart(2, '0')}/${today.getFullYear()}`;
+    if (!dataEntrega) dataEntrega = hojeStr;
 
-    if (!dataEntrega) {
-      dataEntrega = hojeStr;
-    }
-
-    await pool.request().query(`
-      INSERT INTO startapp_magicroute..LotesEntregas (
-        IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente, EnderecoEntrega, 
-        Bairro, Cidade, CEP, StatusEntrega, DataPedido, DataEntrega, 
-        StatusRoteirizacao, SequenciaOriginal, SequenciaRoteirizada, DataCriacao, UFEntrega, Pais,
-        ValorRecebido, TipoPagamento, Observacoes, DocumentoRecebedor, NomeRecebimento,
-        DataEntregaExigida, HoraEntregaExigida, UsuarioCriacao,
-        HoraRecebimentoInicio1, HoraRecebimentoFim1, HoraRecebimentoInicio2, HoraRecebimentoFim2
-      ) VALUES (
-        ${idEmpresa}, ${idLote}, '${numeroPedido}', '${nrNotaFiscal}', '${nomeCliente}', '${enderecoEntrega}', 
-        '${bairro}', '${cidade}', '${cep}', '${statusEntrega}', '${hojeStr}', '${dataEntrega}', 
-        'Pendente', ${novaSeq}, ${novaSeq}, '${hojeStr}', '${ufEntrega}', 'Brasil',
-        ${valorRecebido}, '${tipoPagamento}', '${observacoes}', '${documentoRecebedor}', '${nomeRecebimento}',
-        '${dataEntregaExigida}', '${horaEntregaExigida}', 1,
-        '${horaRecebimentoInicio1}', '${horaRecebimentoFim1}', '${horaRecebimentoInicio2}', '${horaRecebimentoFim2}'
-      )
-    `);
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .input('numeroPedido', sql.NVarChar(50), numeroPedido)
+      .input('nrNotaFiscal', sql.VarChar(50), nrNotaFiscal)
+      .input('nomeCliente', sql.VarChar(50), nomeCliente)
+      .input('enderecoEntrega', sql.NVarChar(255), enderecoEntrega)
+      .input('bairro', sql.NVarChar(50), bairro)
+      .input('cidade', sql.NVarChar(50), cidade)
+      .input('cep', sql.NVarChar(10), cep)
+      .input('statusEntrega', sql.VarChar(50), statusEntrega)
+      .input('hojeStr', sql.VarChar(50), hojeStr)
+      .input('dataEntrega', sql.VarChar(50), dataEntrega)
+      .input('novaSeq', sql.Int, novaSeq)
+      .input('ufEntrega', sql.NVarChar(10), ufEntrega)
+      .input('valorRecebido', sql.Decimal(18, 2), valorRecebido)
+      .input('tipoPagamento', sql.NVarChar(50), tipoPagamento)
+      .input('observacoes', sql.NVarChar(255), observacoes)
+      .input('documentoRecebedor', sql.VarChar(50), documentoRecebedor)
+      .input('nomeRecebimento', sql.VarChar(50), nomeRecebimento)
+      .input('dataExigida', sql.VarChar(50), dataEntregaExigida)
+      .input('horaExigida', sql.VarChar(50), horaEntregaExigida)
+      .input('hIni1', sql.NVarChar(50), horaRecebimentoInicio1)
+      .input('hFim1', sql.NVarChar(50), horaRecebimentoFim1)
+      .input('hIni2', sql.NVarChar(50), horaRecebimentoInicio2)
+      .input('hFim2', sql.NVarChar(50), horaRecebimentoFim2)
+      .query(`
+        INSERT INTO startapp_magicroute..LotesEntregas (
+          IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente, EnderecoEntrega,
+          Bairro, Cidade, CEP, StatusEntrega, DataPedido, DataEntrega,
+          StatusRoteirizacao, SequenciaOriginal, SequenciaRoteirizada, DataCriacao, UFEntrega, Pais,
+          ValorRecebido, TipoPagamento, Observacoes, DocumentoRecebedor, NomeRecebimento,
+          DataEntregaExigida, HoraEntregaExigida, UsuarioCriacao,
+          HoraRecebimentoInicio1, HoraRecebimentoFim1, HoraRecebimentoInicio2, HoraRecebimentoFim2
+        ) VALUES (
+          @idEmpresa, @idLote, @numeroPedido, @nrNotaFiscal, @nomeCliente, @enderecoEntrega,
+          @bairro, @cidade, @cep, @statusEntrega, @hojeStr, @dataEntrega,
+          'Pendente', @novaSeq, @novaSeq, @hojeStr, @ufEntrega, 'Brasil',
+          @valorRecebido, @tipoPagamento, @observacoes, @documentoRecebedor, @nomeRecebimento,
+          @dataExigida, @horaExigida, 1,
+          @hIni1, @hFim1, @hIni2, @hFim2
+        )
+      `);
 
     try {
       await registrarLogInterno({
-        idEmpresa: Number(idEmpresa),
-        idLote: Number(idLote),
-        usuario: sanitize(req.body.UsuarioNome || 'Admin'),
+        idEmpresa,
+        idLote,
+        usuario: req.auth?.nomeUsuario || 'Admin',
         tipoAcao: 'ALTERACAO_ADM',
-        descricao: `Adicionou a entrega do pedido ${numeroPedido} (NF: ${nrNotaFiscal}) para o cliente ${nomeCliente}.`
+        descricao: `Adicionou a entrega do pedido ${numeroPedido} (NF: ${nrNotaFiscal}) para o cliente ${nomeCliente}.`,
       });
-    } catch (logErr) {
-      console.error('Erro ao salvar log de adicionar entrega:', logErr);
-    }
+    } catch {}
 
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('Erro ao adicionar entrega:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao adicionar entrega:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao adicionar entrega.' });
   }
 });
 
-app.post('/EditarEntrega', async (req, res) => {
-  const idEmpresa = sanitize(req.body.IdEmpresa || '1');
-  const idLote = sanitize(req.body.IDLote || '');
-  const nrNotaFiscal = sanitize(req.body.NrNotaFiscal || '');
-  const numeroPedido = sanitize(req.body.NumeroPedido || '');
-  const nomeCliente = sanitize(req.body.NomeCliente || '');
-  const enderecoEntrega = sanitize(req.body.EnderecoEntrega || '');
-  const bairro = sanitize(req.body.Bairro || '');
-  const cidade = sanitize(req.body.Cidade || '');
-  const cep = sanitize(req.body.CEP || '');
-  const ufEntrega = sanitize(req.body.UFEntrega || 'SP');
-  const valorRecebido = Number(req.body.ValorRecebido || 0);
-  const tipoPagamento = sanitize(req.body.TipoPagamento || 'A Faturar');
-  const statusEntrega = sanitize(req.body.StatusEntrega || 'Pendente');
-  const observacoes = sanitize(req.body.Observacoes || '');
-  const documentoRecebedor = sanitize(req.body.DocumentoRecebedor || '');
-  const nomeRecebimento = sanitize(req.body.NomeRecebimento || '');
-  const dataEntregaExigida = sanitize(req.body.DataEntregaExigida || '');
-  const horaEntregaExigida = sanitize(req.body.HoraEntregaExigida || '');
-  const horaRecebimentoInicio1 = sanitize(req.body.HoraRecebimentoInicio1 || '');
-  const horaRecebimentoFim1 = sanitize(req.body.HoraRecebimentoFim1 || '');
-  const horaRecebimentoInicio2 = sanitize(req.body.HoraRecebimentoInicio2 || '');
-  const horaRecebimentoFim2 = sanitize(req.body.HoraRecebimentoFim2 || '');
-  let dataEntrega = sanitize(req.body.DataEntrega || '');
+app.post('/EditarEntrega', async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+  const nrNotaFiscal = String(req.body.NrNotaFiscal || '').trim().slice(0, 50);
+  const numeroPedido = String(req.body.NumeroPedido || '').trim().slice(0, 50);
+  const nomeCliente = String(req.body.NomeCliente || '').trim().slice(0, 50);
+  const enderecoEntrega = String(req.body.EnderecoEntrega || '').trim().slice(0, 255);
+  const bairro = String(req.body.Bairro || '').trim().slice(0, 50);
+  const cidade = String(req.body.Cidade || '').trim().slice(0, 50);
+  const cep = String(req.body.CEP || '').trim().slice(0, 10);
+  const ufEntrega = String(req.body.UFEntrega || 'SP').trim().slice(0, 10);
+  const valorRecebido = Number(req.body.ValorRecebido || 0) || 0;
+  const tipoPagamento = String(req.body.TipoPagamento || 'A Faturar').trim().slice(0, 50);
+  const statusEntrega = String(req.body.StatusEntrega || 'Pendente').trim().slice(0, 50);
+  const observacoes = String(req.body.Observacoes || '').trim().slice(0, 255);
+  const documentoRecebedor = String(req.body.DocumentoRecebedor || '').trim().slice(0, 50);
+  const nomeRecebimento = String(req.body.NomeRecebimento || '').trim().slice(0, 50);
+  const dataEntregaExigida = String(req.body.DataEntregaExigida || '').trim().slice(0, 50);
+  const horaEntregaExigida = String(req.body.HoraEntregaExigida || '').trim().slice(0, 50);
+  const horaRecebimentoInicio1 = String(req.body.HoraRecebimentoInicio1 || '').trim().slice(0, 50);
+  const horaRecebimentoFim1 = String(req.body.HoraRecebimentoFim1 || '').trim().slice(0, 50);
+  const horaRecebimentoInicio2 = String(req.body.HoraRecebimentoInicio2 || '').trim().slice(0, 50);
+  const horaRecebimentoFim2 = String(req.body.HoraRecebimentoFim2 || '').trim().slice(0, 50);
+  let dataEntrega = String(req.body.DataEntrega || '').trim();
 
-  if (!idLote || (!nrNotaFiscal && !numeroPedido)) {
+  if (!idLote || isNaN(idLote) || (!nrNotaFiscal && !numeroPedido)) {
     return res.status(400).json({ sucesso: false, erro: 'IDLote e NrNotaFiscal/NumeroPedido são obrigatórios.' });
   }
 
@@ -770,545 +849,631 @@ app.post('/EditarEntrega', async (req, res) => {
 
   try {
     const pool = await getPool();
-    const matchField = buildEntregaMatchWhere({ numeroPedido, nrNotaFiscal });
-    if (!matchField) {
-      return res.status(400).json({ sucesso: false, erro: 'Identificador da entrega inválido.' });
-    }
-    
-    // Verifica se o endereço foi alterado para invalidar coordenadas antigas (evitando pino desatualizado no mapa)
+
+    // Verifica se o endereço foi alterado para invalidar coordenadas antigas
     let enderecoMudou = false;
     try {
-      const atualRes = await pool.request().query(`
-        SELECT TOP 1 EnderecoEntrega, Bairro, Cidade, CEP, UFEntrega
-        FROM startapp_magicroute..LotesEntregas
-        WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND ${matchField}
-      `);
-      if (atualRes.recordset.length > 0) {
-        const cur = atualRes.recordset[0];
-        const normTxt = (v: any) => String(v || '').trim().toUpperCase();
-        enderecoMudou =
-          normTxt(cur.EnderecoEntrega) !== normTxt(enderecoEntrega) ||
-          normTxt(cur.Bairro) !== normTxt(bairro) ||
-          normTxt(cur.Cidade) !== normTxt(cidade) ||
-          normTxt(cur.CEP).replace(/\D/g, '') !== normTxt(cep).replace(/\D/g, '') ||
-          normTxt(cur.UFEntrega) !== normTxt(ufEntrega);
+      const rCheck = pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('idLote', sql.Int, idLote);
+      const matchCheck = addEntregaMatchParams(rCheck, { numeroPedido, nrNotaFiscal });
+      if (matchCheck) {
+        const atualRes = await rCheck.query(`
+          SELECT TOP 1 EnderecoEntrega, Bairro, Cidade, CEP, UFEntrega
+          FROM startapp_magicroute..LotesEntregas
+          WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${matchCheck}
+        `);
+        if (atualRes.recordset.length > 0) {
+          const cur = atualRes.recordset[0];
+          const normTxt = (v: any) => String(v || '').trim().toUpperCase();
+          enderecoMudou =
+            normTxt(cur.EnderecoEntrega) !== normTxt(enderecoEntrega) ||
+            normTxt(cur.Bairro) !== normTxt(bairro) ||
+            normTxt(cur.Cidade) !== normTxt(cidade) ||
+            normTxt(cur.CEP).replace(/\D/g, '') !== normTxt(cep).replace(/\D/g, '') ||
+            normTxt(cur.UFEntrega) !== normTxt(ufEntrega);
+        }
       }
-    } catch {
-      // prossegue sem bloquear edição
+    } catch {}
+
+    const rUp = pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .input('nomeCliente', sql.VarChar(50), nomeCliente)
+      .input('enderecoEntrega', sql.NVarChar(255), enderecoEntrega)
+      .input('bairro', sql.NVarChar(50), bairro)
+      .input('cidade', sql.NVarChar(50), cidade)
+      .input('cep', sql.NVarChar(10), cep)
+      .input('ufEntrega', sql.NVarChar(10), ufEntrega)
+      .input('valorRecebido', sql.Decimal(18, 2), valorRecebido)
+      .input('tipoPagamento', sql.NVarChar(50), tipoPagamento)
+      .input('statusEntrega', sql.VarChar(50), statusEntrega)
+      .input('observacoes', sql.NVarChar(255), observacoes)
+      .input('documentoRecebedor', sql.VarChar(50), documentoRecebedor)
+      .input('nomeRecebimento', sql.VarChar(50), nomeRecebimento)
+      .input('dataExigida', sql.VarChar(50), dataEntregaExigida)
+      .input('horaExigida', sql.VarChar(50), horaEntregaExigida)
+      .input('hIni1', sql.NVarChar(50), horaRecebimentoInicio1)
+      .input('hFim1', sql.NVarChar(50), horaRecebimentoFim1)
+      .input('hIni2', sql.NVarChar(50), horaRecebimentoInicio2)
+      .input('hFim2', sql.NVarChar(50), horaRecebimentoFim2);
+
+    const matchUp = addEntregaMatchParams(rUp, { numeroPedido, nrNotaFiscal });
+    if (!matchUp) {
+      return res.status(400).json({ sucesso: false, erro: 'Identificador da entrega inválido.' });
     }
 
-    let updateQuery = `
-      UPDATE startapp_magicroute..LotesEntregas 
-      SET NomeCliente = '${nomeCliente}', 
-          EnderecoEntrega = '${enderecoEntrega}', 
-          Bairro = '${bairro}', 
-          Cidade = '${cidade}', 
-          CEP = '${cep}',
-          UFEntrega = '${ufEntrega}',
-          ValorRecebido = ${valorRecebido},
-          TipoPagamento = '${tipoPagamento}',
-          StatusEntrega = '${statusEntrega}',
-          Observacoes = '${observacoes}',
-          DocumentoRecebedor = '${documentoRecebedor}',
-          NomeRecebimento = '${nomeRecebimento}',
-          DataEntregaExigida = '${dataEntregaExigida}',
-          HoraEntregaExigida = '${horaEntregaExigida}',
-          HoraRecebimentoInicio1 = '${horaRecebimentoInicio1}',
-          HoraRecebimentoFim1 = '${horaRecebimentoFim1}',
-          HoraRecebimentoInicio2 = '${horaRecebimentoInicio2}',
-          HoraRecebimentoFim2 = '${horaRecebimentoFim2}'`;
-
+    let extraSets = '';
     if (enderecoMudou) {
-      updateQuery += `, LatitudeEntrega = NULL, LongitudeEntrega = NULL`;
+      extraSets += ', LatitudeEntrega = NULL, LongitudeEntrega = NULL';
     }
-
     if (dataEntrega) {
-      updateQuery += `, DataEntrega = '${dataEntrega}'`;
+      rUp.input('dataEntrega', sql.VarChar(50), dataEntrega);
+      extraSets += ', DataEntrega = @dataEntrega';
     }
 
-    updateQuery += ` WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND ${matchField}`;
-
-     await pool.request().query(updateQuery);
+    await rUp.query(`
+      UPDATE startapp_magicroute..LotesEntregas
+      SET NomeCliente = @nomeCliente,
+          EnderecoEntrega = @enderecoEntrega,
+          Bairro = @bairro,
+          Cidade = @cidade,
+          CEP = @cep,
+          UFEntrega = @ufEntrega,
+          ValorRecebido = @valorRecebido,
+          TipoPagamento = @tipoPagamento,
+          StatusEntrega = @statusEntrega,
+          Observacoes = @observacoes,
+          DocumentoRecebedor = @documentoRecebedor,
+          NomeRecebimento = @nomeRecebimento,
+          DataEntregaExigida = @dataExigida,
+          HoraEntregaExigida = @horaExigida,
+          HoraRecebimentoInicio1 = @hIni1,
+          HoraRecebimentoFim1 = @hFim1,
+          HoraRecebimentoInicio2 = @hIni2,
+          HoraRecebimentoFim2 = @hFim2
+          ${extraSets}
+      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${matchUp}
+    `);
 
     try {
       await registrarLogInterno({
-        idEmpresa: Number(idEmpresa),
-        idLote: Number(idLote),
-        usuario: sanitize(req.body.UsuarioNome || 'Admin'),
-        tipoAcao: 'ALTERACAO_ADM',
-        descricao: `Alterou os dados da entrega do pedido ${numeroPedido} (NF: ${nrNotaFiscal}) para o cliente ${nomeCliente}.`
+        idEmpresa,
+        idLote,
+        usuario: req.auth?.nomeUsuario || 'Admin',
+        tipoAcao: isMotoristaSession(req) ? 'ALTERACAO_MOTORISTA' : 'ALTERACAO_ADM',
+        descricao: `Alterou os dados da entrega do pedido ${numeroPedido} (NF: ${nrNotaFiscal}) para o cliente ${nomeCliente}.`,
       });
-    } catch (logErr) {
-      console.error('Erro ao salvar log de editar entrega:', logErr);
-    }
+    } catch {}
 
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('Erro ao editar entrega:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao editar entrega:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao editar entrega.' });
   }
 });
 
-app.post('/ExcluirEntrega', async (req, res) => {
-  const idEmpresa = sanitize(req.body.IdEmpresa || '1');
-  const idLote = sanitize(req.body.IDLote || '');
-  const nrNotaFiscal = sanitize(req.body.NrNotaFiscal || '');
-  const numeroPedido = sanitize(req.body.NumeroPedido || '');
+app.post('/ExcluirEntrega', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+  const nrNotaFiscal = String(req.body.NrNotaFiscal || '').trim();
+  const numeroPedido = String(req.body.NumeroPedido || '').trim();
 
-  if (!idLote || (!nrNotaFiscal && !numeroPedido)) {
+  if (!idLote || isNaN(idLote) || (!nrNotaFiscal && !numeroPedido)) {
     return res.status(400).json({ sucesso: false, erro: 'IDLote e NrNotaFiscal/NumeroPedido são obrigatórios.' });
   }
 
   try {
     const pool = await getPool();
-    const matchField = buildEntregaMatchWhere({ numeroPedido, nrNotaFiscal });
-    if (!matchField) {
+    const r = pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote);
+    const match = addEntregaMatchParams(r, { numeroPedido, nrNotaFiscal });
+    if (!match) {
       return res.status(400).json({ sucesso: false, erro: 'Identificador da entrega inválido.' });
     }
 
-    await pool.request().query(`
-      DELETE FROM startapp_magicroute..LotesEntregas 
-      WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND ${matchField}
-    `);
+    await r.query(`DELETE FROM startapp_magicroute..LotesEntregas WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${match}`);
 
     try {
       await registrarLogInterno({
-        idEmpresa: Number(idEmpresa),
-        idLote: Number(idLote),
-        usuario: sanitize(req.body.UsuarioNome || 'Admin'),
+        idEmpresa,
+        idLote,
+        usuario: req.auth?.nomeUsuario || 'Admin',
         tipoAcao: 'ALTERACAO_ADM',
-        descricao: `Excluiu a entrega do pedido ${numeroPedido || ''} (NF: ${nrNotaFiscal || ''}) do Lote #${idLote}.`
+        descricao: `Excluiu a entrega do pedido ${numeroPedido} (NF: ${nrNotaFiscal}) do Lote #${idLote}.`,
       });
-    } catch (logErr) {
-      console.error('Erro ao salvar log de excluir entrega:', logErr);
+    } catch {}
+
+    res.json({ sucesso: true });
+  } catch (err: any) {
+    console.error('Erro ao excluir entrega:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao excluir entrega.' });
+  }
+});
+
+app.post('/AtualizaCoordenadasEntrega', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+  const nrNotaFiscal = String(req.body.NrNotaFiscal || '').trim();
+  const numeroPedido = String(req.body.NumeroPedido || '').trim();
+  const latitude = String(req.body.Latitude || '').trim();
+  const longitude = String(req.body.Longitude || '').trim();
+
+  if (!idLote || isNaN(idLote) || (!nrNotaFiscal && !numeroPedido) || !latitude || !longitude) {
+    return res.status(400).json({ sucesso: false, erro: 'Parâmetros obrigatórios ausentes.' });
+  }
+
+  try {
+    const pool = await getPool();
+    const r = pool.request()
+      .input('lat', sql.VarChar(100), latitude)
+      .input('lng', sql.VarChar(100), longitude)
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote);
+    const match = addEntregaMatchParams(r, { numeroPedido, nrNotaFiscal });
+    if (!match) {
+      return res.status(400).json({ sucesso: false, erro: 'Identificador da entrega inválido.' });
     }
 
+    await r.query(`UPDATE startapp_magicroute..LotesEntregas SET LatitudeEntrega = @lat, LongitudeEntrega = @lng WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${match}`);
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('Erro ao excluir entrega:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
-  }
-});
-
-app.post('/AtualizaCoordenadasEntrega', async (req, res) => {
-  const idEmpresa = sanitize(req.body.IdEmpresa || '1');
-  const idLote = sanitize(req.body.IDLote || '');
-  const nrNotaFiscal = sanitize(req.body.NrNotaFiscal || '');
-  const numeroPedido = sanitize(req.body.NumeroPedido || '');
-  const latitude = sanitize(req.body.Latitude || '');
-  const longitude = sanitize(req.body.Longitude || '');
-
-  if (!idLote || (!nrNotaFiscal && !numeroPedido) || !latitude || !longitude) {
-    return res.status(400).json({ sucesso: false, erro: 'IDLote, NumeroPedido/NrNotaFiscal, Latitude e Longitude são obrigatórios.' });
-  }
-
-  try {
-    const pool = await getPool();
-    const matchWhere = buildEntregaMatchWhere({ numeroPedido, nrNotaFiscal });
-    await pool.request().query(`
-      UPDATE startapp_magicroute..LotesEntregas 
-      SET LatitudeEntrega = '${latitude}', 
-          LongitudeEntrega = '${longitude}'
-      WHERE IDEmpresa = ${idEmpresa} AND IDLote = ${idLote} AND ${matchWhere}
-    `);
-    res.json({ sucesso: true });
-  } catch (err: any) {
-    console.error('Erro ao atualizar coordenadas:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao atualizar coordenadas:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao atualizar coordenadas.' });
   }
 });
 
 // ==========================================
-// CRUD de Usuarios / Motoristas
+// CRUD de Usuários / Motoristas (Admin, bcrypt, sem nunca expor Senha)
 // ==========================================
-app.get('/ListarUsuarios', async (req, res) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '1');
+app.get('/ListarUsuarios', requireAdmin, async (req: Request, res: Response) => {
   try {
+    const idEmpresa = Number(req.auth?.idEmpresa);
     const pool = await getPool();
-    const result = await pool.request().query(
-      `SELECT * FROM startapp_magicroute..Usuarios WHERE IDEmpresa = ${idEmpresa} ORDER BY Nome`
-    );
+    const result = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`
+        SELECT IDEmpresa, TipoPessoa, Codigo, Nome, Situacao, CPF, RG, CNH, ValidadeCNH, CategoriaCNH, UrlFoto
+        FROM startapp_magicroute..Usuarios
+        WHERE IDEmpresa = @idEmpresa
+        ORDER BY Nome
+      `);
     res.json(result.recordset || []);
   } catch (err: any) {
-    console.error('Erro ao listar usuarios:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao listar usuarios:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao listar usuários.' });
   }
 });
 
-app.post('/AdicionarUsuario', async (req, res) => {
-  const idEmpresa = Number(req.body.IdEmpresa || 1);
-  const nome = sanitize(req.body.Nome || '');
-  const tipoPessoa = sanitize(req.body.TipoPessoa || 'M'); // A, M, A/M
-  const situacao = sanitize(req.body.Situacao || 'Ativo');
-  const senha = sanitize(req.body.Senha || '');
-  const cpf = sanitize(req.body.CPF || '0');
-  const rg = sanitize(req.body.RG || '0');
-  const cnh = sanitize(req.body.CNH || '0');
-  const validadeCnh = sanitize(req.body.ValidadeCNH || '0');
-  const categoriaCnh = sanitize(req.body.CategoriaCNH || '0');
-  const urlFoto = req.body.UrlFoto ? sanitize(req.body.UrlFoto) : '';
+app.post('/AdicionarUsuario', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const nome = String(req.body.Nome || '').trim().slice(0, 100);
+  const tipoPessoa = String(req.body.TipoPessoa || 'M').trim().slice(0, 10);
+  const situacao = String(req.body.Situacao || 'Ativo').trim().slice(0, 20);
+  const senhaPlain = String(req.body.Senha || '');
+  const cpf = String(req.body.CPF || '0').trim().slice(0, 30);
+  const rg = String(req.body.RG || '0').trim().slice(0, 30);
+  const cnh = String(req.body.CNH || '0').trim().slice(0, 30);
+  const validadeCnh = String(req.body.ValidadeCNH || '0').trim().slice(0, 30);
+  const categoriaCnh = String(req.body.CategoriaCNH || '0').trim().slice(0, 10);
+  const urlFoto = req.body.UrlFoto ? String(req.body.UrlFoto) : '';
 
-  if (!nome || !senha) {
-    return res.status(400).json({ sucesso: false, erro: 'Nome e Senha sao obrigatorios.' });
+  if (!nome || !senhaPlain) {
+    return res.status(400).json({ sucesso: false, erro: 'Nome e Senha são obrigatórios.' });
   }
 
   try {
     const pool = await getPool();
-    
-    // Gerar proximo codigo numerico se nao for enviado
     let codigo = Number(req.body.Codigo);
     if (!codigo || isNaN(codigo)) {
-      const codeResult = await pool.request().query(
-        `SELECT ISNULL(MAX(Codigo), 0) + 1 AS ProximoCodigo FROM startapp_magicroute..Usuarios WHERE IDEmpresa = ${idEmpresa}`
-      );
+      const codeResult = await pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .query(`SELECT ISNULL(MAX(Codigo), 0) + 1 AS ProximoCodigo FROM startapp_magicroute..Usuarios WHERE IDEmpresa = @idEmpresa`);
       codigo = codeResult.recordset[0].ProximoCodigo;
     } else {
-      // Validar duplicidade de Codigo + TipoPessoa + IDEmpresa
-      const checkResult = await pool.request().query(
-        `SELECT COUNT(*) AS Qtd FROM startapp_magicroute..Usuarios WHERE IDEmpresa = ${idEmpresa} AND Codigo = ${codigo} AND TipoPessoa = '${tipoPessoa}'`
-      );
+      const checkResult = await pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('codigo', sql.Int, codigo)
+        .input('tipoPessoa', sql.VarChar(10), tipoPessoa)
+        .query(`SELECT COUNT(*) AS Qtd FROM startapp_magicroute..Usuarios WHERE IDEmpresa = @idEmpresa AND Codigo = @codigo AND TipoPessoa = @tipoPessoa`);
       if (checkResult.recordset[0].Qtd > 0) {
-        return res.status(400).json({ sucesso: false, erro: `Ja existe um usuario com o codigo ${codigo} para o tipo ${tipoPessoa}.` });
+        return res.status(400).json({ sucesso: false, erro: `Já existe um usuário com o código ${codigo} para o tipo ${tipoPessoa}.` });
       }
     }
 
-    await pool.request().query(`
-      INSERT INTO startapp_magicroute..Usuarios (
-        IDEmpresa, TipoPessoa, Codigo, Nome, Situacao, Senha, CPF, RG, CNH, ValidadeCNH, CategoriaCNH, UrlFoto
-      ) VALUES (
-        ${idEmpresa}, '${tipoPessoa}', ${codigo}, '${nome}', '${situacao}', '${senha}', '${cpf}', '${rg}', '${cnh}', '${validadeCnh}', '${categoriaCnh}', '${urlFoto}'
-      )
-    `);
+    const senhaHash = await hashPassword(senhaPlain);
+
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('tipoPessoa', sql.VarChar(10), tipoPessoa)
+      .input('codigo', sql.Int, codigo)
+      .input('nome', sql.NVarChar(100), nome)
+      .input('situacao', sql.VarChar(20), situacao)
+      .input('senha', sql.VarChar(200), senhaHash)
+      .input('cpf', sql.VarChar(30), cpf)
+      .input('rg', sql.VarChar(30), rg)
+      .input('cnh', sql.VarChar(30), cnh)
+      .input('validadeCnh', sql.VarChar(30), validadeCnh)
+      .input('categoriaCnh', sql.VarChar(10), categoriaCnh)
+      .input('urlFoto', sql.NVarChar(sql.MAX), urlFoto)
+      .query(`
+        INSERT INTO startapp_magicroute..Usuarios (
+          IDEmpresa, TipoPessoa, Codigo, Nome, Situacao, Senha, CPF, RG, CNH, ValidadeCNH, CategoriaCNH, UrlFoto
+        ) VALUES (
+          @idEmpresa, @tipoPessoa, @codigo, @nome, @situacao, @senha, @cpf, @rg, @cnh, @validadeCnh, @categoriaCnh, @urlFoto
+        )
+      `);
 
     res.json({ sucesso: true, codigo });
   } catch (err: any) {
-    console.error('Erro ao adicionar usuario:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao adicionar usuario:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao adicionar usuário.' });
   }
 });
 
-app.post('/EditarUsuario', async (req, res) => {
-  const idEmpresa = Number(req.body.IdEmpresa || 1);
+app.post('/EditarUsuario', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
   const codigoOriginal = Number(req.body.CodigoOriginal);
-  const tipoPessoaOriginal = sanitize(req.body.TipoPessoaOriginal || '');
-  
+  const tipoPessoaOriginal = String(req.body.TipoPessoaOriginal || '').trim().slice(0, 10);
+
   const novoCodigo = Number(req.body.Codigo || codigoOriginal);
-  const nome = sanitize(req.body.Nome || '');
-  const tipoPessoa = sanitize(req.body.TipoPessoa || tipoPessoaOriginal);
-  const situacao = sanitize(req.body.Situacao || 'Ativo');
-  const senha = sanitize(req.body.Senha || '');
-  const cpf = sanitize(req.body.CPF || '0');
-  const rg = sanitize(req.body.RG || '0');
-  const cnh = sanitize(req.body.CNH || '0');
-  const validadeCnh = sanitize(req.body.ValidadeCNH || '0');
-  const categoriaCnh = sanitize(req.body.CategoriaCNH || '0');
-  const urlFoto = req.body.UrlFoto ? sanitize(req.body.UrlFoto) : '';
+  const nome = String(req.body.Nome || '').trim().slice(0, 100);
+  const tipoPessoa = String(req.body.TipoPessoa || tipoPessoaOriginal).trim().slice(0, 10);
+  const situacao = String(req.body.Situacao || 'Ativo').trim().slice(0, 20);
+  const senhaPlain = String(req.body.Senha || '').trim();
+  const cpf = String(req.body.CPF || '0').trim().slice(0, 30);
+  const rg = String(req.body.RG || '0').trim().slice(0, 30);
+  const cnh = String(req.body.CNH || '0').trim().slice(0, 30);
+  const validadeCnh = String(req.body.ValidadeCNH || '0').trim().slice(0, 30);
+  const categoriaCnh = String(req.body.CategoriaCNH || '0').trim().slice(0, 10);
 
   if (isNaN(codigoOriginal) || !tipoPessoaOriginal) {
-    return res.status(400).json({ sucesso: false, erro: 'CodigoOriginal e TipoPessoaOriginal sao obrigatorios.' });
+    return res.status(400).json({ sucesso: false, erro: 'CodigoOriginal e TipoPessoaOriginal são obrigatórios.' });
   }
 
   try {
     const pool = await getPool();
 
-    // Se mudou o codigo ou o tipo, verificar se o novo par ja existe
-    if ((novoCodigo !== codigoOriginal || tipoPessoa !== tipoPessoaOriginal)) {
-      const checkResult = await pool.request().query(
-        `SELECT COUNT(*) AS Qtd FROM startapp_magicroute..Usuarios WHERE IDEmpresa = ${idEmpresa} AND Codigo = ${novoCodigo} AND TipoPessoa = '${tipoPessoa}'`
-      );
+    if (novoCodigo !== codigoOriginal || tipoPessoa !== tipoPessoaOriginal) {
+      const checkResult = await pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('novoCodigo', sql.Int, novoCodigo)
+        .input('tipoPessoa', sql.VarChar(10), tipoPessoa)
+        .query(`SELECT COUNT(*) AS Qtd FROM startapp_magicroute..Usuarios WHERE IDEmpresa = @idEmpresa AND Codigo = @novoCodigo AND TipoPessoa = @tipoPessoa`);
       if (checkResult.recordset[0].Qtd > 0) {
-        return res.status(400).json({ sucesso: false, erro: 'Ja existe outro usuario cadastrado com esse novo Codigo e Tipo de Pessoa.' });
+        return res.status(400).json({ sucesso: false, erro: 'Já existe outro usuário cadastrado com esse novo Código e Tipo de Pessoa.' });
       }
     }
 
-    // Se urlFoto for fornecido, atualiza. Senão, mantém a antiga.
-    let updatePhotoSql = '';
+    const rUp = pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigoOriginal', sql.Int, codigoOriginal)
+      .input('tipoPessoaOriginal', sql.VarChar(10), tipoPessoaOriginal)
+      .input('novoCodigo', sql.Int, novoCodigo)
+      .input('tipoPessoa', sql.VarChar(10), tipoPessoa)
+      .input('nome', sql.NVarChar(100), nome)
+      .input('situacao', sql.VarChar(20), situacao)
+      .input('cpf', sql.VarChar(30), cpf)
+      .input('rg', sql.VarChar(30), rg)
+      .input('cnh', sql.VarChar(30), cnh)
+      .input('validadeCnh', sql.VarChar(30), validadeCnh)
+      .input('categoriaCnh', sql.VarChar(10), categoriaCnh);
+
+    let extraSets = '';
+    if (senhaPlain.length > 0) {
+      const senhaHash = await hashPassword(senhaPlain);
+      rUp.input('senha', sql.VarChar(200), senhaHash);
+      extraSets += ', Senha = @senha';
+    }
     if (req.body.UrlFoto !== undefined) {
-      updatePhotoSql = `, UrlFoto = '${urlFoto}'`;
+      rUp.input('urlFoto', sql.NVarChar(sql.MAX), String(req.body.UrlFoto || ''));
+      extraSets += ', UrlFoto = @urlFoto';
     }
 
-    await pool.request().query(`
-      UPDATE startapp_magicroute..Usuarios 
-      SET Codigo = ${novoCodigo},
-          TipoPessoa = '${tipoPessoa}',
-          Nome = '${nome}',
-          Situacao = '${situacao}',
-          Senha = '${senha}',
-          CPF = '${cpf}',
-          RG = '${rg}',
-          CNH = '${cnh}',
-          ValidadeCNH = '${validadeCnh}',
-          CategoriaCNH = '${categoriaCnh}'
-          ${updatePhotoSql}
-      WHERE IDEmpresa = ${idEmpresa} AND Codigo = ${codigoOriginal} AND TipoPessoa = '${tipoPessoaOriginal}'
+    await rUp.query(`
+      UPDATE startapp_magicroute..Usuarios
+      SET Codigo = @novoCodigo,
+          TipoPessoa = @tipoPessoa,
+          Nome = @nome,
+          Situacao = @situacao,
+          CPF = @cpf,
+          RG = @rg,
+          CNH = @cnh,
+          ValidadeCNH = @validadeCnh,
+          CategoriaCNH = @categoriaCnh
+          ${extraSets}
+      WHERE IDEmpresa = @idEmpresa AND Codigo = @codigoOriginal AND TipoPessoa = @tipoPessoaOriginal
     `);
 
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('Erro ao editar usuario:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao editar usuario:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao editar usuário.' });
   }
 });
 
-app.post('/ExcluirUsuario', async (req, res) => {
-  const idEmpresa = Number(req.body.IdEmpresa || 1);
+app.post('/ExcluirUsuario', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
   const codigo = Number(req.body.Codigo);
-  const tipoPessoa = sanitize(req.body.TipoPessoa || '');
+  const tipoPessoa = String(req.body.TipoPessoa || '').trim().slice(0, 10);
 
   if (isNaN(codigo) || !tipoPessoa) {
-    return res.status(400).json({ sucesso: false, erro: 'Codigo e TipoPessoa sao obrigatorios.' });
+    return res.status(400).json({ sucesso: false, erro: 'Codigo e TipoPessoa são obrigatórios.' });
   }
 
   try {
     const pool = await getPool();
-    await pool.request().query(`
-      DELETE FROM startapp_magicroute..Usuarios 
-      WHERE IDEmpresa = ${idEmpresa} AND Codigo = ${codigo} AND TipoPessoa = '${tipoPessoa}'
-    `);
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigo', sql.Int, codigo)
+      .input('tipoPessoa', sql.VarChar(10), tipoPessoa)
+      .query(`DELETE FROM startapp_magicroute..Usuarios WHERE IDEmpresa = @idEmpresa AND Codigo = @codigo AND TipoPessoa = @tipoPessoa`);
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('Erro ao excluir usuario:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao excluir usuario:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao excluir usuário.' });
   }
 });
 
 // ==========================================
 // CRUD de Locais / Unidades de Saída
 // ==========================================
-app.get('/ListarLocais', async (req, res) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '');
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
+app.get('/ListarLocais', async (req: Request, res: Response) => {
   try {
+    const idEmpresa = Number(req.auth?.idEmpresa);
     const pool = await getPool();
-    const result = await pool.request().query(`
-      SELECT CodigoLocal, NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo, DataCriacao
-      FROM startapp_magicroute..Locais
-      WHERE IDEmpresa = ${idEmpresa}
-      ORDER BY NomeLocal ASC
-    `);
+    const result = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`
+        SELECT CodigoLocal, NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo, DataCriacao
+        FROM startapp_magicroute..Locais
+        WHERE IDEmpresa = @idEmpresa
+        ORDER BY NomeLocal ASC
+      `);
     res.json(result.recordset);
   } catch (err: any) {
-    console.error('Erro ao listar locais:', err);
-    res.status(500).json({ erro: err.message });
+    console.error('Erro ao listar locais:', err?.message);
+    res.status(500).json({ erro: 'Erro ao listar locais.' });
   }
 });
 
-function parseOptionalCoord(val: any): string {
-  if (val === null || val === undefined) return 'NULL';
-  const s = String(val).trim();
-  if (!s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') return 'NULL';
-  const n = Number(s.replace(',', '.'));
-  return isNaN(n) ? 'NULL' : String(n);
-}
-
-function parseAtivoFlag(val: any): number {
-  if (val === false || val === 0) return 0;
-  const s = String(val ?? '').trim().toLowerCase();
-  if (s === 'false' || s === '0') return 0;
-  return 1;
-}
-
-app.post('/AdicionarLocal', async (req, res) => {
-  const { IdEmpresa, NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo, UsuarioCriacao } = req.body;
-  if (!IdEmpresa || !NomeLocal) return res.status(400).json({ sucesso: false, erro: 'IdEmpresa e NomeLocal são obrigatórios.' });
+app.post('/AdicionarLocal', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const { NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo } = req.body;
+  if (!idEmpresa || !NomeLocal) {
+    return res.status(400).json({ sucesso: false, erro: 'NomeLocal é obrigatório.' });
+  }
   try {
     const pool = await getPool();
-    const codResult = await pool.request().query(`
-      SELECT ISNULL(MAX(CodigoLocal), 0) + 1 AS ProximoCodigo FROM startapp_magicroute..Locais WHERE IDEmpresa = ${Number(IdEmpresa)}
-    `);
+    const codResult = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`SELECT ISNULL(MAX(CodigoLocal), 0) + 1 AS ProximoCodigo FROM startapp_magicroute..Locais WHERE IDEmpresa = @idEmpresa`);
     const novoCodigo = codResult.recordset[0].ProximoCodigo;
-    const lat = parseOptionalCoord(Latitude);
-    const lng = parseOptionalCoord(Longitude);
-    const ativo = parseAtivoFlag(Ativo);
-    await pool.request().query(`
-      INSERT INTO startapp_magicroute..Locais (IDEmpresa, CodigoLocal, NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo, DataCriacao, UsuarioCriacao)
-      VALUES (
-        ${Number(IdEmpresa)}, ${novoCodigo},
-        N'${sanitize(NomeLocal)}', N'${sanitize(TipoLocal || 'Empresa')}',
-        N'${sanitize(Endereco || '')}', N'${sanitize(Bairro || '')}',
-        N'${sanitize(Cidade || '')}', '${sanitize(UF || '')}',
-        '${sanitize(CEP || '')}', N'${sanitize(Pais || 'Brasil')}',
-        ${lat}, ${lng},
-        N'${sanitize(Observacoes || '')}', ${ativo},
-        GETDATE(), N'${sanitize(String(UsuarioCriacao || ''))}'
-      )
-    `);
+
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('novoCodigo', sql.Int, novoCodigo)
+      .input('nomeLocal', sql.NVarChar(150), String(NomeLocal).trim())
+      .input('tipoLocal', sql.NVarChar(50), String(TipoLocal || 'Empresa').trim())
+      .input('endereco', sql.NVarChar(255), String(Endereco || '').trim())
+      .input('bairro', sql.NVarChar(100), String(Bairro || '').trim())
+      .input('cidade', sql.NVarChar(100), String(Cidade || '').trim())
+      .input('uf', sql.VarChar(10), String(UF || '').trim())
+      .input('cep', sql.VarChar(20), String(CEP || '').trim())
+      .input('pais', sql.NVarChar(50), String(Pais || 'Brasil').trim())
+      .input('lat', sql.Float, parseOptionalCoordNum(Latitude))
+      .input('lng', sql.Float, parseOptionalCoordNum(Longitude))
+      .input('obs', sql.NVarChar(255), String(Observacoes || '').trim())
+      .input('ativo', sql.Bit, parseAtivoFlag(Ativo))
+      .input('usuarioCriacao', sql.NVarChar(100), req.auth?.nomeUsuario || String(req.body.UsuarioCriacao || ''))
+      .query(`
+        INSERT INTO startapp_magicroute..Locais (IDEmpresa, CodigoLocal, NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo, DataCriacao, UsuarioCriacao)
+        VALUES (@idEmpresa, @novoCodigo, @nomeLocal, @tipoLocal, @endereco, @bairro, @cidade, @uf, @cep, @pais, @lat, @lng, @obs, @ativo, GETDATE(), @usuarioCriacao)
+      `);
     res.json({ sucesso: true, CodigoLocal: novoCodigo });
   } catch (err: any) {
-    console.error('Erro ao adicionar local:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao adicionar local:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao adicionar local.' });
   }
 });
 
-app.post('/EditarLocal', async (req, res) => {
-  const { IdEmpresa, CodigoLocal, NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo } = req.body;
-  if (!IdEmpresa || !CodigoLocal) return res.status(400).json({ sucesso: false, erro: 'IdEmpresa e CodigoLocal são obrigatórios.' });
+app.post('/EditarLocal', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const codigoLocal = Number(req.body.CodigoLocal);
+  const { NomeLocal, TipoLocal, Endereco, Bairro, Cidade, UF, CEP, Pais, Latitude, Longitude, Observacoes, Ativo } = req.body;
+  if (!idEmpresa || !codigoLocal || isNaN(codigoLocal)) {
+    return res.status(400).json({ sucesso: false, erro: 'CodigoLocal é obrigatório.' });
+  }
   try {
     const pool = await getPool();
-    const lat = parseOptionalCoord(Latitude);
-    const lng = parseOptionalCoord(Longitude);
-    const ativo = parseAtivoFlag(Ativo);
-    await pool.request().query(`
-      UPDATE startapp_magicroute..Locais SET
-        NomeLocal = N'${sanitize(NomeLocal || '')}',
-        TipoLocal = N'${sanitize(TipoLocal || 'Empresa')}',
-        Endereco = N'${sanitize(Endereco || '')}',
-        Bairro = N'${sanitize(Bairro || '')}',
-        Cidade = N'${sanitize(Cidade || '')}',
-        UF = '${sanitize(UF || '')}',
-        CEP = '${sanitize(CEP || '')}',
-        Pais = N'${sanitize(Pais || 'Brasil')}',
-        Latitude = ${lat},
-        Longitude = ${lng},
-        Observacoes = N'${sanitize(Observacoes || '')}',
-        Ativo = ${ativo}
-      WHERE IDEmpresa = ${Number(IdEmpresa)} AND CodigoLocal = ${Number(CodigoLocal)}
-    `);
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigoLocal', sql.Int, codigoLocal)
+      .input('nomeLocal', sql.NVarChar(150), String(NomeLocal || '').trim())
+      .input('tipoLocal', sql.NVarChar(50), String(TipoLocal || 'Empresa').trim())
+      .input('endereco', sql.NVarChar(255), String(Endereco || '').trim())
+      .input('bairro', sql.NVarChar(100), String(Bairro || '').trim())
+      .input('cidade', sql.NVarChar(100), String(Cidade || '').trim())
+      .input('uf', sql.VarChar(10), String(UF || '').trim())
+      .input('cep', sql.VarChar(20), String(CEP || '').trim())
+      .input('pais', sql.NVarChar(50), String(Pais || 'Brasil').trim())
+      .input('lat', sql.Float, parseOptionalCoordNum(Latitude))
+      .input('lng', sql.Float, parseOptionalCoordNum(Longitude))
+      .input('obs', sql.NVarChar(255), String(Observacoes || '').trim())
+      .input('ativo', sql.Bit, parseAtivoFlag(Ativo))
+      .query(`
+        UPDATE startapp_magicroute..Locais SET
+          NomeLocal = @nomeLocal,
+          TipoLocal = @tipoLocal,
+          Endereco = @endereco,
+          Bairro = @bairro,
+          Cidade = @cidade,
+          UF = @uf,
+          CEP = @cep,
+          Pais = @pais,
+          Latitude = @lat,
+          Longitude = @lng,
+          Observacoes = @obs,
+          Ativo = @ativo
+        WHERE IDEmpresa = @idEmpresa AND CodigoLocal = @codigoLocal
+      `);
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('Erro ao editar local:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao editar local:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao editar local.' });
   }
 });
 
-app.post('/ExcluirLocal', async (req, res) => {
-  const { IdEmpresa, CodigoLocal } = req.body;
-  if (!IdEmpresa || !CodigoLocal) return res.status(400).json({ sucesso: false, erro: 'IdEmpresa e CodigoLocal são obrigatórios.' });
+app.post('/ExcluirLocal', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const codigoLocal = Number(req.body.CodigoLocal);
+  if (!idEmpresa || !codigoLocal || isNaN(codigoLocal)) {
+    return res.status(400).json({ sucesso: false, erro: 'CodigoLocal é obrigatório.' });
+  }
   try {
     const pool = await getPool();
-    await pool.request().query(`
-      DELETE FROM startapp_magicroute..Locais WHERE IDEmpresa = ${Number(IdEmpresa)} AND CodigoLocal = ${Number(CodigoLocal)}
-    `);
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigoLocal', sql.Int, codigoLocal)
+      .query(`DELETE FROM startapp_magicroute..Locais WHERE IDEmpresa = @idEmpresa AND CodigoLocal = @codigoLocal`);
     res.json({ sucesso: true });
   } catch (err: any) {
-    console.error('Erro ao excluir local:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao excluir local:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao excluir local.' });
   }
 });
 
 // ==========================================
-// Motoristas e Veículos (para modais)
+// Motoristas e Veículos
 // ==========================================
-app.get('/ListarMotoristas', async (req, res) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '');
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
+app.get('/ListarMotoristas', async (req: Request, res: Response) => {
   try {
+    const idEmpresa = Number(req.auth?.idEmpresa);
     const pool = await getPool();
-    const result = await pool.request().query(`
-      SELECT DISTINCT Codigo, Nome, TipoPessoa, Situacao
-      FROM startapp_magicroute..Usuarios
-      WHERE IDEmpresa = ${idEmpresa}
-        AND TipoPessoa IN ('M', 'A/M')
-        AND (Situacao IS NULL OR Situacao = 'Ativo' OR Situacao = 'A')
-      ORDER BY Nome ASC
-    `);
+    const result = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`
+        SELECT DISTINCT Codigo, Nome, TipoPessoa, Situacao
+        FROM startapp_magicroute..Usuarios
+        WHERE IDEmpresa = @idEmpresa
+          AND TipoPessoa IN ('M', 'A/M')
+          AND (Situacao IS NULL OR Situacao = 'Ativo' OR Situacao = 'A')
+        ORDER BY Nome ASC
+      `);
     res.json(result.recordset);
   } catch (err: any) {
-    console.error('Erro ao listar motoristas:', err);
-    res.status(500).json({ erro: err.message });
+    console.error('Erro ao listar motoristas:', err?.message);
+    res.status(500).json({ erro: 'Erro ao listar motoristas.' });
   }
 });
 
-app.get('/ListarVeiculos', async (req, res) => {
-  const idEmpresa = sanitize(req.query.IdEmpresa as string || '');
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
+app.get('/ListarVeiculos', async (req: Request, res: Response) => {
   try {
+    const idEmpresa = Number(req.auth?.idEmpresa);
     const pool = await getPool();
-    const result = await pool.request().query(`
-      SELECT CodigoVeiculo, Veiculo, TipoCombustivel, PlacaEntrega, UrlVeiculo
-      FROM startapp_magicroute..Veiculos
-      WHERE IdEmpresa = ${idEmpresa}
-      ORDER BY Veiculo ASC
-    `);
+    const result = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`
+        SELECT CodigoVeiculo, Veiculo, TipoCombustivel, PlacaEntrega, UrlVeiculo
+        FROM startapp_magicroute..Veiculos
+        WHERE IdEmpresa = @idEmpresa
+        ORDER BY Veiculo ASC
+      `);
     res.json(result.recordset);
   } catch (err: any) {
-    console.error('Erro ao listar veiculos:', err);
-    res.status(500).json({ erro: err.message });
+    console.error('Erro ao listar veiculos:', err?.message);
+    res.status(500).json({ erro: 'Erro ao listar veículos.' });
   }
 });
 
-app.post('/AdicionarVeiculo', async (req, res) => {
-  const idEmpresa = sanitize(String(req.body.IdEmpresa || ''));
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
+app.post('/AdicionarVeiculo', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const veiculo = String(req.body.Veiculo || '').trim().slice(0, 100);
+  if (!veiculo) return res.status(400).json({ sucesso: false, erro: 'Descrição do veículo é obrigatória.' });
 
-  const veiculo = sanitize(String(req.body.Veiculo || ''));
-  if (!requireParam(veiculo, 'Veiculo', res)) return;
-
-  const tipoCombustivel = sanitize(String(req.body.TipoCombustivel || 'Flex'));
-  const placaEntrega = sanitize(String(req.body.PlacaEntrega || ''));
-  const urlVeiculo = sanitize(String(req.body.UrlVeiculo || ''));
+  const tipoCombustivel = String(req.body.TipoCombustivel || 'Flex').trim().slice(0, 50);
+  const placaEntrega = String(req.body.PlacaEntrega || '').trim().slice(0, 50);
+  const urlVeiculo = String(req.body.UrlVeiculo || '');
 
   try {
     const pool = await getPool();
-    const nextCodeResult = await pool.request().query(`
-      SELECT ISNULL(MAX(CodigoVeiculo), 0) + 1 AS NextCode 
-      FROM startapp_magicroute..Veiculos 
-      WHERE IdEmpresa = ${idEmpresa}
-    `);
+    const nextCodeResult = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`SELECT ISNULL(MAX(CodigoVeiculo), 0) + 1 AS NextCode FROM startapp_magicroute..Veiculos WHERE IdEmpresa = @idEmpresa`);
     const nextCode = nextCodeResult.recordset[0].NextCode || 1;
 
-    await pool.request().query(`
-      INSERT INTO startapp_magicroute..Veiculos (
-        IdEmpresa, CodigoVeiculo, Veiculo, TipoCombustivel, PlacaEntrega, UrlVeiculo
-      ) VALUES (
-        ${idEmpresa}, ${nextCode}, '${veiculo}', '${tipoCombustivel}', '${placaEntrega}', '${urlVeiculo}'
-      )
-    `);
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('nextCode', sql.Int, nextCode)
+      .input('veiculo', sql.NVarChar(100), veiculo)
+      .input('tipoCombustivel', sql.NVarChar(50), tipoCombustivel)
+      .input('placaEntrega', sql.NVarChar(50), placaEntrega)
+      .input('urlVeiculo', sql.NVarChar(sql.MAX), urlVeiculo)
+      .query(`
+        INSERT INTO startapp_magicroute..Veiculos (IdEmpresa, CodigoVeiculo, Veiculo, TipoCombustivel, PlacaEntrega, UrlVeiculo)
+        VALUES (@idEmpresa, @nextCode, @veiculo, @tipoCombustivel, @placaEntrega, @urlVeiculo)
+      `);
     res.json({ sucesso: true, mensagem: 'Veículo adicionado com sucesso.' });
   } catch (err: any) {
-    console.error('Erro ao adicionar veículo:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao adicionar veículo:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao adicionar veículo.' });
   }
 });
 
-app.post('/EditarVeiculo', async (req, res) => {
-  const idEmpresa = sanitize(String(req.body.IdEmpresa || ''));
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
+app.post('/EditarVeiculo', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const codigoVeiculo = Number(req.body.CodigoVeiculo);
+  const veiculo = String(req.body.Veiculo || '').trim().slice(0, 100);
+  if (isNaN(codigoVeiculo) || !veiculo) {
+    return res.status(400).json({ sucesso: false, erro: 'CodigoVeiculo e Veiculo são obrigatórios.' });
+  }
 
-  const codigoVeiculo = sanitize(String(req.body.CodigoVeiculo || ''));
-  if (!requireParam(codigoVeiculo, 'CodigoVeiculo', res)) return;
-
-  const veiculo = sanitize(String(req.body.Veiculo || ''));
-  if (!requireParam(veiculo, 'Veiculo', res)) return;
-
-  const tipoCombustivel = sanitize(String(req.body.TipoCombustivel || 'Flex'));
-  const placaEntrega = sanitize(String(req.body.PlacaEntrega || ''));
-  const urlVeiculo = sanitize(String(req.body.UrlVeiculo || ''));
+  const tipoCombustivel = String(req.body.TipoCombustivel || 'Flex').trim().slice(0, 50);
+  const placaEntrega = String(req.body.PlacaEntrega || '').trim().slice(0, 50);
+  const urlVeiculo = String(req.body.UrlVeiculo || '');
 
   try {
     const pool = await getPool();
-    await pool.request().query(`
-      UPDATE startapp_magicroute..Veiculos 
-      SET Veiculo = '${veiculo}', 
-          TipoCombustivel = '${tipoCombustivel}', 
-          PlacaEntrega = '${placaEntrega}', 
-          UrlVeiculo = '${urlVeiculo}' 
-      WHERE IdEmpresa = ${idEmpresa} AND CodigoVeiculo = ${codigoVeiculo}
-    `);
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigoVeiculo', sql.Int, codigoVeiculo)
+      .input('veiculo', sql.NVarChar(100), veiculo)
+      .input('tipoCombustivel', sql.NVarChar(50), tipoCombustivel)
+      .input('placaEntrega', sql.NVarChar(50), placaEntrega)
+      .input('urlVeiculo', sql.NVarChar(sql.MAX), urlVeiculo)
+      .query(`
+        UPDATE startapp_magicroute..Veiculos
+        SET Veiculo = @veiculo,
+            TipoCombustivel = @tipoCombustivel,
+            PlacaEntrega = @placaEntrega,
+            UrlVeiculo = @urlVeiculo
+        WHERE IdEmpresa = @idEmpresa AND CodigoVeiculo = @codigoVeiculo
+      `);
     res.json({ sucesso: true, mensagem: 'Veículo atualizado com sucesso.' });
   } catch (err: any) {
-    console.error('Erro ao editar veículo:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao editar veículo:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao editar veículo.' });
   }
 });
 
-app.post('/ExcluirVeiculo', async (req, res) => {
-  const idEmpresa = sanitize(String(req.body.IdEmpresa || ''));
-  if (!requireParam(idEmpresa, 'IdEmpresa', res)) return;
-
-  const codigoVeiculo = sanitize(String(req.body.CodigoVeiculo || ''));
-  if (!requireParam(codigoVeiculo, 'CodigoVeiculo', res)) return;
+app.post('/ExcluirVeiculo', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const codigoVeiculo = Number(req.body.CodigoVeiculo);
+  if (isNaN(codigoVeiculo)) {
+    return res.status(400).json({ sucesso: false, erro: 'CodigoVeiculo inválido.' });
+  }
 
   try {
     const pool = await getPool();
-    await pool.request().query(`
-      DELETE FROM startapp_magicroute..Veiculos 
-      WHERE IdEmpresa = ${idEmpresa} AND CodigoVeiculo = ${codigoVeiculo}
-    `);
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigoVeiculo', sql.Int, codigoVeiculo)
+      .query(`DELETE FROM startapp_magicroute..Veiculos WHERE IdEmpresa = @idEmpresa AND CodigoVeiculo = @codigoVeiculo`);
     res.json({ sucesso: true, mensagem: 'Veículo excluído com sucesso.' });
   } catch (err: any) {
-    console.error('Erro ao excluir veículo:', err);
-    res.status(500).json({ sucesso: false, erro: err.message });
+    console.error('Erro ao excluir veículo:', err?.message);
+    res.status(500).json({ sucesso: false, erro: 'Erro ao excluir veículo.' });
   }
 });
 
@@ -1318,13 +1483,16 @@ app.post('/ExcluirVeiculo', async (req, res) => {
 async function startServer() {
   try {
     const pool = await getPool();
-    
+
+    // Migração automática de segurança: ampliar Usuarios.Senha para VARCHAR(200) (hash bcrypt)
+    await ensureSecuritySchema();
+
     // Migração de banco: adicionar coluna PermiteMotoristaRoteirizar se não existir
     try {
       await pool.request().query(`
         IF NOT EXISTS (
-            SELECT * FROM sys.columns 
-            WHERE object_id = OBJECT_ID('startapp_magicroute..Empresas') 
+            SELECT * FROM sys.columns
+            WHERE object_id = OBJECT_ID('startapp_magicroute..Empresas')
               AND name = 'PermiteMotoristaRoteirizar'
         )
         BEGIN
@@ -1337,15 +1505,12 @@ async function startServer() {
     }
 
     app.listen(PORT, () => {
-      console.log(`🚀 MagicRoute API rodando em http://localhost:${PORT}`);
-      console.log(`📖 Endpoints novos: /api/auth, /api/entregas, /api/dashboard`);
-      console.log(`🔄 Endpoints legados: /UrlCliente, /BuscaUsuario, etc.`);
+      console.log(`🚀 MagicRoute API (JWT + Bcrypt + Parametrizada) rodando na porta ${PORT}`);
     });
   } catch (error) {
     console.error('❌ Erro ao iniciar servidor:', error);
-    // Iniciar mesmo sem conexão com o banco (para desenvolvimento do frontend)
     app.listen(PORT, () => {
-      console.log(`⚠️  MagicRoute API rodando SEM banco em http://localhost:${PORT}`);
+      console.log(`⚠️  MagicRoute API rodando SEM banco na porta ${PORT}`);
     });
   }
 }

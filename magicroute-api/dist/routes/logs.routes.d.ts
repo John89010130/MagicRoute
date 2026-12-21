@@ -1,7 +1,6 @@
 declare const router: import("express-serve-static-core").Router;
 /**
- * Função utilitária para registrar log no banco do SQL Server.
- * Pode ser chamada internamente ou via API.
+ * Função utilitária parametrizada para registrar log no SQL Server.
  */
 export declare function registrarLogInterno(params: {
     idEmpresa: number;

@@ -1,3 +1,4 @@
+import { ReactNode } from 'react';
 import { HashRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import Layout from './components/Layout';
@@ -21,12 +22,21 @@ function ProtectedLayout() {
   return <Layout />;
 }
 
+function AdminRoute({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  const isMotorista = user?.tipoPessoaAtivo === 'Motorista' || user?.tipoPessoa === 'M';
+  if (isMotorista) {
+    return <Navigate to="/inicio" replace />;
+  }
+  return <>{children}</>;
+}
+
 function AppRoutes() {
   const { isAuthenticated, user } = useAuth();
 
   const getRedirectPath = () => {
     if (!isAuthenticated) return '/';
-    return user?.tipoPessoaAtivo === 'Motorista' ? '/inicio' : '/dashboard';
+    return user?.tipoPessoaAtivo === 'Motorista' || user?.tipoPessoa === 'M' ? '/inicio' : '/dashboard';
   };
 
   return (
@@ -39,13 +49,13 @@ function AppRoutes() {
       <Route element={<ProtectedLayout />}>
         <Route path="/inicio" element={<Inicio />} />
         <Route path="/entregas" element={<Entregas />} />
-        <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/rotas" element={<Rotas />} />
-        <Route path="/usuarios" element={<Usuarios />} />
-        <Route path="/locais" element={<Locais />} />
-        <Route path="/veiculos" element={<Veiculos />} />
-        <Route path="/configuracoes" element={<Configuracoes />} />
         <Route path="/mapa" element={<Mapa />} />
+        <Route path="/dashboard" element={<AdminRoute><Dashboard /></AdminRoute>} />
+        <Route path="/rotas" element={<AdminRoute><Rotas /></AdminRoute>} />
+        <Route path="/usuarios" element={<AdminRoute><Usuarios /></AdminRoute>} />
+        <Route path="/locais" element={<AdminRoute><Locais /></AdminRoute>} />
+        <Route path="/veiculos" element={<AdminRoute><Veiculos /></AdminRoute>} />
+        <Route path="/configuracoes" element={<AdminRoute><Configuracoes /></AdminRoute>} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
