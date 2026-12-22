@@ -14,7 +14,21 @@
     <link rel="apple-touch-icon" href="./icon-192.png" />
     <title>MagicRoute - Gestão de Rotas e Entregas</title>
     <script>
-      if ('serviceWorker' in navigator) {
+      const isCapacitorNative =
+        window.Capacitor &&
+        typeof window.Capacitor.isNativePlatform === 'function' &&
+        window.Capacitor.isNativePlatform();
+      if ('serviceWorker' in navigator && isCapacitorNative) {
+        // Remove eventual Service Worker antigo de versões anteriores do APK (upgrade por cima)
+        navigator.serviceWorker.getRegistrations()
+          .then((regs) => regs.forEach((r) => r.unregister()))
+          .catch(() => {});
+        if ('caches' in window) {
+          caches.keys()
+            .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+            .catch(() => {});
+        }
+      } else if ('serviceWorker' in navigator && !isCapacitorNative) {
         window.addEventListener('load', () => {
           navigator.serviceWorker.register('./sw.js')
             .then((reg) => {
@@ -49,7 +63,7 @@
         });
       }
     </script>
-    <script type="module" crossorigin src="./assets/index-CVsnAq_F.js"></script>
+    <script type="module" crossorigin src="./assets/index-CKudyTYe.js"></script>
     <link rel="stylesheet" crossorigin href="./assets/index-ZkM5iLeJ.css">
   </head>
   <body>

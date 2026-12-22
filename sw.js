@@ -1,4 +1,4 @@
-const CACHE_NAME = 'magicroute-v1.2.6';
+const CACHE_NAME = 'magicroute-v1.2.9';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -85,9 +85,11 @@ self.addEventListener('fetch', (event) => {
 
   const reqUrl = new URL(event.request.url);
 
-  // Nunca cachear API, GPS, mapas ou túneis
+  // Nunca cachear API, origens externas, requisições com cache-buster (_t), GPS, mapas ou túneis
   if (
     event.request.method !== 'GET' ||
+    reqUrl.origin !== self.location.origin ||
+    reqUrl.searchParams.has('_t') ||
     reqUrl.pathname.includes('/api/') ||
     reqUrl.pathname.includes('gps-point') ||
     reqUrl.hostname.includes('ngrok') ||
