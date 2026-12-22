@@ -482,3 +482,64 @@ export async function reabrirLote(idEmpresa: string, idLote: string, usuarioNome
     body: { IDEmpresa: idEmpresa, IDLote: idLote, UsuarioNome: usuarioNome }
   });
 }
+
+// ==========================================
+// Retorno à Base, Finalização pelo Motorista e Pausas
+// ==========================================
+
+export async function iniciarRetornoBase(idLote: string | number, nomeBase?: string) {
+  return apiRequest('/api/entregas/iniciar-retorno-base', {
+    method: 'POST',
+    json: true,
+    body: { IDLote: Number(idLote), NomeBase: nomeBase || '' },
+  });
+}
+
+export async function motoristaFinalizarRota(
+  idLote: string | number,
+  coords?: { latitude: number; longitude: number } | null
+) {
+  return apiRequest('/api/entregas/motorista-finalizar-rota', {
+    method: 'POST',
+    json: true,
+    body: {
+      IDLote: Number(idLote),
+      ...(coords ? { Latitude: coords.latitude, Longitude: coords.longitude } : {}),
+    },
+  });
+}
+
+export async function buscarPausasLote(idLote: string | number) {
+  return apiRequest(`/api/entregas/pausas/${idLote}`, {
+    method: 'GET',
+  });
+}
+
+export async function iniciarPausaLote(
+  idLote: string | number,
+  motivo: string,
+  descricao?: string,
+  coords?: { latitude: number; longitude: number } | null
+) {
+  return apiRequest('/api/entregas/pausas/iniciar', {
+    method: 'POST',
+    json: true,
+    body: {
+      IDLote: Number(idLote),
+      Motivo: motivo,
+      Descricao: descricao || '',
+      ...(coords ? { Latitude: coords.latitude, Longitude: coords.longitude } : {}),
+    },
+  });
+}
+
+export async function finalizarPausaLote(idLote: string | number, idPausa?: number) {
+  return apiRequest('/api/entregas/pausas/finalizar', {
+    method: 'POST',
+    json: true,
+    body: {
+      IDLote: Number(idLote),
+      ...(idPausa ? { IDPausa: idPausa } : {}),
+    },
+  });
+}

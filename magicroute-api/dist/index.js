@@ -349,9 +349,27 @@ app.get('/BuscaEntregasIDLote', async (req, res) => {
             filterQuery += ' AND ent.CodigoMotorista = @codMot';
         }
         const result = await request.query(`
-      SELECT ent.*, ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote, lot.Observacoes AS ObservacoesLote
+      SELECT
+        ent.*,
+        ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
+        lot.Observacoes AS ObservacoesLote,
+        COALESCE(locCheg.NomeLocal, locSaida.NomeLocal) AS NomeLocalChegadaBase,
+        COALESCE(locCheg.Endereco, locSaida.Endereco) AS EnderecoLocalChegadaBase,
+        COALESCE(locCheg.Bairro, locSaida.Bairro) AS BairroLocalChegadaBase,
+        COALESCE(locCheg.Cidade, locSaida.Cidade) AS CidadeLocalChegadaBase,
+        COALESCE(locCheg.UF, locSaida.UF) AS UFLocalChegadaBase,
+        COALESCE(
+          NULLIF(NULLIF(LTRIM(RTRIM(CAST(locCheg.Latitude AS VARCHAR(50)))), ''), '0'),
+          NULLIF(NULLIF(LTRIM(RTRIM(CAST(locSaida.Latitude AS VARCHAR(50)))), ''), '0')
+        ) AS LatitudeLocalChegadaBase,
+        COALESCE(
+          NULLIF(NULLIF(LTRIM(RTRIM(CAST(locCheg.Longitude AS VARCHAR(50)))), ''), '0'),
+          NULLIF(NULLIF(LTRIM(RTRIM(CAST(locSaida.Longitude AS VARCHAR(50)))), ''), '0')
+        ) AS LongitudeLocalChegadaBase
       FROM startapp_magicroute..Entregas ent
       LEFT JOIN startapp_magicroute..Lotes lot ON lot.IDEmpresa = ent.IDEmpresa AND lot.IDLote = ent.IDLote
+      LEFT JOIN startapp_magicroute..Locais locSaida ON locSaida.IDEmpresa = lot.IDEmpresa AND locSaida.CodigoLocal = lot.CodigoLocalSaida
+      LEFT JOIN startapp_magicroute..Locais locCheg ON locCheg.IDEmpresa = lot.IDEmpresa AND locCheg.CodigoLocal = lot.CodigoLocalChegada
       ${filterQuery}
       ORDER BY ent.SequenciaRoteirizada, ent.SequenciaOriginal ASC
     `);
@@ -534,8 +552,10 @@ app.get('/Dashboard', auth_1.requireAdmin, async (req, res) => {
 });
 app.post('/GravaDataHora', async (req, res) => {
     const idEmpresa = Number(req.auth?.idEmpresa);
-    const codigoUsuario = String(req.auth?.codigo ?? req.body.CodigoUsuario ?? '').trim();
-    const codigoMotorista = String(req.body.CodigoMotorista || req.auth?.codigo || '').trim();
+    const codigoUsuario = String(req.auth?.codigo ?? '').trim();
+    const codigoMotorista = isMotoristaSession(req)
+        ? String(req.auth?.codigo ?? '').trim()
+        : String(req.body.CodigoMotorista || req.auth?.codigo || '').trim();
     const tipoEvento = String(req.body.TipoEvento || '').trim();
     const chave = String(req.body.Chave || '').trim();
     if (!idEmpresa || !tipoEvento || !chave) {
@@ -547,22 +567,132 @@ app.post('/GravaDataHora', async (req, res) => {
             .input('idEmpresa', database_1.sql.Int, idEmpresa)
             .input('chave', database_1.sql.NVarChar(150), chave)
             .query(`
-        SELECT TOP 1 IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente
-        FROM startapp_magicroute..LotesEntregas
-        WHERE IDEmpresa = @idEmpresa
-          AND (CONCAT(IDEmpresa, IDLote, NumeroPedido) = @chave OR CONCAT(IDEmpresa, IDLote, NrNotaFiscal) = @chave)
+        SELECT TOP 1
+          le.IDEmpresa, le.IDLote, le.NumeroPedido, le.NrNotaFiscal, le.NomeCliente, le.StatusEntrega,
+          l.CodigoMotorista
+        FROM startapp_magicroute..LotesEntregas le
+        INNER JOIN startapp_magicroute..Lotes l ON l.IDEmpresa = le.IDEmpresa AND l.IDLote = le.IDLote
+        WHERE le.IDEmpresa = @idEmpresa
+          AND (CONCAT(le.IDEmpresa, le.IDLote, le.NumeroPedido) = @chave OR CONCAT(le.IDEmpresa, le.IDLote, le.NrNotaFiscal) = @chave)
       `);
         if (deliveryRes.recordset.length === 0) {
             return res.status(404).json({ sucesso: false, mensagem: 'Entrega não encontrada para esta empresa.' });
         }
-        await pool.request()
-            .input('codUsu', database_1.sql.VarChar(50), codigoUsuario)
-            .input('codMot', database_1.sql.VarChar(50), codigoMotorista)
-            .input('tipoEvt', database_1.sql.VarChar(50), tipoEvento)
-            .input('chave', database_1.sql.VarChar(150), chave)
-            .query(`EXEC startapp_magicroute..GravaDataEvento @codUsu, @codMot, @tipoEvt, @chave`);
+        const del = deliveryRes.recordset[0];
+        if (isMotoristaSession(req) && Number(del.CodigoMotorista) !== Number(req.auth?.codigo)) {
+            return res.status(403).json({ sucesso: false, mensagem: 'Você não tem permissão para alterar entregas deste lote.' });
+        }
+        let procFalhou = false;
         try {
-            const del = deliveryRes.recordset[0];
+            await pool.request()
+                .input('codUsu', database_1.sql.VarChar(50), codigoUsuario)
+                .input('codMot', database_1.sql.VarChar(50), codigoMotorista)
+                .input('tipoEvt', database_1.sql.VarChar(50), tipoEvento)
+                .input('chave', database_1.sql.VarChar(150), chave)
+                .query(`EXEC startapp_magicroute..GravaDataEvento @codUsu, @codMot, @tipoEvt, @chave`);
+        }
+        catch (procErr) {
+            procFalhou = true;
+            console.warn('[GravaDataEvento] Aviso:', procErr?.message);
+        }
+        // Atualização explícita e parametrizada garantindo StatusEntrega consistente em LotesEntregas
+        let statusEntrega = String(del.StatusEntrega || '');
+        const pedDel = String(del.NumeroPedido || '').trim();
+        const nfDel = String(del.NrNotaFiscal || '').trim();
+        const buildMatchedReq = () => {
+            const r = pool.request()
+                .input('idEmpresa', database_1.sql.Int, idEmpresa)
+                .input('idLote', database_1.sql.Int, Number(del.IDLote));
+            let whereMatch = '';
+            if (pedDel && nfDel) {
+                r.input('numeroPedido', database_1.sql.NVarChar(50), pedDel);
+                r.input('nrNotaFiscal', database_1.sql.VarChar(50), nfDel);
+                whereMatch = 'NumeroPedido = @numeroPedido AND NrNotaFiscal = @nrNotaFiscal';
+            }
+            else if (pedDel) {
+                r.input('numeroPedido', database_1.sql.NVarChar(50), pedDel);
+                whereMatch = 'NumeroPedido = @numeroPedido';
+            }
+            else if (nfDel) {
+                r.input('nrNotaFiscal', database_1.sql.VarChar(50), nfDel);
+                whereMatch = 'NrNotaFiscal = @nrNotaFiscal';
+            }
+            return { r, whereMatch };
+        };
+        const { r: rUpStatus, whereMatch } = buildMatchedReq();
+        if (whereMatch) {
+            if (tipoEvento === 'InicioEntrega') {
+                const stNorm = statusEntrega.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+                const isNaoEnt = stNorm.includes('nao entregue') || stNorm.includes('nao realizad') || stNorm.includes('insucesso') || stNorm.includes('devolvid') || stNorm.includes('recusad');
+                const jaEntregue = !isNaoEnt && (stNorm === 'entregue' || stNorm.includes('concluid') || stNorm.includes('finalizad') || stNorm.includes('realizad'));
+                if (!jaEntregue) {
+                    rUpStatus.input('novoStatus', database_1.sql.VarChar(50), 'Em Transporte');
+                    await rUpStatus.query(`
+            UPDATE startapp_magicroute..LotesEntregas
+            SET StatusEntrega = @novoStatus
+            WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+              AND UPPER(LTRIM(RTRIM(ISNULL(StatusEntrega, '')))) NOT IN ('ENTREGUE', 'CONCLUIDO', 'CONCLUÍDO', 'FINALIZADA', 'FINALIZADO', 'ENTREGA REALIZADA', 'REALIZADA', 'REALIZADO')
+          `);
+                    statusEntrega = 'Em Transporte';
+                }
+                try {
+                    const { r: rDt } = buildMatchedReq();
+                    await rDt.query(`
+            UPDATE startapp_magicroute..LotesEntregas
+            SET DataInicioEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(DataInicioEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(10), GETDATE(), 103) ELSE DataInicioEntrega END,
+                HoraInicioEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(HoraInicioEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(5), GETDATE(), 108) ELSE HoraInicioEntrega END
+            WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+          `);
+                }
+                catch (dtErr) {
+                    console.warn('[GravaDataHora] Aviso ao preencher Data/HoraInicioEntrega:', dtErr?.message);
+                }
+            }
+            else if (tipoEvento === 'FimEntrega') {
+                rUpStatus.input('novoStatus', database_1.sql.VarChar(50), 'Entregue');
+                await rUpStatus.query(`
+          UPDATE startapp_magicroute..LotesEntregas
+          SET StatusEntrega = @novoStatus
+          WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+        `);
+                statusEntrega = 'Entregue';
+                try {
+                    const { r: rDt } = buildMatchedReq();
+                    await rDt.query(`
+            UPDATE startapp_magicroute..LotesEntregas
+            SET DataFinalEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(DataFinalEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(10), GETDATE(), 103) ELSE DataFinalEntrega END,
+                HoraFinalEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(HoraFinalEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(5), GETDATE(), 108) ELSE HoraFinalEntrega END
+            WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+          `);
+                }
+                catch (dtErr) {
+                    console.warn('[GravaDataHora] Aviso ao preencher Data/HoraFinalEntrega:', dtErr?.message);
+                }
+            }
+            else if (tipoEvento === 'LimpaInicioFinalEntrega') {
+                rUpStatus.input('novoStatus', database_1.sql.VarChar(50), 'Pendente');
+                await rUpStatus.query(`
+          UPDATE startapp_magicroute..LotesEntregas
+          SET StatusEntrega = @novoStatus
+          WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+        `);
+                statusEntrega = 'Pendente';
+                if (procFalhou) {
+                    try {
+                        const { r: rDt } = buildMatchedReq();
+                        await rDt.query(`
+              UPDATE startapp_magicroute..LotesEntregas
+              SET DataInicioEntrega = NULL, HoraInicioEntrega = NULL, DataFinalEntrega = NULL, HoraFinalEntrega = NULL
+              WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+            `);
+                    }
+                    catch (dtErr) {
+                        console.warn('[GravaDataHora] Aviso ao limpar datas de entrega:', dtErr?.message);
+                    }
+                }
+            }
+        }
+        try {
             let desc = '';
             let acao = 'OUTRO';
             if (tipoEvento === 'InicioEntrega') {
@@ -590,7 +720,13 @@ app.post('/GravaDataHora', async (req, res) => {
         catch (logErr) {
             console.error('Erro ao gerar log automático em GravaDataHora:', logErr);
         }
-        res.json({ sucesso: true });
+        res.json({
+            sucesso: true,
+            statusEntrega,
+            numeroPedido: del.NumeroPedido,
+            nrNotaFiscal: del.NrNotaFiscal,
+            idLote: Number(del.IDLote),
+        });
     }
     catch (err) {
         console.error('[GravaDataHora]', err?.message);
@@ -1502,6 +1638,42 @@ async function startServer() {
         }
         catch (migErr) {
             console.error('⚠️ Falha ao verificar/adicionar coluna PermiteMotoristaRoteirizar:', migErr);
+        }
+        // Migração de banco: criar tabela LotesPausas e índice IX_LotesPausas_Empresa_Lote
+        try {
+            await pool.request().query(`
+        IF OBJECT_ID('startapp_magicroute..LotesPausas', 'U') IS NULL
+        BEGIN
+            CREATE TABLE startapp_magicroute..LotesPausas (
+                ID INT IDENTITY(1,1) PRIMARY KEY,
+                IDEmpresa INT NOT NULL,
+                IDLote INT NOT NULL,
+                CodigoMotorista INT NOT NULL,
+                NomeMotorista NVARCHAR(150) NULL,
+                Motivo NVARCHAR(60) NOT NULL,
+                Descricao NVARCHAR(500) NULL,
+                DataHoraInicio DATETIME NOT NULL DEFAULT GETDATE(),
+                DataHoraFim DATETIME NULL,
+                DuracaoMinutos INT NULL,
+                Latitude FLOAT NULL,
+                Longitude FLOAT NULL
+            );
+        END;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM startapp_magicroute.sys.indexes
+            WHERE name = 'IX_LotesPausas_Empresa_Lote'
+              AND object_id = OBJECT_ID('startapp_magicroute..LotesPausas')
+        )
+        BEGIN
+            CREATE INDEX IX_LotesPausas_Empresa_Lote
+            ON startapp_magicroute..LotesPausas (IDEmpresa, IDLote, DataHoraInicio);
+        END;
+      `);
+            console.log('✅ Migração de banco: Tabela LotesPausas e índice IX_LotesPausas_Empresa_Lote verificados/criados.');
+        }
+        catch (pausaMigErr) {
+            console.error('⚠️ Falha ao verificar/criar tabela LotesPausas:', pausaMigErr);
         }
         app.listen(PORT, () => {
             console.log(`🚀 MagicRoute API (JWT + Bcrypt + Parametrizada) rodando na porta ${PORT}`);

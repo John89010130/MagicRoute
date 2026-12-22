@@ -838,8 +838,11 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
  */
 router.post('/gravar-evento', async (req: Request, res: Response) => {
   const idEmpresa = Number(req.auth?.idEmpresa);
-  const codigoUsuario = String(req.auth?.codigo ?? req.body.CodigoUsuario ?? '').trim();
-  const codigoMotorista = String(req.body.CodigoMotorista || req.auth?.codigo || '').trim();
+  const isMotoristaSessao = req.auth?.tipoPessoaAtivo === 'Motorista' || String(req.auth?.tipoPessoa || '').toUpperCase() === 'M';
+  const codigoUsuario = String(req.auth?.codigo ?? '').trim();
+  const codigoMotorista = isMotoristaSessao
+    ? String(req.auth?.codigo ?? '').trim()
+    : String(req.body.CodigoMotorista || req.auth?.codigo || '').trim();
   const tipoEvento = String(req.body.TipoEvento || '').trim();
   const chave = String(req.body.Chave || '').trim();
 
@@ -850,30 +853,137 @@ router.post('/gravar-evento', async (req: Request, res: Response) => {
   try {
     const pool = await getPool();
 
-    // Validar que a entrega pertence à empresa do token (multi-tenant)
+    // Validar que a entrega pertence à empresa do token (multi-tenant) + ownership do motorista
     const deliveryRes = await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('chave', sql.NVarChar(150), chave)
       .query(`
-        SELECT TOP 1 IDEmpresa, IDLote, NumeroPedido, NrNotaFiscal, NomeCliente
-        FROM startapp_magicroute..LotesEntregas
-        WHERE IDEmpresa = @idEmpresa
-          AND (CONCAT(IDEmpresa, IDLote, NumeroPedido) = @chave OR CONCAT(IDEmpresa, IDLote, NrNotaFiscal) = @chave)
+        SELECT TOP 1
+          le.IDEmpresa, le.IDLote, le.NumeroPedido, le.NrNotaFiscal, le.NomeCliente, le.StatusEntrega,
+          l.CodigoMotorista
+        FROM startapp_magicroute..LotesEntregas le
+        INNER JOIN startapp_magicroute..Lotes l ON l.IDEmpresa = le.IDEmpresa AND l.IDLote = le.IDLote
+        WHERE le.IDEmpresa = @idEmpresa
+          AND (CONCAT(le.IDEmpresa, le.IDLote, le.NumeroPedido) = @chave OR CONCAT(le.IDEmpresa, le.IDLote, le.NrNotaFiscal) = @chave)
       `);
 
     if (deliveryRes.recordset.length === 0) {
       return res.status(404).json({ sucesso: false, mensagem: 'Entrega não encontrada para esta empresa.' });
     }
 
-    await pool.request()
-      .input('codUsu', sql.VarChar(50), codigoUsuario)
-      .input('codMot', sql.VarChar(50), codigoMotorista)
-      .input('tipoEvt', sql.VarChar(50), tipoEvento)
-      .input('chave', sql.VarChar(150), chave)
-      .query(`EXEC startapp_magicroute..GravaDataEvento @codUsu, @codMot, @tipoEvt, @chave`);
+    const del = deliveryRes.recordset[0];
+
+    if (isMotoristaSessao && Number(del.CodigoMotorista) !== Number(req.auth?.codigo)) {
+      return res.status(403).json({ sucesso: false, mensagem: 'Você não tem permissão para alterar entregas deste lote.' });
+    }
+
+    let procFalhou = false;
+    try {
+      await pool.request()
+        .input('codUsu', sql.VarChar(50), codigoUsuario)
+        .input('codMot', sql.VarChar(50), codigoMotorista)
+        .input('tipoEvt', sql.VarChar(50), tipoEvento)
+        .input('chave', sql.VarChar(150), chave)
+        .query(`EXEC startapp_magicroute..GravaDataEvento @codUsu, @codMot, @tipoEvt, @chave`);
+    } catch (procErr: any) {
+      procFalhou = true;
+      console.warn('[GravaDataEvento] Aviso:', procErr?.message);
+    }
+
+    // Garantir atualização explícita e parametrizada de StatusEntrega em LotesEntregas
+    let statusEntrega = String(del.StatusEntrega || '');
+    const pedDel = String(del.NumeroPedido || '').trim();
+    const nfDel = String(del.NrNotaFiscal || '').trim();
+    const buildMatchedReq = () => {
+      const r = pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('idLote', sql.Int, Number(del.IDLote));
+      let whereMatch = '';
+      if (pedDel && nfDel) {
+        r.input('numeroPedido', sql.NVarChar(50), pedDel);
+        r.input('nrNotaFiscal', sql.VarChar(50), nfDel);
+        whereMatch = 'NumeroPedido = @numeroPedido AND NrNotaFiscal = @nrNotaFiscal';
+      } else if (pedDel) {
+        r.input('numeroPedido', sql.NVarChar(50), pedDel);
+        whereMatch = 'NumeroPedido = @numeroPedido';
+      } else if (nfDel) {
+        r.input('nrNotaFiscal', sql.VarChar(50), nfDel);
+        whereMatch = 'NrNotaFiscal = @nrNotaFiscal';
+      }
+      return { r, whereMatch };
+    };
+
+    const { r: rUpStatus, whereMatch } = buildMatchedReq();
+
+    if (whereMatch) {
+      if (tipoEvento === 'InicioEntrega') {
+        const stNorm = statusEntrega.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+        const isNaoEnt = stNorm.includes('nao entregue') || stNorm.includes('nao realizad') || stNorm.includes('insucesso') || stNorm.includes('devolvid') || stNorm.includes('recusad');
+        const jaEntregue = !isNaoEnt && (stNorm === 'entregue' || stNorm.includes('concluid') || stNorm.includes('finalizad') || stNorm.includes('realizad'));
+        if (!jaEntregue) {
+          rUpStatus.input('novoStatus', sql.VarChar(50), 'Em Transporte');
+          await rUpStatus.query(`
+            UPDATE startapp_magicroute..LotesEntregas
+            SET StatusEntrega = @novoStatus
+            WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+              AND UPPER(LTRIM(RTRIM(ISNULL(StatusEntrega, '')))) NOT IN ('ENTREGUE', 'CONCLUIDO', 'CONCLUÍDO', 'FINALIZADA', 'FINALIZADO', 'ENTREGA REALIZADA', 'REALIZADA', 'REALIZADO')
+          `);
+          statusEntrega = 'Em Transporte';
+        }
+        try {
+          const { r: rDt } = buildMatchedReq();
+          await rDt.query(`
+            UPDATE startapp_magicroute..LotesEntregas
+            SET DataInicioEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(DataInicioEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(10), GETDATE(), 103) ELSE DataInicioEntrega END,
+                HoraInicioEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(HoraInicioEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(5), GETDATE(), 108) ELSE HoraInicioEntrega END
+            WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+          `);
+        } catch (dtErr: any) {
+          console.warn('[gravar-evento] Aviso ao preencher Data/HoraInicioEntrega:', dtErr?.message);
+        }
+      } else if (tipoEvento === 'FimEntrega') {
+        rUpStatus.input('novoStatus', sql.VarChar(50), 'Entregue');
+        await rUpStatus.query(`
+          UPDATE startapp_magicroute..LotesEntregas
+          SET StatusEntrega = @novoStatus
+          WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+        `);
+        statusEntrega = 'Entregue';
+        try {
+          const { r: rDt } = buildMatchedReq();
+          await rDt.query(`
+            UPDATE startapp_magicroute..LotesEntregas
+            SET DataFinalEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(DataFinalEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(10), GETDATE(), 103) ELSE DataFinalEntrega END,
+                HoraFinalEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(HoraFinalEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(5), GETDATE(), 108) ELSE HoraFinalEntrega END
+            WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+          `);
+        } catch (dtErr: any) {
+          console.warn('[gravar-evento] Aviso ao preencher Data/HoraFinalEntrega:', dtErr?.message);
+        }
+      } else if (tipoEvento === 'LimpaInicioFinalEntrega') {
+        rUpStatus.input('novoStatus', sql.VarChar(50), 'Pendente');
+        await rUpStatus.query(`
+          UPDATE startapp_magicroute..LotesEntregas
+          SET StatusEntrega = @novoStatus
+          WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+        `);
+        statusEntrega = 'Pendente';
+        if (procFalhou) {
+          try {
+            const { r: rDt } = buildMatchedReq();
+            await rDt.query(`
+              UPDATE startapp_magicroute..LotesEntregas
+              SET DataInicioEntrega = NULL, HoraInicioEntrega = NULL, DataFinalEntrega = NULL, HoraFinalEntrega = NULL
+              WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+            `);
+          } catch (dtErr: any) {
+            console.warn('[gravar-evento] Aviso ao limpar datas de entrega:', dtErr?.message);
+          }
+        }
+      }
+    }
 
     try {
-      const del = deliveryRes.recordset[0];
       let desc = '';
       let acao = 'OUTRO';
 
@@ -914,7 +1024,13 @@ router.post('/gravar-evento', async (req: Request, res: Response) => {
       console.error('Erro ao gerar log automático em gravar-evento:', logErr);
     }
 
-    res.json({ sucesso: true });
+    res.json({
+      sucesso: true,
+      statusEntrega,
+      numeroPedido: del.NumeroPedido,
+      nrNotaFiscal: del.NrNotaFiscal,
+      idLote: Number(del.IDLote),
+    });
   } catch (err: any) {
     console.error('[ERRO gravar-evento]', err?.message);
     res.status(500).json({ sucesso: false, mensagem: 'Erro ao gravar evento da entrega.' });
@@ -1631,6 +1747,34 @@ router.patch('/finalizar-lote', requireAdmin, async (req: Request, res: Response
 
   try {
     const pool = await getPool();
+    const usuarioAdmin = req.auth?.nomeUsuario || req.body.UsuarioNome || 'Admin';
+
+    // Encerrar automaticamente qualquer pausa aberta do lote ao dar baixa pelo Admin
+    try {
+      const closedPausas = await pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('idLote', sql.Int, idLote)
+        .query(`
+          UPDATE startapp_magicroute..LotesPausas
+          SET DataHoraFim = GETDATE(),
+              DuracaoMinutos = DATEDIFF(MINUTE, DataHoraInicio, GETDATE())
+          OUTPUT INSERTED.*
+          WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND DataHoraFim IS NULL
+        `);
+
+      for (const p of closedPausas.recordset || []) {
+        await registrarLogInterno({
+          idEmpresa,
+          idLote,
+          usuario: usuarioAdmin,
+          tipoAcao: 'PAUSA_FIM',
+          descricao: `Encerrou pausa (${p.Motivo}) automaticamente ao dar baixa no lote — duração: ${p.DuracaoMinutos ?? 0} min.`,
+        });
+      }
+    } catch (pausaErr: any) {
+      console.error('[ENTREGAS finalizar-lote] Erro ao fechar pausas abertas:', pausaErr?.message);
+    }
+
     await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('idLote', sql.Int, idLote)
@@ -1644,7 +1788,7 @@ router.patch('/finalizar-lote', requireAdmin, async (req: Request, res: Response
       await registrarLogInterno({
         idEmpresa,
         idLote,
-        usuario: req.auth?.nomeUsuario || req.body.UsuarioNome || 'Admin',
+        usuario: usuarioAdmin,
         tipoAcao: 'ALTERACAO_ADM',
         descricao: `Deu baixa / finalizou o Lote #${idLote}.`
       });
@@ -1697,6 +1841,477 @@ router.patch('/reabrir-lote', requireAdmin, async (req: Request, res: Response) 
   } catch (err: any) {
     console.error('[ENTREGAS reabrir-lote]', err?.message);
     res.status(500).json({ sucesso: false, mensagem: 'Erro ao reabrir lote.' });
+  }
+});
+
+// ==========================================
+// Helpers de Validação de Lote, Ownership e Coordenadas
+// ==========================================
+function isLoteConcluido(situacao?: string | null): boolean {
+  return String(situacao || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase() === 'concluido';
+}
+
+function parseCoordOpcional(val: any, min: number, max: number): number | null {
+  if (val === null || val === undefined) return null;
+  const s = String(val).trim().replace(',', '.');
+  if (!s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') return null;
+  const n = Number(s);
+  if (isNaN(n) || n < min || n > max) return null;
+  return n;
+}
+
+async function validarLoteEAcesso(pool: sql.ConnectionPool, req: Request, idLote: number) {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const loteRes = await pool.request()
+    .input('idEmpresa', sql.Int, idEmpresa)
+    .input('idLote', sql.Int, idLote)
+    .query(`
+      SELECT TOP 1 IDLote, CodigoMotorista, ISNULL(Situacao, 'Em Aberto') AS Situacao
+      FROM startapp_magicroute..Lotes
+      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+    `);
+
+  if (loteRes.recordset.length === 0) {
+    return { errorStatus: 404, errorMsg: 'Lote não encontrado para esta empresa.' };
+  }
+
+  const lote = loteRes.recordset[0];
+  const isMotoristaSessao =
+    req.auth?.tipoPessoaAtivo === 'Motorista' ||
+    String(req.auth?.tipoPessoa || '').toUpperCase() === 'M';
+
+  if (isMotoristaSessao && Number(lote.CodigoMotorista) !== Number(req.auth?.codigo)) {
+    return { errorStatus: 403, errorMsg: 'Você não tem permissão para acessar este lote.' };
+  }
+
+  return { lote, isMotoristaSessao };
+}
+
+/**
+ * POST /api/entregas/iniciar-retorno-base
+ * Registra início do deslocamento de retorno à base (Motorista ou Admin)
+ */
+router.post('/iniciar-retorno-base', async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+  const nomeBase = String(req.body.NomeBase || '').trim().slice(0, 150);
+
+  if (!idEmpresa || !idLote || isNaN(idLote)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+  }
+
+  try {
+    const pool = await getPool();
+    const check = await validarLoteEAcesso(pool, req, idLote);
+    if (check.errorStatus) {
+      return res.status(check.errorStatus).json({ sucesso: false, mensagem: check.errorMsg });
+    }
+
+    if (isLoteConcluido(check.lote?.Situacao)) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Este lote já foi concluído.' });
+    }
+
+    const usuario = req.auth?.nomeUsuario || `Motorista #${req.auth?.codigo || ''}`;
+    const descricao = nomeBase
+      ? `Iniciou o retorno à base (${nomeBase}) do Lote #${idLote}.`
+      : `Iniciou o retorno à base do Lote #${idLote}.`;
+
+    await registrarLogInterno({
+      idEmpresa,
+      idLote,
+      usuario,
+      tipoAcao: 'RETORNO_BASE',
+      descricao,
+    });
+
+    return res.json({ sucesso: true, iniciadoEm: new Date().toISOString() });
+  } catch (err: any) {
+    console.error('[ENTREGAS iniciar-retorno-base]', err?.message);
+    return res.status(500).json({ sucesso: false, mensagem: 'Erro ao registrar retorno à base.' });
+  }
+});
+
+/**
+ * POST /api/entregas/motorista-finalizar-rota
+ * Finaliza a rota após chegada à base (Motorista ou Admin)
+ */
+router.post('/motorista-finalizar-rota', async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+  const lat = parseCoordOpcional(req.body.Latitude, -90, 90);
+  const lng = parseCoordOpcional(req.body.Longitude, -180, 180);
+
+  if (!idEmpresa || !idLote || isNaN(idLote)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+  }
+
+  try {
+    const pool = await getPool();
+    const check = await validarLoteEAcesso(pool, req, idLote);
+    if (check.errorStatus) {
+      return res.status(check.errorStatus).json({ sucesso: false, mensagem: check.errorMsg });
+    }
+
+    // Contar separadamente Entregues, NaoEntregues (status finais de insucesso) e Pendentes bloqueantes
+    const resumoRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .query(`
+        SELECT
+          SUM(CASE
+            WHEN UPPER(LTRIM(RTRIM(ISNULL(StatusEntrega, '')))) IN (
+              'ENTREGUE', 'CONCLUIDO', 'CONCLUÍDO', 'FINALIZADA', 'FINALIZADO', 'ENTREGA REALIZADA', 'REALIZADA', 'REALIZADO'
+            ) THEN 1 ELSE 0
+          END) AS Entregues,
+          SUM(CASE
+            WHEN UPPER(LTRIM(RTRIM(ISNULL(StatusEntrega, '')))) IN (
+              'NAO ENTREGUE', N'NÃO ENTREGUE', 'NAO REALIZADA', N'NÃO REALIZADA',
+              'NAO REALIZADO', N'NÃO REALIZADO', 'INSUCESSO',
+              'DEVOLVIDA', 'DEVOLVIDO', 'RECUSADA', 'RECUSADO'
+            ) THEN 1 ELSE 0
+          END) AS NaoEntregues,
+          SUM(CASE
+            WHEN UPPER(LTRIM(RTRIM(ISNULL(StatusEntrega, '')))) NOT IN (
+              'ENTREGUE', 'CONCLUIDO', 'CONCLUÍDO', 'FINALIZADA', 'FINALIZADO', 'ENTREGA REALIZADA', 'REALIZADA', 'REALIZADO',
+              'NAO ENTREGUE', N'NÃO ENTREGUE', 'NAO REALIZADA', N'NÃO REALIZADA',
+              'NAO REALIZADO', N'NÃO REALIZADO', 'INSUCESSO',
+              'DEVOLVIDA', 'DEVOLVIDO', 'RECUSADA', 'RECUSADO'
+            ) THEN 1 ELSE 0
+          END) AS Pendentes
+        FROM startapp_magicroute..LotesEntregas
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
+
+    const entregues = Number(resumoRes.recordset[0]?.Entregues || 0);
+    const naoEntregues = Number(resumoRes.recordset[0]?.NaoEntregues || 0);
+    const pendentes = Number(resumoRes.recordset[0]?.Pendentes || 0);
+
+    // Idempotente se já estiver concluído
+    if (isLoteConcluido(check.lote?.Situacao)) {
+      return res.json({
+        sucesso: true,
+        mensagem: 'Rota já estava finalizada.',
+        entregues,
+        naoEntregues,
+      });
+    }
+
+    if (pendentes > 0) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: `Ainda existem ${pendentes} entrega(s) pendente(s) neste lote. Conclua ou registre insucesso em todas antes de finalizar a rota.`,
+      });
+    }
+
+    const usuario = req.auth?.nomeUsuario || `Motorista #${req.auth?.codigo || ''}`;
+
+    // Fechar qualquer pausa aberta automaticamente
+    try {
+      const closedPausas = await pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('idLote', sql.Int, idLote)
+        .query(`
+          UPDATE startapp_magicroute..LotesPausas
+          SET DataHoraFim = GETDATE(),
+              DuracaoMinutos = DATEDIFF(MINUTE, DataHoraInicio, GETDATE())
+          OUTPUT INSERTED.*
+          WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND DataHoraFim IS NULL
+        `);
+
+      for (const p of closedPausas.recordset || []) {
+        await registrarLogInterno({
+          idEmpresa,
+          idLote,
+          usuario,
+          tipoAcao: 'PAUSA_FIM',
+          descricao: `Encerrou pausa (${p.Motivo}) automaticamente ao finalizar a rota — duração: ${p.DuracaoMinutos ?? 0} min.`,
+        });
+      }
+    } catch (pausaErr: any) {
+      console.error('[motorista-finalizar-rota] Erro ao fechar pausas abertas:', pausaErr?.message);
+    }
+
+    // Concluir lote
+    await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .query(`
+        UPDATE startapp_magicroute..Lotes
+        SET Situacao = 'Concluido'
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
+
+    // Gravar ponto GPS final 'RETORNO' se coordenadas válidas
+    if (lat !== null && lng !== null && !(lat === 0 && lng === 0)) {
+      try {
+        await pool.request()
+          .input('idEmpresa', sql.Int, idEmpresa)
+          .input('idLote', sql.Int, idLote)
+          .input('numeroPedido', sql.VarChar(100), 'RETORNO')
+          .input('latitude', sql.Float, lat)
+          .input('longitude', sql.Float, lng)
+          .input('accuracy', sql.Float, 0)
+          .query(`
+            BEGIN TRANSACTION;
+            INSERT INTO startapp_magicroute..caminhos_gps (ID, IDEmpresa, IDLote, NumeroPedido, Latitude, Longitude, Accuracy)
+            SELECT ISNULL(MAX(ID), 0) + 1, @idEmpresa, @idLote, @numeroPedido, @latitude, @longitude, @accuracy
+            FROM startapp_magicroute..caminhos_gps WITH (UPDLOCK, HOLDLOCK);
+            COMMIT TRANSACTION;
+          `);
+      } catch (gpsErr: any) {
+        console.error('[motorista-finalizar-rota] Aviso ao gravar ponto GPS final RETORNO:', gpsErr?.message);
+      }
+    }
+
+    const resumoLog = naoEntregues > 0
+      ? `${entregues} entregue(s) e ${naoEntregues} não entregue(s)`
+      : `${entregues} entregue(s)`;
+
+    await registrarLogInterno({
+      idEmpresa,
+      idLote,
+      usuario,
+      tipoAcao: 'ROTA_FINALIZADA',
+      descricao: `Chegou na base e finalizou a rota do Lote #${idLote} (${resumoLog}).`,
+    });
+
+    return res.json({
+      sucesso: true,
+      mensagem: 'Rota finalizada com sucesso!',
+      entregues,
+      naoEntregues,
+    });
+  } catch (err: any) {
+    console.error('[ENTREGAS motorista-finalizar-rota]', err?.message);
+    return res.status(500).json({ sucesso: false, mensagem: 'Erro ao finalizar rota.' });
+  }
+});
+
+// ==========================================
+// PAUSAS NA ROTA (LotesPausas)
+// ==========================================
+
+/**
+ * GET /api/entregas/pausas/:idLote
+ * Lista todas as pausas de um lote (ordenadas por DataHoraInicio ASC, ID ASC)
+ */
+router.get('/pausas/:idLote', async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.params.idLote);
+
+  if (!idEmpresa || !idLote || isNaN(idLote)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+  }
+
+  try {
+    const pool = await getPool();
+    const check = await validarLoteEAcesso(pool, req, idLote);
+    if (check.errorStatus) {
+      return res.status(check.errorStatus).json({ sucesso: false, mensagem: check.errorMsg });
+    }
+
+    const result = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .query(`
+        SELECT
+          ID,
+          IDEmpresa,
+          IDLote,
+          CodigoMotorista,
+          NomeMotorista,
+          Motivo,
+          Descricao,
+          CONVERT(varchar(33), DataHoraInicio, 126) AS DataHoraInicioISO,
+          DataHoraInicio,
+          CONVERT(varchar(33), DataHoraFim, 126) AS DataHoraFimISO,
+          DataHoraFim,
+          CASE
+            WHEN DataHoraFim IS NULL THEN DATEDIFF(MINUTE, DataHoraInicio, GETDATE())
+            ELSE ISNULL(DuracaoMinutos, DATEDIFF(MINUTE, DataHoraInicio, DataHoraFim))
+          END AS DuracaoMinutos,
+          CASE
+            WHEN DataHoraFim IS NULL THEN DATEDIFF(SECOND, DataHoraInicio, GETDATE())
+            ELSE DATEDIFF(SECOND, DataHoraInicio, DataHoraFim)
+          END AS DuracaoSegundosAtual,
+          Latitude,
+          Longitude
+        FROM startapp_magicroute..LotesPausas
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+        ORDER BY DataHoraInicio ASC, ID ASC
+      `);
+
+    return res.json(result.recordset || []);
+  } catch (err: any) {
+    console.error('[ENTREGAS pausas GET]', err?.message);
+    return res.status(500).json({ sucesso: false, mensagem: 'Erro ao buscar pausas do lote.' });
+  }
+});
+
+/**
+ * POST /api/entregas/pausas/iniciar
+ * Inicia uma pausa na rota do lote
+ */
+router.post('/pausas/iniciar', async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+  const motivo = String(req.body.Motivo || '').trim();
+  const descricao = String(req.body.Descricao || '').trim();
+  const lat = parseCoordOpcional(req.body.Latitude, -90, 90);
+  const lng = parseCoordOpcional(req.body.Longitude, -180, 180);
+
+  if (!idEmpresa || !idLote || isNaN(idLote)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+  }
+  if (!motivo) {
+    return res.status(400).json({ sucesso: false, mensagem: 'Motivo da pausa é obrigatório.' });
+  }
+  if (motivo.length > 60) {
+    return res.status(400).json({ sucesso: false, mensagem: 'Motivo da pausa deve ter no máximo 60 caracteres.' });
+  }
+  if (motivo.toLowerCase() === 'outro' && !descricao) {
+    return res.status(400).json({ sucesso: false, mensagem: 'Informe a descrição quando o motivo for "Outro".' });
+  }
+  if (descricao.length > 500) {
+    return res.status(400).json({ sucesso: false, mensagem: 'Descrição da pausa deve ter no máximo 500 caracteres.' });
+  }
+
+  try {
+    const pool = await getPool();
+    const check = await validarLoteEAcesso(pool, req, idLote);
+    if (check.errorStatus) {
+      return res.status(check.errorStatus).json({ sucesso: false, mensagem: check.errorMsg });
+    }
+
+    if (isLoteConcluido(check.lote?.Situacao)) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Não é possível iniciar pausa em um lote já concluído.' });
+    }
+
+    const abertaRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .query(`
+        SELECT TOP 1 ID
+        FROM startapp_magicroute..LotesPausas
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND DataHoraFim IS NULL
+      `);
+
+    if (abertaRes.recordset.length > 0) {
+      return res.status(409).json({ sucesso: false, mensagem: 'Já existe uma pausa em andamento neste lote.' });
+    }
+
+    const codMotorista = check.isMotoristaSessao
+      ? Number(req.auth?.codigo || 0)
+      : Number(check.lote?.CodigoMotorista || req.auth?.codigo || 0);
+    const nomeMotorista = String(req.auth?.nomeUsuario || `Motorista #${codMotorista}`).trim().slice(0, 150);
+
+    const insertRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .input('codMot', sql.Int, codMotorista)
+      .input('nomeMot', sql.NVarChar(150), nomeMotorista)
+      .input('motivo', sql.NVarChar(60), motivo)
+      .input('descricao', sql.NVarChar(500), descricao || null)
+      .input('lat', sql.Float, lat !== null && lng !== null && !(lat === 0 && lng === 0) ? lat : null)
+      .input('lng', sql.Float, lat !== null && lng !== null && !(lat === 0 && lng === 0) ? lng : null)
+      .query(`
+        INSERT INTO startapp_magicroute..LotesPausas (
+          IDEmpresa, IDLote, CodigoMotorista, NomeMotorista, Motivo, Descricao, DataHoraInicio, Latitude, Longitude
+        )
+        OUTPUT
+          INSERTED.*,
+          CONVERT(varchar(33), INSERTED.DataHoraInicio, 126) AS DataHoraInicioISO,
+          0 AS DuracaoSegundosAtual
+        VALUES (
+          @idEmpresa, @idLote, @codMot, @nomeMot, @motivo, @descricao, GETDATE(), @lat, @lng
+        )
+      `);
+
+    const pausa = insertRes.recordset[0];
+
+    await registrarLogInterno({
+      idEmpresa,
+      idLote,
+      usuario: nomeMotorista,
+      tipoAcao: 'PAUSA_INICIO',
+      descricao: descricao
+        ? `Iniciou pausa na rota (${motivo}): ${descricao}`
+        : `Iniciou pausa na rota (${motivo}).`,
+    });
+
+    return res.status(201).json({ sucesso: true, pausa });
+  } catch (err: any) {
+    console.error('[ENTREGAS pausas/iniciar]', err?.message);
+    return res.status(500).json({ sucesso: false, mensagem: 'Erro ao iniciar pausa.' });
+  }
+});
+
+/**
+ * POST /api/entregas/pausas/finalizar
+ * Finaliza a pausa aberta no lote
+ */
+router.post('/pausas/finalizar', async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+  const idPausaRaw = req.body.IDPausa !== undefined && req.body.IDPausa !== null && req.body.IDPausa !== ''
+    ? Number(req.body.IDPausa)
+    : null;
+
+  if (!idEmpresa || !idLote || isNaN(idLote)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+  }
+
+  try {
+    const pool = await getPool();
+    const check = await validarLoteEAcesso(pool, req, idLote);
+    if (check.errorStatus) {
+      return res.status(check.errorStatus).json({ sucesso: false, mensagem: check.errorMsg });
+    }
+
+    const rFin = pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote);
+
+    let extraFilter = '';
+    if (idPausaRaw !== null && !isNaN(idPausaRaw) && idPausaRaw > 0) {
+      rFin.input('idPausa', sql.Int, idPausaRaw);
+      extraFilter = ' AND ID = @idPausa';
+    }
+
+    const updRes = await rFin.query(`
+      UPDATE startapp_magicroute..LotesPausas
+      SET DataHoraFim = GETDATE(),
+          DuracaoMinutos = DATEDIFF(MINUTE, DataHoraInicio, GETDATE())
+      OUTPUT
+        INSERTED.*,
+        CONVERT(varchar(33), INSERTED.DataHoraInicio, 126) AS DataHoraInicioISO,
+        CONVERT(varchar(33), INSERTED.DataHoraFim, 126) AS DataHoraFimISO
+      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND DataHoraFim IS NULL${extraFilter}
+    `);
+
+    if (updRes.recordset.length === 0) {
+      return res.status(404).json({ sucesso: false, mensagem: 'Nenhuma pausa ativa encontrada para este lote.' });
+    }
+
+    const pausa = updRes.recordset[0];
+    const usuario = req.auth?.nomeUsuario || `Motorista #${req.auth?.codigo || ''}`;
+
+    await registrarLogInterno({
+      idEmpresa,
+      idLote,
+      usuario,
+      tipoAcao: 'PAUSA_FIM',
+      descricao: `Retomou a rota após pausa (${pausa.Motivo}) — duração: ${pausa.DuracaoMinutos ?? 0} min.`,
+    });
+
+    return res.status(200).json({ sucesso: true, pausa });
+  } catch (err: any) {
+    console.error('[ENTREGAS pausas/finalizar]', err?.message);
+    return res.status(500).json({ sucesso: false, mensagem: 'Erro ao finalizar pausa.' });
   }
 });
 

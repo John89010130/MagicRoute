@@ -2,12 +2,12 @@ import { useState, useEffect, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { buscarEntregasPorLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote } from '../services/api';
-import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, GripVertical } from 'lucide-react';
+import { buscarEntregasPorLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote, iniciarRetornoBase, motoristaFinalizarRota, buscarPausasLote, iniciarPausaLote, finalizarPausaLote } from '../services/api';
+import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, Pause, Play, Home, Clock, ArrowRight, Flag } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { adicionarGpsLog, ativarModoPiP, setEntregaAtivaPiP, abrirNavegacaoNativaComPiP } from '../hooks/useGpsTracker';
 import { imprimirRomaneioLote } from '../utils/imprimirRomaneio';
-import { isStatusEntregue, isStatusNaoEntregue, isStatusEmTransporte, parseNumeroBR } from '../utils/statusEntrega';
+import { isStatusEntregue, isStatusNaoEntregue, isStatusEmTransporte, isStatusTratada, isLoteConcluido, parseNumeroBR } from '../utils/statusEntrega';
 
 export default function Entregas() {
   const { user } = useAuth();
@@ -69,7 +69,239 @@ export default function Entregas() {
 
   // Estado de entrega ativa para widget flutuante e modo PiP nativo
   const [entregaEmTransporte, setEntregaEmTransporte] = useState<any>(null);
+  const [widgetDismissed, setWidgetDismissed] = useState<boolean>(false);
+  const widgetDismissedRef = useRef<boolean>(false);
+  const [finalizandoKey, setFinalizandoKey] = useState<string | null>(null);
+  const [iniciandoKey, setIniciandoKey] = useState<string | null>(null);
   const [isInPip, setIsInPip] = useState<boolean>(false);
+  const fetchVersionRef = useRef<number>(0);
+
+  // Modal "Deseja iniciar a próxima entrega?" (suporta entregas "Não Entregue" com Retentar ou Retornar à Base)
+  const [proximaEntregaModal, setProximaEntregaModal] = useState<{
+    concluida: any;
+    proxima: any;
+    restantes: number;
+    somenteNaoEntregues?: boolean;
+    qtdNaoEntregues?: number;
+  } | null>(null);
+
+  // Retorno à Base (2 Momentos)
+  const [retornandoBase, setRetornandoBase] = useState<boolean>(false);
+  const [finalizandoRota, setFinalizandoRota] = useState<boolean>(false);
+  const [showRotaFinalizadaModal, setShowRotaFinalizadaModal] = useState<boolean>(false);
+  const [resumoRotaFinalizada, setResumoRotaFinalizada] = useState<{ entregues: number; naoEntregues: number } | null>(null);
+
+  // Pausas da Rota (Motorista + Admin)
+  const [pausas, setPausas] = useState<any[]>([]);
+  const [showPausaModal, setShowPausaModal] = useState<boolean>(false);
+  const [pausaMotivo, setPausaMotivo] = useState<string>('Abastecimento');
+  const [pausaDescricao, setPausaDescricao] = useState<string>('');
+  const [pausaLoading, setPausaLoading] = useState<boolean>(false);
+  const [pausaElapsedSec, setPausaElapsedSec] = useState<number>(0);
+  const pausaAnchorMsRef = useRef<number | null>(null);
+
+  const MOTIVOS_PAUSA = ['Abastecimento', 'Alimentação', 'Descanso', 'Manutenção', 'Outro'];
+
+  const getEntregaKey = (ent: any, fallbackIdx?: number): string => {
+    if (!ent) return String(fallbackIdx ?? '');
+    const ped = String(ent.NumeroPedido || ent.NUMEROPEDIDO || '').trim();
+    const nf = String(ent.NrNotaFiscal || ent.NRNOTAFISCAL || ent.NRDOCUMENTO || '').trim();
+    const seqOrig = ent.SequenciaOriginal ?? ent.SEQUENCIAORIGINAL ?? '';
+    if (ped && seqOrig !== '' && seqOrig !== null && seqOrig !== undefined) return `${ped}::${seqOrig}`;
+    if (ped && nf) return `${ped}::${nf}`;
+    if (ped) return ped;
+    if (nf) return nf;
+    if (seqOrig !== '' && seqOrig !== null && seqOrig !== undefined) return `seq::${seqOrig}`;
+    return `idx::${fallbackIdx ?? 0}`;
+  };
+
+  const buildEntregaChave = (entrega: any): string => {
+    const emp = entrega?.IDEmpresa || user?.idEmpresa || '';
+    const identificador = entrega?.NumeroPedido || entrega?.NrNotaFiscal || entrega?.NRDOCUMENTO || '';
+    return `${emp}${idLote}${identificador}`;
+  };
+
+  const aplicarFilaOfflineNaLista = (lista: any[]): any[] => {
+    try {
+      const saved = localStorage.getItem('magicroute_offline_events');
+      if (!saved) return lista;
+      const fila: any[] = JSON.parse(saved);
+      if (!Array.isArray(fila) || fila.length === 0) return lista;
+
+      return lista.map((ent) => {
+        const emp = ent?.IDEmpresa || user?.idEmpresa || '';
+        const ped = String(ent?.NumeroPedido || '').trim();
+        const nf = String(ent?.NrNotaFiscal || ent?.NRDOCUMENTO || '').trim();
+        const chavePed = ped ? `${emp}${idLote}${ped}` : '';
+        const chaveNf = nf ? `${emp}${idLote}${nf}` : '';
+        const eventosItem = fila.filter(
+          (ev) => ev?.chave && (ev.chave === chavePed || ev.chave === chaveNf)
+        );
+        if (eventosItem.length === 0) return ent;
+
+        let novoStatus = ent.StatusEntrega || ent.SITUACAOENTREGA || 'Pendente';
+        for (const ev of eventosItem) {
+          if (ev.tipoEvento === 'FimEntrega') novoStatus = 'Entregue';
+          else if (ev.tipoEvento === 'InicioEntrega' && !isStatusEntregue(novoStatus)) novoStatus = 'Em Transporte';
+          else if (ev.tipoEvento === 'LimpaInicioFinalEntrega') novoStatus = 'Pendente';
+        }
+        return { ...ent, StatusEntrega: novoStatus, SITUACAOENTREGA: novoStatus };
+      });
+    } catch {
+      return lista;
+    }
+  };
+
+  const isSameEntrega = (a: any, b: any): boolean => {
+    if (!a || !b) return false;
+    const pedA = String(a.NumeroPedido || a.NUMEROPEDIDO || '').trim();
+    const pedB = String(b.NumeroPedido || b.NUMEROPEDIDO || '').trim();
+    const nfA = String(a.NrNotaFiscal || a.NRNOTAFISCAL || a.NRDOCUMENTO || '').trim();
+    const nfB = String(b.NrNotaFiscal || b.NRNOTAFISCAL || b.NRDOCUMENTO || '').trim();
+    const seqA = a.SequenciaOriginal ?? a.SEQUENCIAORIGINAL;
+    const seqB = b.SequenciaOriginal ?? b.SEQUENCIAORIGINAL;
+    if (pedA && pedB) {
+      if (pedA !== pedB) return false;
+      if (seqA !== undefined && seqA !== null && seqB !== undefined && seqB !== null && String(seqA) !== '' && String(seqB) !== '') {
+        return String(seqA) === String(seqB);
+      }
+      if (nfA && nfB) return nfA === nfB;
+      return true;
+    }
+    if (nfA && nfB) return nfA === nfB;
+    if (seqA !== undefined && seqA !== null && seqB !== undefined && seqB !== null) {
+      return String(seqA) === String(seqB);
+    }
+    return false;
+  };
+
+  const getDestinoBase = () => {
+    const primeira = entregasRef.current[0] || entregas[0] || {};
+    const nome =
+      primeira.NomeLocalChegadaBase ||
+      primeira.LocalChegada ||
+      primeira.LocalSaida ||
+      'Depósito / Base';
+    const partesEnd = [
+      primeira.EnderecoLocalChegadaBase || primeira.EnderecoLocalChegada || primeira.EnderecoLocalSaida || '',
+      primeira.BairroLocalChegadaBase || '',
+      [primeira.CidadeLocalChegadaBase || '', primeira.UFLocalChegadaBase || ''].filter(Boolean).join('/'),
+    ].filter(Boolean);
+    const endereco = partesEnd.join(' - ') || nome;
+    const latRaw =
+      primeira.LatitudeLocalChegadaBase ??
+      primeira.LatitudeLocalChegada ??
+      primeira.LatitudeLocalSaida ??
+      primeira.LatitudeChegada ??
+      primeira.LatitudeSaida ??
+      '';
+    const lngRaw =
+      primeira.LongitudeLocalChegadaBase ??
+      primeira.LongitudeLocalChegada ??
+      primeira.LongitudeLocalSaida ??
+      primeira.LongitudeChegada ??
+      primeira.LongitudeSaida ??
+      '';
+    const lat = latRaw !== null && latRaw !== undefined && String(latRaw) !== '0' ? String(latRaw) : '';
+    const lng = lngRaw !== null && lngRaw !== undefined && String(lngRaw) !== '0' ? String(lngRaw) : '';
+    return {
+      nome,
+      endereco,
+      lat,
+      lng,
+      horaRetornoPrevista: primeira.HoraRetornoPrevista || '',
+    };
+  };
+
+  const capturarCoordsRapidas = (timeoutMs: number = 2500): Promise<{ latitude: number; longitude: number } | null> => {
+    return new Promise((resolve) => {
+      if (!navigator.geolocation) {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      }, timeoutMs);
+
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude });
+          }
+        },
+        () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        },
+        { enableHighAccuracy: false, timeout: timeoutMs, maximumAge: 60000 }
+      );
+    });
+  };
+
+  const formatarHoraISO = (isoStr?: string | null, fallbackDate?: any): string => {
+    const raw = String(isoStr || fallbackDate || '').trim();
+    if (!raw) return '--:--';
+    const m = raw.match(/T(\d{2}:\d{2})/);
+    if (m) return m[1];
+    try {
+      const d = new Date(raw);
+      if (!isNaN(d.getTime())) {
+        return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      }
+    } catch {}
+    return '--:--';
+  };
+
+  const formatarDataISO = (isoStr?: string | null, fallbackDate?: any): string => {
+    const raw = String(isoStr || fallbackDate || '').trim();
+    if (!raw) return '—';
+    const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+    try {
+      const d = new Date(raw);
+      if (!isNaN(d.getTime())) return d.toLocaleDateString('pt-BR');
+    } catch {}
+    return '—';
+  };
+
+  const formatarCronometro = (totalSeconds: number): string => {
+    const sec = Math.max(0, Math.floor(totalSeconds));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    if (h > 0) return `${pad(h)}:${pad(m)}:${pad(s)}`;
+    return `${pad(m)}:${pad(s)}`;
+  };
+
+  const formatarDuracaoMin = (min?: number | null): string => {
+    const m = Math.max(0, Number(min || 0));
+    if (m < 60) return `${m} min`;
+    const h = Math.floor(m / 60);
+    const rem = m % 60;
+    return rem > 0 ? `${h}h ${rem}min` : `${h}h`;
+  };
+
+  const pausaAtiva = pausas.find((p: any) => !p.DataHoraFim) || null;
+  const pausaAtivaRef = useRef<any>(null);
+  useEffect(() => {
+    pausaAtivaRef.current = pausaAtiva;
+  }, [pausaAtiva]);
+  const totalMinutosPausa = pausas.reduce((acc: number, p: any) => {
+    if (!p.DataHoraFim) {
+      return acc + Math.max(0, Math.floor(pausaElapsedSec / 60));
+    }
+    return acc + Math.max(0, Number(p.DuracaoMinutos || 0));
+  }, 0);
   const [offlineEventsCount, setOfflineEventsCount] = useState<number>(() => {
     try {
       const saved = localStorage.getItem('magicroute_offline_events');
@@ -534,16 +766,39 @@ export default function Entregas() {
     );
   };
 
-  const fetchLoteLogs = async () => {
+  const fetchLoteLogs = async (silent: boolean = false) => {
     if (!user || !idLote) return;
-    setLoadingLogs(true);
+    if (!silent) setLoadingLogs(true);
     try {
       const data = await buscarLogs(user.idEmpresa, Number(idLote));
       setLoteLogs(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error('Erro ao buscar logs do lote:', err);
     } finally {
-      setLoadingLogs(false);
+      if (!silent) setLoadingLogs(false);
+    }
+  };
+
+  const fetchPausas = async () => {
+    if (!user || !idLote) return;
+    try {
+      const data = await buscarPausasLote(idLote);
+      const list = Array.isArray(data) ? data : [];
+      setPausas(list);
+      const ativa = list.find((p: any) => !p.DataHoraFim) || null;
+      if (ativa) {
+        const segs =
+          ativa.DuracaoSegundosAtual !== undefined && ativa.DuracaoSegundosAtual !== null
+            ? Math.max(0, Number(ativa.DuracaoSegundosAtual))
+            : Math.max(0, Number(ativa.DuracaoMinutos || 0) * 60);
+        pausaAnchorMsRef.current = Date.now() - segs * 1000;
+        setPausaElapsedSec(segs);
+      } else {
+        pausaAnchorMsRef.current = null;
+        setPausaElapsedSec(0);
+      }
+    } catch (err) {
+      console.error('Erro ao buscar pausas do lote:', err);
     }
   };
 
@@ -955,21 +1210,53 @@ export default function Entregas() {
       setLoading(false);
       return;
     }
+    const reqVersion = ++fetchVersionRef.current;
     if (!silent) setLoading(true);
     try {
-      const isAdm = user.tipoPessoaAtivo === 'Administrador';
-      const result = await buscarEntregasPorLote(user.idEmpresa, isAdm ? '' : user.codigo, idLote);
-      
-      const sorted = (result || []).sort((a: any, b: any) => {
+      const isAdmFetch = user.tipoPessoaAtivo === 'Administrador';
+      const result = await buscarEntregasPorLote(user.idEmpresa, isAdmFetch ? '' : user.codigo, idLote);
+
+      // Ignora resposta obsoleta caso já tenha ocorrido mutação otimista ou requisição mais recente
+      if (reqVersion !== fetchVersionRef.current) return;
+
+      const rawSorted = (result || []).sort((a: any, b: any) => {
         const seqA = Number(a.SequenciaRoteirizada ?? a.SequenciaOriginal ?? 999);
         const seqB = Number(b.SequenciaRoteirizada ?? b.SequenciaOriginal ?? 999);
         return seqA - seqB;
       });
+      const sorted = aplicarFilaOfflineNaLista(rawSorted);
 
       entregasRef.current = sorted;
       setEntregas(sorted);
-      
+
+      // Re-hidratar widget flutuante de entrega em transporte automaticamente (respeitando widgetDismissedRef)
+      const emTransp = sorted.find((e: any) => isStatusEmTransporte(e.StatusEntrega || e.SITUACAOENTREGA)) || null;
+      if (emTransp) {
+        if (!widgetDismissedRef.current) {
+          setEntregaEmTransporte(emTransp);
+        }
+      } else {
+        setEntregaEmTransporte(null);
+      }
+
       if (sorted && sorted.length > 0) {
+        const situacaoAtual = String(sorted[0].SituacaoLote || 'Em Aberto');
+        const todasTratadasLista = sorted.every((e: any) => isStatusTratada(e.StatusEntrega || e.SITUACAOENTREGA));
+        if (isLoteConcluido(situacaoAtual) || !todasTratadasLista) {
+          setRetornandoBase(false);
+          if (isLoteConcluido(situacaoAtual)) {
+            try {
+              const savedRet = localStorage.getItem('magicroute_retorno_base');
+              if (savedRet) {
+                const parsed = JSON.parse(savedRet);
+                if (String(parsed?.idLote) === String(idLote)) {
+                  localStorage.removeItem('magicroute_retorno_base');
+                }
+              }
+            } catch {}
+          }
+        }
+
         const horaBanco = sorted[0].HoraSaidaPrevista || '';
         setFormHoraSaida(horaBanco.substring(0, 5));
         
@@ -991,7 +1278,7 @@ export default function Entregas() {
       }
     } catch (err) {
       console.error('Erro ao buscar entregas:', err);
-      if (!silent) {
+      if (!silent && reqVersion === fetchVersionRef.current) {
         entregasRef.current = [];
         setEntregas([]);
       }
@@ -1004,24 +1291,110 @@ export default function Entregas() {
     fetchEntregas();
     if (idLote && user) {
       fetchLoteLogs();
+      fetchPausas();
     }
 
-    const handleFocus = () => {
-      console.log('[Entregas] App ganhou foco/visibilidade. Atualizando entregas e logs...');
-      fetchEntregas();
-      if (idLote && user) {
-        fetchLoteLogs();
-      }
+    // Restaurar estado de Retorno à Base persistido (localStorage + gps_tracking_active)
+    if (idLote) {
+      try {
+        let ativo = false;
+        const savedRet = localStorage.getItem('magicroute_retorno_base');
+        if (savedRet) {
+          const parsed = JSON.parse(savedRet);
+          if (String(parsed?.idLote) === String(idLote)) ativo = true;
+        }
+        const savedGps = localStorage.getItem('gps_tracking_active');
+        if (savedGps) {
+          const parsedGps = JSON.parse(savedGps);
+          if (String(parsedGps?.idLote) === String(idLote) && String(parsedGps?.numeroPedido) === 'RETORNO') {
+            ativo = true;
+          }
+        }
+        setRetornandoBase(ativo);
+      } catch {}
+    }
+
+    let refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleVisibleRefresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
+      refreshDebounceTimer = setTimeout(() => {
+        if (document.visibilityState !== 'visible') return;
+        fetchEntregas(true);
+        if (idLote && user) {
+          fetchPausas();
+          fetchLoteLogs(true);
+        }
+      }, 300);
     };
 
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleFocus);
+    window.addEventListener('focus', scheduleVisibleRefresh);
+    document.addEventListener('visibilitychange', scheduleVisibleRefresh);
 
     return () => {
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleFocus);
+      if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
+      window.removeEventListener('focus', scheduleVisibleRefresh);
+      document.removeEventListener('visibilitychange', scheduleVisibleRefresh);
     };
-  }, [idLote, user, activeTab]);
+  }, [idLote, user]);
+
+  // Sincronizar retorno à base também a partir do histórico de logs do lote
+  useEffect(() => {
+    if (!idLote || loteLogs.length === 0) return;
+    const sitAtual = entregas.length > 0 ? (entregas[0].SituacaoLote || 'Em Aberto') : 'Em Aberto';
+    const todasTratadasAtual =
+      entregas.length > 0 && entregas.every((e: any) => isStatusTratada(e.StatusEntrega || e.SITUACAOENTREGA));
+    if (isLoteConcluido(sitAtual) || !todasTratadasAtual) {
+      setRetornandoBase(false);
+      return;
+    }
+    // Só restaura retorno à base se o evento mais recente entre os marcos da rota for RETORNO_BASE
+    const marcoMaisRecente = loteLogs.find((l: any) =>
+      ['RETORNO_BASE', 'ROTA_FINALIZADA', 'INICIO_ENTREGA'].includes(String(l.TipoAcao || ''))
+    );
+    if (marcoMaisRecente?.TipoAcao === 'RETORNO_BASE') {
+      setRetornandoBase(true);
+    }
+  }, [loteLogs, entregas, idLote]);
+
+  // Cronômetro ao vivo enquanto houver pausa ativa
+  useEffect(() => {
+    if (!pausaAtiva) {
+      setPausaElapsedSec(0);
+      return;
+    }
+    if (pausaAnchorMsRef.current === null) {
+      const segs =
+        pausaAtiva.DuracaoSegundosAtual !== undefined && pausaAtiva.DuracaoSegundosAtual !== null
+          ? Math.max(0, Number(pausaAtiva.DuracaoSegundosAtual))
+          : Math.max(0, Number(pausaAtiva.DuracaoMinutos || 0) * 60);
+      pausaAnchorMsRef.current = Date.now() - segs * 1000;
+    }
+    const updateTick = () => {
+      if (pausaAnchorMsRef.current !== null) {
+        setPausaElapsedSec(Math.max(0, Math.floor((Date.now() - pausaAnchorMsRef.current) / 1000)));
+      }
+    };
+    updateTick();
+    const timer = setInterval(updateTick, 1000);
+    return () => clearInterval(timer);
+  }, [pausaAtiva?.ID]);
+
+  // Polling silencioso de 15s na visão Admin quando aba visível e lote não concluído
+  useEffect(() => {
+    const isAdminUser = user?.tipoPessoaAtivo === 'Administrador';
+    const sitAtual = entregas.length > 0 ? (entregas[0].SituacaoLote || 'Em Aberto') : 'Em Aberto';
+    if (!isAdminUser || !idLote || isLoteConcluido(sitAtual)) return;
+
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchEntregas(true);
+        fetchPausas();
+        fetchLoteLogs(true);
+      }
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [user, idLote, entregas.length > 0 ? entregas[0]?.SituacaoLote : '']);
 
   useEffect(() => {
     const fetchConfig = async () => {
@@ -1241,13 +1614,219 @@ export default function Entregas() {
     }
   };
 
+  // Helpers de Pausas na Rota
+  const encerrarPausaSilenciosa = async () => {
+    if (!idLote || !pausaAtivaRef.current) return;
+    try {
+      await finalizarPausaLote(idLote, pausaAtivaRef.current.ID);
+      try { localStorage.removeItem('gps_tracking_paused_context'); } catch {}
+      await fetchPausas();
+    } catch (err) {
+      console.error('Aviso: falha ao encerrar pausa ativa automaticamente:', err);
+    }
+  };
+
+  const handleConfirmarPausa = async () => {
+    if (!user || !idLote || pausaLoading) return;
+    const motivoLimpo = pausaMotivo.trim();
+    const descLimpa = pausaDescricao.trim();
+    if (!motivoLimpo) {
+      alert('Selecione o motivo da pausa.');
+      return;
+    }
+    if (motivoLimpo.toLowerCase() === 'outro' && !descLimpa) {
+      alert('Informe uma breve descrição para o motivo "Outro".');
+      return;
+    }
+
+    setPausaLoading(true);
+    try {
+      const coords = await capturarCoordsRapidas(2000);
+      await iniciarPausaLote(idLote, motivoLimpo, descLimpa, coords);
+
+      // Pausar GPS salvando o contexto ativo para retomar automaticamente depois
+      try {
+        const savedGps = localStorage.getItem('gps_tracking_active');
+        if (savedGps) {
+          localStorage.setItem('gps_tracking_paused_context', savedGps);
+        } else if (entregaEmTransporte) {
+          localStorage.setItem('gps_tracking_paused_context', JSON.stringify({
+            idEmpresa: String(entregaEmTransporte.IDEmpresa || user.idEmpresa),
+            idLote: String(idLote),
+            numeroPedido: String(entregaEmTransporte.NumeroPedido),
+            nomeCliente: String(entregaEmTransporte.NomeCliente || entregaEmTransporte.NOMECLIENTE || ''),
+          }));
+        } else if (retornandoBase) {
+          const base = getDestinoBase();
+          localStorage.setItem('gps_tracking_paused_context', JSON.stringify({
+            idEmpresa: String(user.idEmpresa),
+            idLote: String(idLote),
+            numeroPedido: 'RETORNO',
+            nomeCliente: base.nome,
+          }));
+        }
+      } catch {}
+
+      window.dispatchEvent(new CustomEvent('parar-gps'));
+
+      setShowPausaModal(false);
+      setPausaDescricao('');
+      await fetchPausas();
+      fetchLoteLogs(true);
+    } catch (err: any) {
+      alert('Não foi possível iniciar a pausa: ' + (err?.message || 'Erro de conexão'));
+    } finally {
+      setPausaLoading(false);
+    }
+  };
+
+  const handleRetomarPausa = async () => {
+    if (!user || !idLote || pausaLoading) return;
+    setPausaLoading(true);
+    try {
+      await finalizarPausaLote(idLote, pausaAtivaRef.current?.ID);
+
+      // Reativar GPS automaticamente se havia entrega em transporte ou retorno à base ativo
+      let contextoGps: any = null;
+      try {
+        const rawCtx = localStorage.getItem('gps_tracking_paused_context');
+        localStorage.removeItem('gps_tracking_paused_context');
+        if (rawCtx) {
+          const parsed = JSON.parse(rawCtx);
+          if (String(parsed?.idLote) === String(idLote) && parsed?.numeroPedido) {
+            contextoGps = parsed;
+          }
+        }
+      } catch {}
+
+      if (!contextoGps) {
+        if (entregaEmTransporte) {
+          contextoGps = {
+            idEmpresa: String(entregaEmTransporte.IDEmpresa || user.idEmpresa),
+            idLote: String(idLote),
+            numeroPedido: String(entregaEmTransporte.NumeroPedido),
+            nomeCliente: String(entregaEmTransporte.NomeCliente || entregaEmTransporte.NOMECLIENTE || ''),
+          };
+        } else if (retornandoBase) {
+          const base = getDestinoBase();
+          contextoGps = {
+            idEmpresa: String(user.idEmpresa),
+            idLote: String(idLote),
+            numeroPedido: 'RETORNO',
+            nomeCliente: base.nome,
+          };
+        }
+      }
+
+      if (contextoGps) {
+        window.dispatchEvent(new CustomEvent('iniciar-gps', {
+          detail: {
+            idEmpresa: String(contextoGps.idEmpresa || user.idEmpresa),
+            idLote: String(idLote),
+            numeroPedido: String(contextoGps.numeroPedido),
+            nomeCliente: String(contextoGps.nomeCliente || ''),
+          }
+        }));
+      }
+
+      await fetchPausas();
+      fetchLoteLogs(true);
+    } catch (err: any) {
+      alert('Não foi possível retomar a rota: ' + (err?.message || 'Erro de conexão'));
+    } finally {
+      setPausaLoading(false);
+    }
+  };
+
+  const abrirModalRetornoBase = (formal?: boolean) => {
+    if (!user) return;
+    const base = getDestinoBase();
+    const todasTratadasLista =
+      entregasRef.current.length > 0 &&
+      entregasRef.current.every((e: any) => isStatusTratada(e.StatusEntrega || e.SITUACAOENTREGA));
+    const isFormal = formal !== undefined ? formal : todasTratadasLista;
+
+    let audio: HTMLAudioElement | null = null;
+    if (isFormal) {
+      try {
+        if ('audioSession' in navigator) {
+          try { (navigator as any).audioSession.type = 'playback'; } catch (e) {}
+        }
+        audio = new Audio('data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU2LjM2LjEwMAAAAAAAAAAAAAAA//OEAAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAAEAAABIADAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV6urq6urq6urq6urq6urq6urq6urq6urq6v////////////////////////////////8AAAAATGF2YzU2LjQxAAAAAAAAAAAAAAAAJAAAAAAAAAAAASDs90hvAAAAAAAAAAAAAAAAAAAA//MUZAAAAAGkAAAAAAAAA0gAAAAATEFN//MUZAMAAAGkAAAAAAAAA0gAAAAARTMu//MUZAYAAAGkAAAAAAAAA0gAAAAAOTku//MUZAkAAAGkAAAAAAAAA0gAAAAANVVV');
+        audio.loop = true;
+        audio.play().then(() => {
+          (window as any)._gpsSilentAudio = audio;
+        }).catch(() => {});
+      } catch {}
+    }
+
+    setNavModalEntrega({
+      NumeroPedido: 'RETORNO',
+      NomeCliente: base.nome,
+      EnderecoEntrega: base.endereco,
+      LatitudeEntrega: base.lat,
+      LongitudeEntrega: base.lng,
+      IDEmpresa: user.idEmpresa,
+      somenteNavegacao: !isFormal,
+    });
+    setNavModalAudio(audio);
+    setShowNavModal(true);
+  };
+
+  const handleFinalizarRotaNaBase = async () => {
+    if (!user || !idLote || finalizandoRota) return;
+    setFinalizandoRota(true);
+    try {
+      const coords = await capturarCoordsRapidas(2500);
+      const res = await motoristaFinalizarRota(idLote, coords);
+
+      const entreguesCalc =
+        res?.entregues !== undefined && res?.entregues !== null
+          ? Number(res.entregues)
+          : entregasRef.current.filter((e: any) => isStatusEntregue(e.StatusEntrega || e.SITUACAOENTREGA)).length;
+      const naoEntreguesCalc =
+        res?.naoEntregues !== undefined && res?.naoEntregues !== null
+          ? Number(res.naoEntregues)
+          : entregasRef.current.filter((e: any) => isStatusNaoEntregue(e.StatusEntrega || e.SITUACAOENTREGA)).length;
+      setResumoRotaFinalizada({ entregues: entreguesCalc, naoEntregues: naoEntreguesCalc });
+
+      window.dispatchEvent(new CustomEvent('parar-gps'));
+      if ('mediaSession' in navigator) {
+        navigator.mediaSession.metadata = null;
+      }
+      if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.controller.postMessage({ type: 'CLOSE_TRANSPORT_NOTIFICATION' });
+      }
+      try {
+        localStorage.removeItem('magicroute_retorno_base');
+        localStorage.removeItem('gps_tracking_paused_context');
+        localStorage.removeItem('lote_recem_finalizado');
+      } catch {}
+
+      setRetornandoBase(false);
+      setEntregaEmTransporte(null);
+      setShowCelebration(false);
+      setShowRotaFinalizadaModal(true);
+
+      await Promise.all([
+        fetchEntregas(true),
+        fetchPausas(),
+        fetchLoteLogs(true),
+      ]);
+    } catch (err: any) {
+      alert('Não foi possível finalizar a rota na base: ' + (err?.message || 'Verifique sua conexão e tente novamente.'));
+    } finally {
+      setFinalizandoRota(false);
+    }
+  };
+
   // Inicia GPS e dispara evento de entrega, depois abre o app escolhido
   const prosseguirNavegacao = (entrega: any, audio: HTMLAudioElement | null, app: 'waze' | 'maps' | 'none') => {
     if (!user) return;
     const isRetornoDeposito = String(entrega.NumeroPedido) === 'RETORNO';
 
-    if (isRetornoDeposito) {
-      // Retorno ao depósito: abre Waze/Maps diretamente sem gravar evento falso de entrega nem abrir widget de "Finalizar"
+    if (isRetornoDeposito && entrega.somenteNavegacao) {
+      // Ainda há entregas pendentes: apenas abre navegação sem ativar estado formal de retorno à base
       if (app !== 'none') {
         const lat = entrega.LatitudeEntrega || entrega.LATITUDE;
         const lng = entrega.LongitudeEntrega || entrega.LONGITUDE;
@@ -1257,18 +1836,68 @@ export default function Entregas() {
       return;
     }
 
+    // Se houver pausa ativa, encerra automaticamente ao voltar a dirigir
+    if (pausaAtivaRef.current) {
+      encerrarPausaSilenciosa();
+    }
+
+    widgetDismissedRef.current = false;
+    setWidgetDismissed(false);
+
+    if (isRetornoDeposito) {
+      adicionarGpsLog('Iniciando retorno à base...');
+      setRetornandoBase(true);
+      try {
+        localStorage.setItem('magicroute_retorno_base', JSON.stringify({
+          idLote: String(idLote),
+          iniciadoEm: new Date().toISOString(),
+        }));
+      } catch {}
+
+      iniciarRetornoBase(idLote, entrega.NomeCliente)
+        .then(() => fetchLoteLogs(true))
+        .catch((err) => console.warn('Aviso ao registrar log de retorno à base:', err));
+
+      // Disparar GPS com NumeroPedido = 'RETORNO'
+      window.dispatchEvent(new CustomEvent('iniciar-gps', {
+        detail: {
+          idEmpresa: String(entrega.IDEmpresa || user.idEmpresa),
+          idLote: String(idLote),
+          numeroPedido: 'RETORNO',
+          nomeCliente: String(entrega.NomeCliente || 'Retorno à Base'),
+          audioElement: audio,
+        }
+      }));
+
+      if (app !== 'none') {
+        const lat = entrega.LatitudeEntrega || entrega.LATITUDE;
+        const lng = entrega.LongitudeEntrega || entrega.LONGITUDE;
+        const enderecoStr = entrega.EnderecoEntrega || entrega.ENDERECO || '';
+        abrirNavegador(app, lat, lng, enderecoStr);
+      }
+      return;
+    }
+
+    // Se estava em retorno à base e iniciou/retentou uma entrega, limpa retorno à base
+    if (retornandoBase) {
+      setRetornandoBase(false);
+      try { localStorage.removeItem('magicroute_retorno_base'); } catch {}
+    }
+
     adicionarGpsLog('Iniciando processo de entrega...');
 
-    // Atualizar UI imediatamente
-    setEntregas(prev => prev.map(ent => {
-      if (String(ent.NumeroPedido) === String(entrega.NumeroPedido)) {
-        return { ...ent, StatusEntrega: 'Em Transporte', SITUACAOENTREGA: 'Em Transporte' };
-      }
-      return ent;
-    }));
+    // Atualizar UI imediatamente (entregasRef + state) e invalidar fetches antigos em voo
+    fetchVersionRef.current++;
+    const atualizadas = entregasRef.current.map(ent =>
+      isSameEntrega(ent, entrega)
+        ? { ...ent, StatusEntrega: 'Em Transporte', SITUACAOENTREGA: 'Em Transporte' }
+        : ent
+    );
+    entregasRef.current = atualizadas;
+    setEntregas(atualizadas);
 
     // Ativar widget flutuante
-    setEntregaEmTransporte(entrega);
+    setEntregaEmTransporte({ ...entrega, StatusEntrega: 'Em Transporte', SITUACAOENTREGA: 'Em Transporte' });
 
     // Enviar notificação para o Service Worker (para funcionar em segundo plano)
     if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
@@ -1286,14 +1915,14 @@ export default function Entregas() {
       detail: {
         idEmpresa: String(entrega.IDEmpresa || user.idEmpresa),
         idLote: String(idLote),
-        numeroPedido: String(entrega.NumeroPedido),
+        numeroPedido: String(entrega.NumeroPedido || entrega.NrNotaFiscal || entrega.NRDOCUMENTO || ''),
         nomeCliente: String(entrega.NomeCliente || entrega.NOMECLIENTE || ''),
         audioElement: audio
       }
     }));
 
     // Gravar evento (com fila offline se sem sinal) e abrir app de navegação
-    const chave = `${entrega.IDEmpresa || user.idEmpresa}${idLote}${entrega.NumeroPedido}`;
+    const chave = buildEntregaChave(entrega);
     gravarEvento(user.codigo, user.codigo, 'InicioEntrega', chave)
       .then(() => fetchEntregas(true))
       .catch((err) => {
@@ -1317,11 +1946,18 @@ export default function Entregas() {
 
   const handleIniciarEntrega = async (entrega: any) => {
     if (!user) return;
+    const keyIni = getEntregaKey(entrega);
+    setIniciandoKey(keyIni);
 
-    // Pedir permissão de notificações se necessário para mostrar no background
+    // Se houver pausa ativa, encerrar automaticamente ao iniciar uma entrega
+    if (pausaAtivaRef.current) {
+      encerrarPausaSilenciosa();
+    }
+
+    // Pedir permissão de notificações sem travar a abertura do modal
     if ('Notification' in window && Notification.permission === 'default') {
       try {
-        await Notification.requestPermission();
+        Notification.requestPermission().catch(() => {});
       } catch (e) {}
     }
 
@@ -1347,9 +1983,10 @@ export default function Entregas() {
       }).catch(() => {});
     } catch (e) {}
 
-    // Pedir permissão de localização
+    // Pedir permissão de localização (timeout curto de 2s para feedback imediato)
     if (!navigator.geolocation) {
       alert('Seu navegador não suporta geolocalização.');
+      setIniciandoKey(null);
       setNavModalEntrega(entrega);
       setNavModalAudio(audio);
       setShowNavModal(true);
@@ -1358,6 +1995,7 @@ export default function Entregas() {
 
     navigator.geolocation.getCurrentPosition(
       () => {
+        setIniciandoKey(null);
         setNavModalEntrega(entrega);
         setNavModalAudio(audio);
         setShowNavModal(true);
@@ -1370,11 +2008,12 @@ export default function Entregas() {
             "O rastreamento não funcionará até que você conceda permissão nas configurações do celular."
           );
         }
+        setIniciandoKey(null);
         setNavModalEntrega(entrega);
         setNavModalAudio(audio);
         setShowNavModal(true);
       },
-      { enableHighAccuracy: false, timeout: 6000, maximumAge: 30000 }
+      { enableHighAccuracy: false, timeout: 2000, maximumAge: 60000 }
     );
 
     void wazeUrl; void mapsUrl;
@@ -1387,7 +2026,7 @@ export default function Entregas() {
     const confirm = window.confirm("Deseja realmente cancelar o trajeto iniciado de entrega?");
     if (!confirm) return;
 
-    const chave = `${entrega.IDEmpresa || user.idEmpresa}${idLote}${entrega.NumeroPedido}`;
+    const chave = buildEntregaChave(entrega);
     try {
       await gravarEvento(user.codigo, user.codigo, 'LimpaInicioFinalEntrega', chave);
 
@@ -1396,12 +2035,14 @@ export default function Entregas() {
       if ('mediaSession' in navigator) {
         navigator.mediaSession.metadata = null;
       }
-      setEntregas(prev => prev.map(ent => {
-        if (String(ent.NumeroPedido) === String(entrega.NumeroPedido)) {
-          return { ...ent, StatusEntrega: 'Pendente', SITUACAOENTREGA: 'Pendente' };
-        }
-        return ent;
-      }));
+      fetchVersionRef.current++;
+      const atualizadas = entregasRef.current.map(ent =>
+        isSameEntrega(ent, entrega)
+          ? { ...ent, StatusEntrega: 'Pendente', SITUACAOENTREGA: 'Pendente' }
+          : ent
+      );
+      entregasRef.current = atualizadas;
+      setEntregas(atualizadas);
       setEntregaEmTransporte(null);
       if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
         navigator.serviceWorker.controller.postMessage({ type: 'CLOSE_TRANSPORT_NOTIFICATION' });
@@ -1415,27 +2056,98 @@ export default function Entregas() {
 
   const handleFinalizarEntrega = async (entrega: any) => {
     if (!user) return;
-    const chave = `${entrega.IDEmpresa || user.idEmpresa}${idLote}${entrega.NumeroPedido}`;
+    const keyEntrega = getEntregaKey(entrega);
+    if (finalizandoKey === keyEntrega) return;
+    setFinalizandoKey(keyEntrega);
+
+    const chave = buildEntregaChave(entrega);
+
+    // Encerrar pausa ativa automaticamente ao dar baixa em entrega
+    if (pausaAtivaRef.current) {
+      encerrarPausaSilenciosa();
+    }
+
+    const listaAnterior = entregasRef.current;
+    const idxAtual = listaAnterior.findIndex(e => isSameEntrega(e, entrega));
+    const listaAtualizada = listaAnterior.map(e =>
+      isSameEntrega(e, entrega)
+        ? { ...e, StatusEntrega: 'Entregue', SITUACAOENTREGA: 'Entregue' }
+        : e
+    );
+
+    const abrirProximoPasso = (listaPosBaixa: any[]) => {
+      const sitLote = listaPosBaixa[0]?.SituacaoLote || 'Em Aberto';
+      const pendentesNormais = listaPosBaixa.filter(
+        (e: any) => !isStatusTratada(e.StatusEntrega || e.SITUACAOENTREGA)
+      );
+      const naoEntreguesRestantes = listaPosBaixa.filter(
+        (e: any) => isStatusNaoEntregue(e.StatusEntrega || e.SITUACAOENTREGA)
+      );
+
+      if (pendentesNormais.length === 0) {
+        if (naoEntreguesRestantes.length === 0) {
+          if (!isLoteConcluido(sitLote)) {
+            setShowCelebration(true);
+          }
+          return;
+        }
+        // Restam apenas entregas "Não Entregue": oferecer "Retentar entrega" OU "Iniciar Retorno à Base"
+        const proxNaoEnt =
+          (idxAtual >= 0
+            ? listaPosBaixa.slice(idxAtual + 1).find((e: any) => isStatusNaoEntregue(e.StatusEntrega || e.SITUACAOENTREGA))
+            : null) || naoEntreguesRestantes[0];
+        if (proxNaoEnt && !isLoteConcluido(sitLote)) {
+          setProximaEntregaModal({
+            concluida: entrega,
+            proxima: proxNaoEnt,
+            restantes: naoEntreguesRestantes.length,
+            somenteNaoEntregues: true,
+            qtdNaoEntregues: naoEntreguesRestantes.length,
+          });
+        }
+        return;
+      }
+
+      const isPendenteNormal = (e: any) => !isStatusTratada(e.StatusEntrega || e.SITUACAOENTREGA);
+
+      let proxima: any = null;
+      if (idxAtual >= 0) {
+        proxima = listaPosBaixa.slice(idxAtual + 1).find(isPendenteNormal) || null;
+      }
+      if (!proxima) {
+        proxima = listaPosBaixa.find(isPendenteNormal) || null;
+      }
+
+      if (proxima) {
+        setProximaEntregaModal({
+          concluida: entrega,
+          proxima,
+          restantes: pendentesNormais.length,
+          somenteNaoEntregues: false,
+          qtdNaoEntregues: naoEntreguesRestantes.length,
+        });
+      }
+    };
 
     try {
-      // Verificar se esta é a última entrega pendente ("Não Entregue" segue como pendente!)
-      const pendentes = entregas.filter(e => !isStatusEntregue(e.StatusEntrega || e.SITUACAOENTREGA));
-
       await gravarEvento(user.codigo, user.codigo, 'FimEntrega', chave);
 
-      // Só para o rastreamento GPS após o servidor confirmar a baixa
+      // Atualização otimista imediata antes do fetch silencioso + invalida fetches antigos
+      fetchVersionRef.current++;
+      entregasRef.current = listaAtualizada;
+      setEntregas(listaAtualizada);
+
+      // Parar GPS e limpar widget após confirmação
       window.dispatchEvent(new CustomEvent('parar-gps'));
       setEntregaEmTransporte(null);
       if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
         navigator.serviceWorker.controller.postMessage({ type: 'CLOSE_TRANSPORT_NOTIFICATION' });
       }
 
-      if (pendentes.length === 1 && String(pendentes[0].NumeroPedido) === String(entrega.NumeroPedido)) {
-        localStorage.setItem('lote_recem_finalizado', idLote);
-        setShowCelebration(true);
-      }
+      abrirProximoPasso(listaAtualizada);
 
       await fetchEntregas(true);
+      fetchLoteLogs(true);
     } catch (err) {
       console.error('Erro ao finalizar entrega (enfileirando offline):', err);
       enfileirarEventoOffline({
@@ -1446,22 +2158,31 @@ export default function Entregas() {
       });
       window.dispatchEvent(new CustomEvent('parar-gps'));
       setEntregaEmTransporte(null);
-      setEntregas(prev => prev.map(ent =>
-        String(ent.NumeroPedido) === String(entrega.NumeroPedido)
-          ? { ...ent, StatusEntrega: 'Entregue', SITUACAOENTREGA: 'Entregue' }
-          : ent
-      ));
+      fetchVersionRef.current++;
+      entregasRef.current = listaAtualizada;
+      setEntregas(listaAtualizada);
+      abrirProximoPasso(listaAtualizada);
       alert('Sem sinal de internet agora. A baixa foi salva na fila offline e será enviada automaticamente assim que a conexão voltar.');
+    } finally {
+      setFinalizandoKey(null);
     }
   };
 
   const handleReabrirEntrega = async (entrega: any) => {
     if (!user) return;
-    const chave = `${entrega.IDEmpresa || user.idEmpresa}${idLote}${entrega.NumeroPedido}`;
+    const chave = buildEntregaChave(entrega);
 
     try {
       await gravarEvento(user.codigo, user.codigo, 'LimpaInicioFinalEntrega', chave);
       window.dispatchEvent(new CustomEvent('parar-gps'));
+      fetchVersionRef.current++;
+      const atualizadas = entregasRef.current.map(ent =>
+        isSameEntrega(ent, entrega)
+          ? { ...ent, StatusEntrega: 'Pendente', SITUACAOENTREGA: 'Pendente' }
+          : ent
+      );
+      entregasRef.current = atualizadas;
+      setEntregas(atualizadas);
       await fetchEntregas(true);
     } catch (err) {
       console.error('Erro ao reabrir entrega:', err);
@@ -1475,6 +2196,8 @@ export default function Entregas() {
     try {
       await finalizarLote(user.idEmpresa, idLote, user.nomeUsuario);
       fetchEntregas();
+      fetchPausas();
+      fetchLoteLogs(true);
     } catch (err: any) {
       alert('Erro ao finalizar lote: ' + err.message);
     }
@@ -2086,14 +2809,36 @@ export default function Entregas() {
   const renderRomaneio = () => null;
 
   if (isInPip) {
-    const cliPip = entregaEmTransporte?.NomeCliente || entregaEmTransporte?.NOMECLIENTE || (idLote ? `Lote #${idLote}` : 'Em Rota');
-    const pedPip = entregaEmTransporte?.NumeroPedido ? `Pedido #${entregaEmTransporte.NumeroPedido}` : 'Rastreamento ativo';
+    const isRetornoPip = retornandoBase && !entregaEmTransporte;
+    const basePip = getDestinoBase();
+    const bgPip = pausaAtiva
+      ? 'linear-gradient(135deg, #b45309 0%, #f59e0b 100%)'
+      : isRetornoPip
+        ? 'linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%)'
+        : 'linear-gradient(135deg, #4c1d95 0%, #7c22e8 100%)';
+    const badgeLabelPip = pausaAtiva
+      ? `EM PAUSA • ${formatarCronometro(pausaElapsedSec)}`
+      : isRetornoPip
+        ? 'RETORNANDO À BASE'
+        : 'GPS ATIVO';
+    const dotColorPip = pausaAtiva ? '#fef08a' : isRetornoPip ? '#93c5fd' : '#4ade80';
+    const cliPip = pausaAtiva
+      ? pausaAtiva.Motivo
+      : isRetornoPip
+        ? basePip.nome
+        : entregaEmTransporte?.NomeCliente || entregaEmTransporte?.NOMECLIENTE || (idLote ? `Lote #${idLote}` : 'Em Rota');
+    const pedPip = pausaAtiva
+      ? (idLote ? `Lote #${idLote}` : 'Rota pausada')
+      : isRetornoPip
+        ? `Retorno • Lote #${idLote}`
+        : entregaEmTransporte?.NumeroPedido ? `Pedido #${entregaEmTransporte.NumeroPedido}` : 'Rastreamento ativo';
+
     return (
       <div style={{
         position: 'fixed',
         inset: 0,
         zIndex: 999999,
-        background: 'linear-gradient(135deg, #4c1d95 0%, #7c22e8 100%)',
+        background: bgPip,
         color: '#ffffff',
         display: 'flex',
         flexDirection: 'column',
@@ -2108,8 +2853,8 @@ export default function Entregas() {
           display: 'inline-flex',
           alignItems: 'center',
           gap: '6px',
-          background: 'rgba(34, 197, 94, 0.2)',
-          border: '1px solid rgba(74, 222, 128, 0.6)',
+          background: 'rgba(255, 255, 255, 0.16)',
+          border: '1px solid rgba(255, 255, 255, 0.4)',
           borderRadius: '999px',
           padding: '2px 9px',
           fontSize: '10px',
@@ -2117,8 +2862,8 @@ export default function Entregas() {
           letterSpacing: '0.4px',
           marginBottom: '6px',
         }}>
-          <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#4ade80', display: 'inline-block' }} />
-          GPS ATIVO
+          <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: dotColorPip, display: 'inline-block' }} />
+          {badgeLabelPip}
         </div>
         <div style={{
           fontSize: '12px',
@@ -2175,6 +2920,15 @@ export default function Entregas() {
                   <p style={{ fontSize: '0.85rem', color: '#2a9d8f', fontWeight: 700, margin: '4px 0 0 0' }}>
                     Início Previsto: {entregas[0].HoraSaidaPrevista} • Fim Estimado: {formatarHoraFimComData(entregas[0].HoraSaidaPrevista, entregas[0].HoraRetornoPrevista || entregas[entregas.length - 1].HoraEntregaPrevista, formDataLote)} {getTempoTotalTrânsito() && `• Em Trânsito: ${getTempoTotalTrânsito()}`}
                   </p>
+                )}
+                {pausas.length > 0 && (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginTop: '6px', background: '#fef3c7', border: '1px solid #fcd34d', color: '#92400e', padding: '3px 10px', borderRadius: '999px', fontSize: '0.78rem', fontWeight: 700 }}>
+                    <Pause size={12} />
+                    <span>
+                      {pausas.length} pausa(s) registrada(s) • Total: {formatarDuracaoMin(totalMinutosPausa)}
+                      {pausaAtiva ? ` • EM PAUSA AGORA (${pausaAtiva.Motivo})` : ''}
+                    </span>
+                  </div>
                 )}
               </div>
             </div>
@@ -2275,7 +3029,7 @@ export default function Entregas() {
               <Plus size={16} /> Adicionar Entrega
             </button>
 
-            {loteSituacao === 'Concluido' ? (
+            {isLoteConcluido(loteSituacao) ? (
               <button 
                 onClick={handleReabrirLote}
                 style={{ background: '#ffc107', color: '#212529', border: 'none', borderRadius: '8px', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: 600, fontSize: '0.85rem' }}
@@ -2292,6 +3046,54 @@ export default function Entregas() {
             )}
           </div>
         </div>
+
+        {/* Banner amarelo no topo quando motorista está em pausa agora */}
+        {pausaAtiva && !isLoteConcluido(loteSituacao) && (
+          <div style={{
+            background: 'linear-gradient(135deg, #fef3c7 0%, #fde68a 100%)',
+            border: '1.5px solid #f59e0b',
+            borderRadius: '12px',
+            padding: '14px 18px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '12px',
+            color: '#78350f',
+            boxShadow: '0 4px 12px rgba(245, 158, 11, 0.14)',
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#f59e0b', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                <Pause size={18} />
+              </div>
+              <div>
+                <div style={{ fontWeight: 800, fontSize: '0.92rem' }}>
+                  Motorista em pausa agora — {pausaAtiva.Motivo}
+                  {pausaAtiva.NomeMotorista ? ` (${pausaAtiva.NomeMotorista})` : ''}
+                </div>
+                <div style={{ fontSize: '0.8rem', opacity: 0.9, marginTop: '2px' }}>
+                  Iniciada às {formatarHoraISO(pausaAtiva.DataHoraInicioISO, pausaAtiva.DataHoraInicio)}
+                  {pausaAtiva.Descricao ? ` • ${pausaAtiva.Descricao}` : ''}
+                </div>
+              </div>
+            </div>
+            <div style={{
+              background: '#ffffff',
+              border: '1px solid #f59e0b',
+              borderRadius: '999px',
+              padding: '6px 14px',
+              fontSize: '0.85rem',
+              fontWeight: 800,
+              color: '#92400e',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+            }}>
+              <Clock size={14} />
+              há {formatarCronometro(pausaElapsedSec)}
+            </div>
+          </div>
+        )}
 
         {/* Abas */}
         <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid #eaeaea', marginBottom: '16px' }}>
@@ -2370,27 +3172,33 @@ export default function Entregas() {
                 {loteLogs.map((log, index) => {
                   let badgeBg = '#f1f3f5';
                   let badgeColor = '#495057';
-                  if (log.TipoAcao === 'ENTREGUE') { badgeBg = '#e6fcf5'; badgeColor = '#0ca678'; }
-                  else if (log.TipoAcao === 'INICIO_ENTREGA') { badgeBg = '#e3fafc'; badgeColor = '#0b7285'; }
-                  else if (log.TipoAcao === 'REORDENACAO_ROTA') { badgeBg = '#f3f0ff'; badgeColor = '#7048e8'; }
-                  else if (log.TipoAcao === 'ALTERACAO_ADM') { badgeBg = '#fff9db'; badgeColor = '#f08c00'; }
+                  let badgeLabel = log.TipoAcao || 'EVENTO';
+                  if (log.TipoAcao === 'ENTREGUE') { badgeBg = '#e6fcf5'; badgeColor = '#0ca678'; badgeLabel = 'Entregue'; }
+                  else if (log.TipoAcao === 'INICIO_ENTREGA') { badgeBg = '#e3fafc'; badgeColor = '#0b7285'; badgeLabel = 'Início Entrega'; }
+                  else if (log.TipoAcao === 'REORDENACAO_ROTA') { badgeBg = '#f3f0ff'; badgeColor = '#7048e8'; badgeLabel = 'Reordenação'; }
+                  else if (log.TipoAcao === 'ALTERACAO_ADM') { badgeBg = '#fff9db'; badgeColor = '#f08c00'; badgeLabel = 'Alteração Adm'; }
+                  else if (log.TipoAcao === 'PAUSA_INICIO') { badgeBg = '#fef3c7'; badgeColor = '#b45309'; badgeLabel = 'Início de Pausa'; }
+                  else if (log.TipoAcao === 'PAUSA_FIM') { badgeBg = '#d1fae5'; badgeColor = '#047857'; badgeLabel = 'Fim de Pausa'; }
+                  else if (log.TipoAcao === 'RETORNO_BASE') { badgeBg = '#dbeafe'; badgeColor = '#1d4ed8'; badgeLabel = 'Retorno à Base'; }
+                  else if (log.TipoAcao === 'ROTA_FINALIZADA') { badgeBg = '#dcfce7'; badgeColor = '#15803d'; badgeLabel = 'Rota Finalizada'; }
 
                   return (
-                    <div key={index} style={{ display: 'flex', gap: '16px', alignItems: 'flex-start', position: 'relative', zIndex: 2 }}>
+                    <div key={log.IDLog || index} style={{ display: 'flex', gap: '16px', alignItems: 'flex-start', position: 'relative', zIndex: 2 }}>
                       {/* Círculo do Timeline */}
                       <div style={{
                         width: '36px',
                         height: '36px',
                         borderRadius: '50%',
-                        background: '#ffffff',
-                        border: '2px solid #8c2cf5',
+                        background: badgeBg,
+                        border: `2px solid ${badgeColor}`,
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        color: '#8c2cf5',
+                        color: badgeColor,
                         fontWeight: 'bold',
                         fontSize: '0.75rem',
-                        boxShadow: '0 2px 4px rgba(0,0,0,0.05)'
+                        boxShadow: '0 2px 4px rgba(0,0,0,0.05)',
+                        flexShrink: 0,
                       }}>
                         {loteLogs.length - index}
                       </div>
@@ -2405,6 +3213,16 @@ export default function Entregas() {
                         border: '1px solid #f1f3f5'
                       }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '6px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <span style={{ background: badgeBg, color: badgeColor, fontSize: '0.72rem', fontWeight: 700, padding: '2px 8px', borderRadius: '999px' }}>
+                              {badgeLabel}
+                            </span>
+                            {log.Usuario && (
+                              <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#334155' }}>
+                                {log.Usuario}
+                              </span>
+                            )}
+                          </div>
                           <span style={{ fontSize: '0.78rem', color: '#868e96' }}>
                             {new Date(log.DataCriacao).toLocaleString('pt-BR')}
                           </span>
@@ -2477,7 +3295,7 @@ export default function Entregas() {
 
                       return (
                         <tr 
-                          key={idx} 
+                          key={getEntregaKey(ent, idx)} 
                           draggable={!isEntregue}
                           onDragStart={(e) => handleDragStart(e, idx)}
                           onDragOver={(e) => handleDragOver(e, idx)}
@@ -2594,6 +3412,110 @@ export default function Entregas() {
                         </tr>
                       );
                     })}
+                    {pausas.map((p: any) => {
+                      const emAndamento = !p.DataHoraFim;
+                      const horaIni = formatarHoraISO(p.DataHoraInicioISO, p.DataHoraInicio);
+                      const horaFim = emAndamento ? 'Em andamento' : formatarHoraISO(p.DataHoraFimISO, p.DataHoraFim);
+                      const durTexto = emAndamento
+                        ? formatarCronometro(pausaElapsedSec)
+                        : formatarDuracaoMin(p.DuracaoMinutos);
+                      const temCoords =
+                        p.Latitude !== null &&
+                        p.Latitude !== undefined &&
+                        p.Longitude !== null &&
+                        p.Longitude !== undefined &&
+                        Number(p.Latitude) !== 0 &&
+                        Number(p.Longitude) !== 0;
+
+                      return (
+                        <tr
+                          key={`pausa-row-${p.ID}`}
+                          style={{
+                            background: emAndamento ? '#fef3c7' : '#fffbeb',
+                            borderBottom: '1px solid #fde68a',
+                          }}
+                        >
+                          <td style={{ padding: '12px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#92400e' }}>
+                            <span style={{
+                              background: '#f59e0b',
+                              color: '#ffffff',
+                              borderRadius: '50%',
+                              width: '24px',
+                              height: '24px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}>
+                              <Pause size={12} />
+                            </span>
+                          </td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.8rem', fontWeight: 800, color: '#92400e' }}>PAUSA</td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.82rem', color: '#b45309' }}>—</td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#78350f' }}>
+                            {p.Motivo}
+                            {p.NomeMotorista ? (
+                              <div style={{ fontSize: '0.72rem', fontWeight: 500, color: '#92400e' }}>{p.NomeMotorista}</div>
+                            ) : null}
+                          </td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.82rem', color: '#78350f' }}>
+                            {p.Descricao || 'Pausa registrada durante a rota'}
+                          </td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.82rem', color: '#b45309' }}>—</td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.82rem', color: '#b45309' }}>—</td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.82rem', color: '#78350f' }}>
+                            {formatarDataISO(p.DataHoraInicioISO, p.DataHoraInicio)}
+                          </td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.82rem', color: '#92400e', fontWeight: 600 }}>
+                            Início: {horaIni}
+                          </td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.82rem', color: '#92400e', fontWeight: 700 }}>
+                            {durTexto}
+                          </td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.82rem', color: emAndamento ? '#b45309' : '#78350f', fontWeight: 600 }}>
+                            {emAndamento ? 'Em andamento' : `Fim: ${horaFim}`}
+                          </td>
+                          <td style={{ padding: '12px 8px' }}>
+                            <span style={{
+                              background: emAndamento ? '#f59e0b' : '#fde68a',
+                              color: emAndamento ? '#ffffff' : '#92400e',
+                              fontSize: '0.73rem',
+                              fontWeight: 700,
+                              padding: '4px 10px',
+                              borderRadius: '20px',
+                              whiteSpace: 'nowrap',
+                            }}>
+                              {emAndamento ? 'Em Pausa' : 'Pausa Concluída'}
+                            </span>
+                          </td>
+                          <td style={{ padding: '12px 8px', textAlign: 'center' }}>
+                            {temCoords ? (
+                              <a
+                                href={`https://www.google.com/maps?q=${p.Latitude},${p.Longitude}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                style={{
+                                  background: '#ffffff',
+                                  border: '1px solid #f59e0b',
+                                  color: '#92400e',
+                                  padding: '5px 10px',
+                                  borderRadius: '6px',
+                                  fontSize: '0.73rem',
+                                  fontWeight: 700,
+                                  textDecoration: 'none',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                }}
+                              >
+                                <MapPin size={12} /> Mapa
+                              </a>
+                            ) : (
+                              <span style={{ color: '#b45309', fontSize: '0.8rem' }}>—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                     {entregas.length > 0 && entregas[0].HoraRetornoPrevista && (
                       <tr style={{ background: '#f8f9fa', borderBottom: '1px solid #eaeaea' }}>
                         <td colSpan={9} style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#495057', textAlign: 'right' }}>
@@ -2651,9 +3573,25 @@ export default function Entregas() {
     );
   }
 
+  const loteConcluido = isLoteConcluido(loteSituacao);
+  const hasRoteirizar = isAdm || permiteRoteirizar;
+  const hasWidget = Boolean((entregaEmTransporte || retornandoBase) && !widgetDismissed && !loteConcluido);
+  const todasTratadas = entregas.length > 0 && entregas.every((e: any) => isStatusTratada(e.StatusEntrega || e.SITUACAOENTREGA));
+  const destinoBase = getDestinoBase();
+  const listPaddingBottom = hasRoteirizar && hasWidget
+    ? 'calc(230px + env(safe-area-inset-bottom, 0px))'
+    : (hasRoteirizar || hasWidget)
+      ? 'calc(168px + env(safe-area-inset-bottom, 0px))'
+      : 'calc(104px + env(safe-area-inset-bottom, 0px))';
+  const fabBottom = hasRoteirizar && hasWidget
+    ? 'calc(164px + env(safe-area-inset-bottom, 0px))'
+    : (hasRoteirizar || hasWidget)
+      ? 'calc(92px + env(safe-area-inset-bottom, 0px))'
+      : 'calc(20px + env(safe-area-inset-bottom, 0px))';
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', position: 'relative' }}>
-      {/* Header Roxo com botão voltar e badge do Lote (Imagem 3) */}
+      {/* Header Roxo com botão voltar e badge do Lote */}
       <div style={{
         background: '#8c2cf5',
         padding: 'calc(24px + env(safe-area-inset-top, 0px)) 16px 24px 16px',
@@ -2720,8 +3658,171 @@ export default function Entregas() {
         </div>
       )}
 
+      {/* Banner Amarelo Sticky: Em Pausa */}
+      {pausaAtiva && !loteConcluido && (
+        <div style={{
+          position: 'sticky',
+          top: 0,
+          zIndex: 20,
+          background: 'linear-gradient(135deg, #fef3c7 0%, #fde68a 100%)',
+          borderBottom: '1.5px solid #f59e0b',
+          color: '#78350f',
+          padding: '10px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '10px',
+          boxShadow: '0 4px 12px rgba(245, 158, 11, 0.18)',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+            <div style={{
+              width: '32px',
+              height: '32px',
+              borderRadius: '10px',
+              background: '#f59e0b',
+              color: '#ffffff',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}>
+              <Pause size={16} />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: '0.8rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                <span>EM PAUSA • {pausaAtiva.Motivo}</span>
+                <span style={{
+                  background: '#ffffff',
+                  color: '#92400e',
+                  border: '1px solid #f59e0b',
+                  borderRadius: '999px',
+                  padding: '1px 8px',
+                  fontSize: '0.72rem',
+                  fontFamily: 'monospace',
+                }}>
+                  {formatarCronometro(pausaElapsedSec)}
+                </span>
+              </div>
+              {pausaAtiva.Descricao && (
+                <div style={{ fontSize: '0.72rem', color: '#92400e', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: '2px' }}>
+                  {pausaAtiva.Descricao}
+                </div>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={pausaLoading}
+            onClick={handleRetomarPausa}
+            style={{
+              background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+              color: '#ffffff',
+              border: 'none',
+              borderRadius: '10px',
+              padding: '8px 12px',
+              fontSize: '0.76rem',
+              fontWeight: 800,
+              cursor: pausaLoading ? 'not-allowed' : 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px',
+              flexShrink: 0,
+              boxShadow: '0 2px 8px rgba(16, 185, 129, 0.3)',
+            }}
+          >
+            <Play size={14} />
+            {pausaLoading ? '...' : 'Retomar Rota'}
+          </button>
+        </div>
+      )}
+
+      {/* Banner Azul: Retornando à Base */}
+      {retornandoBase && !loteConcluido && (
+        <div style={{
+          background: 'linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)',
+          borderBottom: '1.5px solid #3b82f6',
+          padding: '12px 14px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '10px',
+          boxShadow: '0 4px 12px rgba(59, 130, 246, 0.14)',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div style={{
+              width: '34px',
+              height: '34px',
+              borderRadius: '10px',
+              background: '#2563eb',
+              color: '#ffffff',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}>
+              <Home size={18} />
+            </div>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: '0.74rem', fontWeight: 800, color: '#1d4ed8', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                Retornando à Base
+              </div>
+              <div style={{ fontSize: '0.84rem', fontWeight: 700, color: '#1e3a8a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {destinoBase.nome}
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              disabled={finalizandoRota}
+              onClick={handleFinalizarRotaNaBase}
+              style={{
+                flex: 1,
+                minWidth: '175px',
+                background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '10px',
+                padding: '10px 12px',
+                fontSize: '0.78rem',
+                fontWeight: 800,
+                cursor: finalizandoRota ? 'not-allowed' : 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '6px',
+                boxShadow: '0 3px 10px rgba(16, 185, 129, 0.3)',
+              }}
+            >
+              {finalizandoRota ? <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} /> : <Flag size={15} />}
+              {finalizandoRota ? 'Finalizando...' : 'Cheguei na Base — Finalizar Rota'}
+            </button>
+            <button
+              type="button"
+              onClick={() => abrirModalRetornoBase(true)}
+              style={{
+                background: '#ffffff',
+                color: '#1d4ed8',
+                border: '1.5px solid #93c5fd',
+                borderRadius: '10px',
+                padding: '10px 12px',
+                fontSize: '0.76rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '5px',
+              }}
+            >
+              <Navigation size={14} />
+              Abrir Waze/Maps
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Lista de Entregas */}
-      <div style={{ flex: 1, padding: '20px 16px', overflowY: 'auto', paddingBottom: entregaEmTransporte ? '170px' : '96px' }}>
+      <div style={{ flex: 1, padding: '20px 16px', overflowY: 'auto', paddingBottom: listPaddingBottom }}>
         {loading ? (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '200px', gap: '12px' }}>
             <div className="spinner" style={{ borderColor: '#eaeaea', borderTopColor: '#8c2cf5' }} />
@@ -2740,10 +3841,12 @@ export default function Entregas() {
               const isNaoEntregue = isStatusNaoEntregue(rawStatusMob);
               const isEntregue = isStatusEntregue(rawStatusMob);
               const isEmTransporte = isStatusEmTransporte(rawStatusMob);
+              const cardKey = getEntregaKey(entrega, index);
+              const isFinalizandoEste = finalizandoKey === cardKey;
 
               return (
                 <div
-                  key={index}
+                  key={cardKey}
                   draggable={!isEntregue && (isAdm || permiteRoteirizar)}
                   onDragStart={(e) => { if (isAdm || permiteRoteirizar) handleDragStart(e, index); }}
                   onDragOver={(e) => { if (isAdm || permiteRoteirizar) handleDragOver(e, index); }}
@@ -2792,12 +3895,12 @@ export default function Entregas() {
                       {entrega.NomeCliente || entrega.NOMECLIENTE || 'Cliente'}
                     </p>
                     
-                    {/* Linha 3: Endereço completo (Endereço, Bairro, Cidade/UF) sem emojis */}
+                    {/* Linha 3: Endereço completo (Endereço, Bairro, Cidade/UF) */}
                     <p style={{ fontSize: '0.8rem', color: '#334155', fontWeight: 600, margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
                       {entrega.EnderecoEntrega || entrega.ENDERECO || 'Não informado'}, {entrega.Bairro || entrega.BAIRRO || ''} - {entrega.Cidade || entrega.CIDADE || ''}/{entrega.UFEntrega || entrega.UF || ''}
                     </p>
                     
-                    {/* Linha 4: Data e Chegada sem emojis */}
+                    {/* Linha 4: Data e Chegada */}
                     <p style={{ fontSize: '0.76rem', color: '#64748b', margin: 0 }}>
                       {(() => {
                         const raw = entrega.DataEntrega || entrega.DATAENTREGA || '';
@@ -2818,27 +3921,29 @@ export default function Entregas() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#2a9d8f', fontWeight: 600, fontSize: '0.85rem' }}>
                           <CheckCircle2 size={16} /> Entrega Realizada
                         </div>
-                        <button
-                          onClick={() => handleReabrirEntrega(entrega)}
-                          style={{
-                            background: 'none',
-                            border: 'none',
-                            color: '#e63946',
-                            fontSize: '0.8rem',
-                            fontWeight: 700,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                            cursor: 'pointer',
-                            padding: '4px 8px',
-                            borderRadius: '6px',
-                            transition: 'all 0.15s ease',
-                          }}
-                          title="Reabrir Entrega"
-                        >
-                          <RotateCcw size={12} />
-                          Reabrir
-                        </button>
+                        {!loteConcluido && (
+                          <button
+                            onClick={() => handleReabrirEntrega(entrega)}
+                            style={{
+                              background: 'none',
+                              border: 'none',
+                              color: '#e63946',
+                              fontSize: '0.8rem',
+                              fontWeight: 700,
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              cursor: 'pointer',
+                              padding: '4px 8px',
+                              borderRadius: '6px',
+                              transition: 'all 0.15s ease',
+                            }}
+                            title="Reabrir Entrega"
+                          >
+                            <RotateCcw size={12} />
+                            Reabrir
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -2851,6 +3956,7 @@ export default function Entregas() {
                           /* Botão Vermelho Cancelar Início de Entrega */
                           <button 
                             onClick={() => handleCancelarInicio(entrega)}
+                            disabled={isFinalizandoEste}
                             style={{
                               background: '#e63946',
                               color: 'white',
@@ -2861,7 +3967,8 @@ export default function Entregas() {
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'center',
-                              cursor: 'pointer',
+                              cursor: isFinalizandoEste ? 'not-allowed' : 'pointer',
+                              opacity: isFinalizandoEste ? 0.6 : 1,
                               boxShadow: '0 2px 5px rgba(230, 57, 70, 0.2)'
                             }}
                             title="Cancelar início de entrega"
@@ -2869,9 +3976,10 @@ export default function Entregas() {
                             <XCircle size={16} />
                           </button>
                         ) : (
-                          /* Botão Azul Iniciar Transporte (GPS Waze) */
+                          /* Botão Roxo Iniciar Transporte (GPS Waze) */
                           <button 
                             onClick={() => handleIniciarEntrega(entrega)}
+                            disabled={isFinalizandoEste || iniciandoKey === cardKey}
                             style={{
                               background: 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
                               color: 'white',
@@ -2882,20 +3990,26 @@ export default function Entregas() {
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'center',
-                              cursor: 'pointer',
+                              cursor: (isFinalizandoEste || iniciandoKey === cardKey) ? 'wait' : 'pointer',
+                              opacity: isFinalizandoEste ? 0.6 : 1,
                               boxShadow: '0 2px 5px rgba(140, 44, 245, 0.25)'
                             }}
                             title="Iniciar transporte para esta entrega"
                           >
-                            <Navigation size={18} />
+                            {iniciandoKey === cardKey ? (
+                              <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
+                            ) : (
+                              <Navigation size={18} />
+                            )}
                           </button>
                         )}
 
-                        {/* Botão Verde Finalizar */}
+                        {/* Botão Verde Finalizar (com proteção anti-duplo-clique) */}
                         <button 
                           onClick={() => handleFinalizarEntrega(entrega)}
+                          disabled={isFinalizandoEste}
                           style={{
-                            background: '#2a9d8f',
+                            background: isFinalizandoEste ? '#94a3b8' : '#2a9d8f',
                             color: 'white',
                             border: 'none',
                             width: '36px',
@@ -2904,12 +4018,16 @@ export default function Entregas() {
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            cursor: 'pointer',
+                            cursor: isFinalizandoEste ? 'wait' : 'pointer',
                             boxShadow: '0 2px 5px rgba(42, 157, 143, 0.2)'
                           }}
                           title="Entrega Realizada"
                         >
-                          <Check size={18} />
+                          {isFinalizandoEste ? (
+                            <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
+                          ) : (
+                            <Check size={18} />
+                          )}
                         </button>
                       </>
                     ) : null}
@@ -2937,84 +4055,340 @@ export default function Entregas() {
                 </div>
               );
             })}
-            
-            {/* Card de Retorno ao Depósito com Botão de Navegação Waze/Maps */}
+
+            {/* Cards Amarelos de Pausas Registradas na Rota (após entregas e antes da base, sem afetar drag-and-drop) */}
+            {pausas.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' }}>
+                {pausas.map((p: any) => {
+                  const emAndamento = !p.DataHoraFim;
+                  const horaIni = formatarHoraISO(p.DataHoraInicioISO, p.DataHoraInicio);
+                  const horaFim = formatarHoraISO(p.DataHoraFimISO, p.DataHoraFim);
+                  const minAtivo = Math.max(0, Math.floor(pausaElapsedSec / 60));
+
+                  return (
+                    <div
+                      key={`pausa-card-${p.ID}`}
+                      style={{
+                        background: emAndamento ? '#fef3c7' : '#fffbeb',
+                        borderRadius: '14px',
+                        padding: '12px 14px',
+                        border: emAndamento ? '1.5px solid #f59e0b' : '1.5px solid #fcd34d',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '10px',
+                        boxShadow: '0 2px 8px rgba(245, 158, 11, 0.08)',
+                      }}
+                    >
+                      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span style={{
+                            background: '#f59e0b',
+                            color: '#ffffff',
+                            fontSize: '0.68rem',
+                            fontWeight: 800,
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                          }}>
+                            <Pause size={10} /> PAUSA
+                          </span>
+                          <span style={{ fontSize: '0.88rem', fontWeight: 800, color: '#78350f' }}>
+                            {p.Motivo}
+                          </span>
+                        </div>
+                        {p.Descricao && (
+                          <p style={{ margin: 0, fontSize: '0.78rem', color: '#92400e', lineHeight: 1.35 }}>
+                            {p.Descricao}
+                          </p>
+                        )}
+                        <div style={{ fontSize: '0.74rem', color: '#b45309', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <Clock size={12} />
+                          {emAndamento ? (
+                            <span>Iniciada às {horaIni} • Em pausa agora • há {minAtivo} min</span>
+                          ) : (
+                            <span>{horaIni} → {horaFim} • Duração: {formatarDuracaoMin(p.DuracaoMinutos)}</span>
+                          )}
+                        </div>
+                      </div>
+                      {emAndamento && !loteConcluido && (
+                        <button
+                          type="button"
+                          disabled={pausaLoading}
+                          onClick={handleRetomarPausa}
+                          style={{
+                            background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                            color: '#ffffff',
+                            border: 'none',
+                            borderRadius: '10px',
+                            padding: '8px 12px',
+                            fontSize: '0.76rem',
+                            fontWeight: 800,
+                            cursor: pausaLoading ? 'not-allowed' : 'pointer',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                            flexShrink: 0,
+                          }}
+                        >
+                          <Play size={13} /> Retomar
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Card de Retorno ao Depósito / Base (adaptado aos 4 estados da rota) */}
             {entregas.length > 0 && (
               <div style={{
-                background: '#ffffff',
+                background: loteConcluido
+                  ? '#ecfdf5'
+                  : retornandoBase
+                    ? '#eff6ff'
+                    : todasTratadas
+                      ? '#f5f3ff'
+                      : '#ffffff',
                 borderRadius: '16px',
                 padding: '16px',
-                border: '2px dashed #8c2cf5',
+                border: loteConcluido
+                  ? '2px solid #10b981'
+                  : retornandoBase
+                    ? '2px solid #3b82f6'
+                    : todasTratadas
+                      ? '2px solid #8c2cf5'
+                      : '2px dashed #8c2cf5',
                 display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
+                flexDirection: 'column',
                 gap: '12px',
-                marginTop: '12px',
-                boxShadow: '0 4px 12px rgba(140, 44, 245, 0.05)'
+                marginTop: '8px',
+                boxShadow: '0 4px 12px rgba(140, 44, 245, 0.06)',
               }}>
-                <div>
-                  <h3 style={{ fontSize: '0.95rem', fontWeight: 800, color: '#1e293b', margin: 0 }}>
-                    Retorno ao Depósito / Base
-                  </h3>
-                  <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '4px 0 0 0', fontWeight: 600 }}>
-                    {entregas[0].LocalChegada || entregas[0].LocalSaida || 'Depósito Central'}
-                  </p>
-                  {entregas[0].HoraRetornoPrevista && (
-                    <p style={{ fontSize: '0.75rem', color: '#8c2cf5', fontWeight: 700, margin: '2px 0 0 0' }}>
-                      Chegada Estimada: {entregas[0].HoraRetornoPrevista}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      <Home size={16} color={loteConcluido ? '#059669' : retornandoBase ? '#2563eb' : '#8c2cf5'} />
+                      <h3 style={{ fontSize: '0.95rem', fontWeight: 800, color: '#1e293b', margin: 0 }}>
+                        Retorno ao Depósito / Base
+                      </h3>
+                    </div>
+                    <p style={{ fontSize: '0.82rem', color: '#475569', margin: '4px 0 0 0', fontWeight: 700 }}>
+                      {destinoBase.nome}
                     </p>
+                    {destinoBase.endereco && destinoBase.endereco !== destinoBase.nome && (
+                      <p style={{ fontSize: '0.75rem', color: '#64748b', margin: '2px 0 0 0' }}>
+                        {destinoBase.endereco}
+                      </p>
+                    )}
+                    {destinoBase.horaRetornoPrevista && (
+                      <p style={{ fontSize: '0.74rem', color: '#8c2cf5', fontWeight: 700, margin: '4px 0 0 0' }}>
+                        Chegada Estimada: {destinoBase.horaRetornoPrevista}
+                      </p>
+                    )}
+                  </div>
+                  {loteConcluido && (
+                    <span style={{
+                      background: '#10b981',
+                      color: '#ffffff',
+                      fontSize: '0.72rem',
+                      fontWeight: 800,
+                      padding: '4px 10px',
+                      borderRadius: '999px',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      flexShrink: 0,
+                    }}>
+                      <CheckCircle2 size={13} /> Concluída
+                    </span>
+                  )}
+                  {!loteConcluido && retornandoBase && (
+                    <span style={{
+                      background: '#2563eb',
+                      color: '#ffffff',
+                      fontSize: '0.7rem',
+                      fontWeight: 800,
+                      padding: '4px 10px',
+                      borderRadius: '999px',
+                      flexShrink: 0,
+                    }}>
+                      Em Retorno
+                    </span>
                   )}
                 </div>
-                <button
-                  onClick={() => {
-                    const primeira = entregas[0] || {};
-                    const dest = primeira.EnderecoLocalChegada || primeira.EnderecoLocalSaida || primeira.LocalChegada || primeira.LocalSaida || 'Depósito Central';
-                    const lat = primeira.LatitudeLocalChegada || primeira.LatitudeLocalSaida || primeira.LatitudeChegada || primeira.LatitudeSaida;
-                    const lng = primeira.LongitudeLocalChegada || primeira.LongitudeLocalSaida || primeira.LongitudeChegada || primeira.LongitudeSaida;
-                    setNavModalEntrega({
-                      NumeroPedido: 'RETORNO',
-                      NomeCliente: primeira.LocalChegada || primeira.LocalSaida || 'Retorno ao Depósito / Base',
-                      EnderecoEntrega: dest,
-                      LatitudeEntrega: lat,
-                      LongitudeEntrega: lng,
-                      IDEmpresa: user?.idEmpresa
-                    });
-                    setShowNavModal(true);
-                  }}
-                  style={{
-                    background: 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
-                    color: '#ffffff',
-                    border: 'none',
-                    padding: '10px 16px',
-                    borderRadius: '12px',
-                    fontWeight: 700,
-                    fontSize: '0.82rem',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    boxShadow: '0 4px 12px rgba(140, 44, 245, 0.25)',
-                    flexShrink: 0
-                  }}
-                >
-                  <Navigation size={16} />
-                  Iniciar Volta (Waze/Maps)
-                </button>
+
+                {!loteConcluido && (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    {retornandoBase ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={finalizandoRota}
+                          onClick={handleFinalizarRotaNaBase}
+                          style={{
+                            flex: 1,
+                            minWidth: '170px',
+                            background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                            color: '#ffffff',
+                            border: 'none',
+                            padding: '11px 14px',
+                            borderRadius: '12px',
+                            fontWeight: 800,
+                            fontSize: '0.8rem',
+                            cursor: finalizandoRota ? 'not-allowed' : 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: '6px',
+                            boxShadow: '0 4px 12px rgba(16, 185, 129, 0.28)',
+                          }}
+                        >
+                          {finalizandoRota ? <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} /> : <Flag size={16} />}
+                          {finalizandoRota ? 'Finalizando...' : 'Cheguei na Base — Finalizar Rota'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => abrirModalRetornoBase(true)}
+                          style={{
+                            background: '#ffffff',
+                            color: '#2563eb',
+                            border: '1.5px solid #93c5fd',
+                            padding: '11px 14px',
+                            borderRadius: '12px',
+                            fontWeight: 700,
+                            fontSize: '0.8rem',
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: '5px',
+                          }}
+                        >
+                          <Navigation size={15} /> Waze/Maps
+                        </button>
+                      </>
+                    ) : todasTratadas ? (
+                      <button
+                        type="button"
+                        onClick={() => abrirModalRetornoBase(true)}
+                        style={{
+                          width: '100%',
+                          background: 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
+                          color: '#ffffff',
+                          border: 'none',
+                          padding: '12px 16px',
+                          borderRadius: '12px',
+                          fontWeight: 800,
+                          fontSize: '0.86rem',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '8px',
+                          boxShadow: '0 4px 14px rgba(140, 44, 245, 0.3)',
+                        }}
+                      >
+                        <Navigation size={16} />
+                        Iniciar Retorno à Base
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => abrirModalRetornoBase(false)}
+                        style={{
+                          width: '100%',
+                          background: 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
+                          color: '#ffffff',
+                          border: 'none',
+                          padding: '10px 16px',
+                          borderRadius: '12px',
+                          fontWeight: 700,
+                          fontSize: '0.82rem',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '6px',
+                          boxShadow: '0 4px 12px rgba(140, 44, 245, 0.25)',
+                        }}
+                      >
+                        <Navigation size={16} />
+                        Iniciar Volta (Waze/Maps)
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
         )}
       </div>
 
-      {/* Botão "Roteirizar" Grande e Roxo Fixo na Parte Inferior (Imagem 3) */}
-      {(isAdm || permiteRoteirizar) && (
+      {/* FAB Flutuante Amarelo "Pausar" (vira verde "Retomar • MM:SS" em pausa) — apenas quando lote não concluído */}
+      {!loteConcluido && (
+        <button
+          id="fab-pausar-rota"
+          type="button"
+          disabled={pausaLoading}
+          onClick={() => {
+            if (pausaAtiva) {
+              handleRetomarPausa();
+            } else {
+              setPausaMotivo('Abastecimento');
+              setPausaDescricao('');
+              setShowPausaModal(true);
+            }
+          }}
+          style={{
+            position: 'fixed',
+            right: 'max(16px, calc(50% - 224px))',
+            bottom: fabBottom,
+            zIndex: 8100,
+            background: pausaAtiva
+              ? 'linear-gradient(135deg, #10b981 0%, #059669 100%)'
+              : 'linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%)',
+            color: pausaAtiva ? '#ffffff' : '#1c1917',
+            border: pausaAtiva ? '1.5px solid rgba(255,255,255,0.35)' : '1.5px solid #d97706',
+            borderRadius: '999px',
+            padding: '11px 16px',
+            fontSize: '0.82rem',
+            fontWeight: 800,
+            cursor: pausaLoading ? 'not-allowed' : 'pointer',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '7px',
+            boxShadow: pausaAtiva
+              ? '0 6px 18px rgba(16, 185, 129, 0.38)'
+              : '0 6px 18px rgba(245, 158, 11, 0.42)',
+            transition: 'bottom 0.2s ease, transform 0.15s ease',
+          }}
+        >
+          {pausaAtiva ? (
+            <>
+              <Play size={16} />
+              <span>Retomar • {formatarCronometro(pausaElapsedSec)}</span>
+            </>
+          ) : (
+            <>
+              <Pause size={16} />
+              <span>Pausar</span>
+            </>
+          )}
+        </button>
+      )}
+
+      {/* Botão "Roteirizar" Grande e Roxo Fixo na Parte Inferior */}
+      {hasRoteirizar && (
         <div style={{
           position: 'absolute',
           bottom: 0,
           left: 0,
           right: 0,
           background: '#f8f9fe',
-          padding: '12px 16px',
+          padding: '12px 16px calc(12px + env(safe-area-inset-bottom, 0px)) 16px',
           borderTop: '1px solid #eaeaea',
           zIndex: 5
         }}>
@@ -3053,7 +4427,415 @@ export default function Entregas() {
         </div>
       )}
 
-      {/* Pop-up de Celebração com Efeito de Confetes */}
+      {/* Modal: Entrega realizada! Deseja iniciar a próxima entrega? */}
+      {proximaEntregaModal && (
+        <div
+          onClick={() => setProximaEntregaModal(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.65)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9500,
+            padding: '16px',
+            animation: 'fadeIn 0.2s ease',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: '#ffffff',
+              borderRadius: '22px',
+              width: '100%',
+              maxWidth: '380px',
+              padding: '24px 20px',
+              boxShadow: '0 20px 45px rgba(15, 23, 42, 0.25)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+              textAlign: 'center',
+              animation: 'scaleUp 0.25s cubic-bezier(0.34, 1.56, 0.64, 1)',
+            }}
+          >
+            <div style={{
+              width: '56px',
+              height: '56px',
+              borderRadius: '50%',
+              background: 'rgba(16, 185, 129, 0.12)',
+              color: '#10b981',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              margin: '0 auto',
+            }}>
+              <CheckCircle2 size={32} />
+            </div>
+
+            <div>
+              <h3 style={{ margin: 0, fontSize: '1.18rem', fontWeight: 800, color: '#0f172a' }}>
+                Entrega realizada!
+              </h3>
+              <p style={{ margin: '4px 0 0 0', fontSize: '0.86rem', color: '#475569', lineHeight: 1.4 }}>
+                {proximaEntregaModal.somenteNaoEntregues
+                  ? `Não há mais entregas pendentes. Resta(m) ${proximaEntregaModal.qtdNaoEntregues || proximaEntregaModal.restantes} entrega(s) marcada(s) como "Não Entregue".`
+                  : 'Deseja iniciar a próxima entrega agora?'}
+              </p>
+            </div>
+
+            <div style={{
+              background: '#f8fafc',
+              border: proximaEntregaModal.somenteNaoEntregues ? '1.5px solid #fecaca' : '1.5px solid #e2e8f0',
+              borderRadius: '14px',
+              padding: '12px 14px',
+              textAlign: 'left',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '5px',
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                <span style={{
+                  fontSize: '0.72rem',
+                  fontWeight: 800,
+                  background: '#f3e8ff',
+                  color: '#7e22ce',
+                  padding: '2px 8px',
+                  borderRadius: '999px',
+                }}>
+                  Seq #{proximaEntregaModal.proxima.SequenciaRoteirizada || proximaEntregaModal.proxima.SEQUENCIA || '—'} • Pedido {proximaEntregaModal.proxima.NumeroPedido || 'N/A'}
+                </span>
+                <span style={{
+                  fontSize: '0.7rem',
+                  fontWeight: 700,
+                  color: proximaEntregaModal.somenteNaoEntregues ? '#b91c1c' : '#0369a1',
+                  background: proximaEntregaModal.somenteNaoEntregues ? '#fee2e2' : '#e0f2fe',
+                  padding: '2px 8px',
+                  borderRadius: '999px',
+                }}>
+                  {proximaEntregaModal.somenteNaoEntregues
+                    ? `Não Entregue (${proximaEntregaModal.restantes})`
+                    : `Restam ${proximaEntregaModal.restantes}`}
+                </span>
+              </div>
+              <div style={{ fontSize: '0.92rem', fontWeight: 800, color: '#8c2cf5', marginTop: '2px' }}>
+                {proximaEntregaModal.proxima.NomeCliente || proximaEntregaModal.proxima.NOMECLIENTE || 'Próximo Cliente'}
+              </div>
+              <div style={{ fontSize: '0.78rem', color: '#334155', lineHeight: 1.35 }}>
+                {proximaEntregaModal.proxima.EnderecoEntrega || proximaEntregaModal.proxima.ENDERECO || 'Endereço não informado'}
+                {proximaEntregaModal.proxima.Bairro ? `, ${proximaEntregaModal.proxima.Bairro}` : ''}
+                {proximaEntregaModal.proxima.Cidade ? ` - ${proximaEntregaModal.proxima.Cidade}` : ''}
+              </div>
+              {proximaEntregaModal.proxima.HoraEntregaPrevista && (
+                <div style={{ fontSize: '0.74rem', color: '#0f766e', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px', marginTop: '2px' }}>
+                  <Clock size={12} /> Previsão de chegada: {proximaEntregaModal.proxima.HoraEntregaPrevista}
+                </div>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '4px' }}>
+              {proximaEntregaModal.somenteNaoEntregues ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProximaEntregaModal(null);
+                      abrirModalRetornoBase(true);
+                    }}
+                    style={{
+                      width: '100%',
+                      background: 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
+                      color: '#ffffff',
+                      border: 'none',
+                      padding: '13px 16px',
+                      borderRadius: '12px',
+                      fontSize: '0.92rem',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '8px',
+                      boxShadow: '0 4px 14px rgba(37, 99, 235, 0.3)',
+                    }}
+                  >
+                    <Home size={17} />
+                    Iniciar Retorno à Base
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prox = proximaEntregaModal.proxima;
+                      setProximaEntregaModal(null);
+                      handleIniciarEntrega(prox);
+                    }}
+                    style={{
+                      width: '100%',
+                      background: '#f5f3ff',
+                      color: '#7c3aed',
+                      border: '1.5px solid #c4b5fd',
+                      padding: '12px 16px',
+                      borderRadius: '12px',
+                      fontSize: '0.88rem',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '8px',
+                    }}
+                  >
+                    <RotateCcw size={15} />
+                    Retentar entrega
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProximaEntregaModal(null)}
+                    style={{
+                      width: '100%',
+                      background: '#f1f5f9',
+                      color: '#475569',
+                      border: 'none',
+                      padding: '10px 16px',
+                      borderRadius: '12px',
+                      fontSize: '0.84rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Agora não
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prox = proximaEntregaModal.proxima;
+                      setProximaEntregaModal(null);
+                      handleIniciarEntrega(prox);
+                    }}
+                    style={{
+                      width: '100%',
+                      background: 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
+                      color: '#ffffff',
+                      border: 'none',
+                      padding: '13px 16px',
+                      borderRadius: '12px',
+                      fontSize: '0.92rem',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '8px',
+                      boxShadow: '0 4px 14px rgba(140, 44, 245, 0.3)',
+                    }}
+                  >
+                    <ArrowRight size={17} />
+                    Sim, iniciar próxima
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProximaEntregaModal(null)}
+                    style={{
+                      width: '100%',
+                      background: '#f1f5f9',
+                      color: '#475569',
+                      border: 'none',
+                      padding: '11px 16px',
+                      borderRadius: '12px',
+                      fontSize: '0.85rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Agora não
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Pausa da Rota */}
+      {showPausaModal && (
+        <div
+          onClick={() => !pausaLoading && setShowPausaModal(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.65)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9600,
+            padding: '16px',
+            animation: 'fadeIn 0.2s ease',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: '#ffffff',
+              borderRadius: '20px',
+              width: '100%',
+              maxWidth: '390px',
+              padding: '22px 20px',
+              boxShadow: '0 20px 45px rgba(15, 23, 42, 0.25)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div style={{
+                width: '40px',
+                height: '40px',
+                borderRadius: '12px',
+                background: 'linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%)',
+                color: '#1c1917',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}>
+                <Pause size={20} />
+              </div>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 800, color: '#0f172a' }}>
+                  Pausar Rota
+                </h3>
+                <p style={{ margin: '2px 0 0 0', fontSize: '0.78rem', color: '#64748b' }}>
+                  Informe o motivo para registrar a pausa no lote
+                </p>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <label style={{ fontSize: '0.74rem', fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>
+                Motivo *
+              </label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                {MOTIVOS_PAUSA.map((motivo) => {
+                  const selected = pausaMotivo === motivo;
+                  return (
+                    <button
+                      key={motivo}
+                      type="button"
+                      onClick={() => setPausaMotivo(motivo)}
+                      style={{
+                        padding: '8px 12px',
+                        borderRadius: '999px',
+                        border: selected ? '1.5px solid #d97706' : '1.5px solid #e2e8f0',
+                        background: selected ? '#fef3c7' : '#f8fafc',
+                        color: selected ? '#92400e' : '#334155',
+                        fontSize: '0.8rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        transition: 'all 0.15s ease',
+                      }}
+                    >
+                      {motivo}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <label style={{ fontSize: '0.74rem', fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>
+                Descrição {pausaMotivo.toLowerCase() === 'outro' ? '(Obrigatória) *' : '(Opcional)'}
+              </label>
+              <textarea
+                value={pausaDescricao}
+                onChange={(e) => setPausaDescricao(e.target.value)}
+                maxLength={500}
+                rows={3}
+                placeholder={
+                  pausaMotivo.toLowerCase() === 'outro'
+                    ? 'Descreva o motivo da pausa...'
+                    : 'Observação adicional (opcional)...'
+                }
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: '1.5px solid #cbd5e1',
+                  fontSize: '0.85rem',
+                  fontFamily: 'inherit',
+                  resize: 'vertical',
+                  outline: 'none',
+                }}
+              />
+            </div>
+
+            <div style={{
+              background: '#fffbeb',
+              border: '1px solid #fde68a',
+              borderRadius: '10px',
+              padding: '10px 12px',
+              fontSize: '0.76rem',
+              color: '#92400e',
+              lineHeight: 1.4,
+            }}>
+              O rastreamento GPS será pausado automaticamente e retomado assim que você clicar em <strong>Retomar Rota</strong>.
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px', marginTop: '4px' }}>
+              <button
+                type="button"
+                disabled={pausaLoading}
+                onClick={() => setShowPausaModal(false)}
+                style={{
+                  flex: 1,
+                  padding: '11px',
+                  borderRadius: '10px',
+                  border: '1.5px solid #e2e8f0',
+                  background: '#ffffff',
+                  color: '#475569',
+                  fontWeight: 700,
+                  fontSize: '0.85rem',
+                  cursor: pausaLoading ? 'not-allowed' : 'pointer',
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={pausaLoading || (pausaMotivo.toLowerCase() === 'outro' && !pausaDescricao.trim())}
+                onClick={handleConfirmarPausa}
+                style={{
+                  flex: 1.3,
+                  padding: '11px',
+                  borderRadius: '10px',
+                  border: 'none',
+                  background: (pausaLoading || (pausaMotivo.toLowerCase() === 'outro' && !pausaDescricao.trim()))
+                    ? '#e2e8f0'
+                    : 'linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%)',
+                  color: (pausaLoading || (pausaMotivo.toLowerCase() === 'outro' && !pausaDescricao.trim()))
+                    ? '#94a3b8'
+                    : '#1c1917',
+                  fontWeight: 800,
+                  fontSize: '0.86rem',
+                  cursor: (pausaLoading || (pausaMotivo.toLowerCase() === 'outro' && !pausaDescricao.trim()))
+                    ? 'not-allowed'
+                    : 'pointer',
+                  boxShadow: '0 4px 12px rgba(245, 158, 11, 0.3)',
+                }}
+              >
+                {pausaLoading ? 'Registrando...' : 'Confirmar Pausa'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pop-up Momento A: Todas entregas concluídas -> Iniciar Retorno à Base */}
       {showCelebration && (
         <div style={{
           position: 'fixed',
@@ -3065,44 +4847,39 @@ export default function Entregas() {
           zIndex: 9999,
           fontFamily: 'sans-serif',
           backdropFilter: 'blur(8px)',
-          animation: 'fadeIn 0.3s ease-out'
+          animation: 'fadeIn 0.3s ease-out',
+          padding: '16px',
         }}>
           <div style={{
             background: '#ffffff',
             borderRadius: '24px',
-            width: '90%',
+            width: '100%',
             maxWidth: '400px',
-            padding: '36px 24px',
+            padding: '32px 24px',
             textAlign: 'center',
             boxShadow: '0 20px 40px rgba(0,0,0,0.3)',
             animation: 'scaleUp 0.4s cubic-bezier(0.34, 1.56, 0.64, 1)',
             position: 'relative',
             overflow: 'hidden'
           }}>
-            {/* Confetes animados em CSS */}
             <div className="confetti-container" style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, pointerEvents: 'none' }}>
-              {[...Array(25)].map((_, i) => {
+              {[...Array(20)].map((_, i) => {
                 const colors = ['#8c2cf5', '#10b981', '#3b82f6', '#f59e0b', '#ec4899'];
-                const randomColor = colors[Math.floor(Math.random() * colors.length)];
-                const randomLeft = Math.random() * 100;
-                const randomDelay = Math.random() * 2;
-                const randomRotation = Math.random() * 360;
-                const randomScale = 0.5 + Math.random() * 0.8;
                 return (
-                  <div 
-                    key={i} 
+                  <div
+                    key={i}
                     style={{
                       position: 'absolute',
                       width: '10px',
                       height: '10px',
-                      background: randomColor,
-                      borderRadius: Math.random() > 0.5 ? '50%' : '2px',
-                      left: `${randomLeft}%`,
+                      background: colors[i % colors.length],
+                      borderRadius: i % 2 === 0 ? '50%' : '2px',
+                      left: `${(i * 19 + 7) % 96}%`,
                       top: '-20px',
-                      transform: `rotate(${randomRotation}deg) scale(${randomScale})`,
+                      transform: `rotate(${(i * 47) % 360}deg)`,
                       opacity: 0.8,
                       animation: `fall 2.5s infinite linear`,
-                      animationDelay: `${randomDelay}s`
+                      animationDelay: `${(i % 7) * 0.28}s`
                     }}
                   />
                 );
@@ -3110,47 +4887,71 @@ export default function Entregas() {
             </div>
 
             <div style={{
-              width: '80px',
-              height: '80px',
+              width: '76px',
+              height: '76px',
               borderRadius: '50%',
-              background: 'rgba(16, 185, 129, 0.1)',
+              background: 'rgba(16, 185, 129, 0.12)',
               color: '#10b981',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              margin: '0 auto 24px auto',
+              margin: '0 auto 20px auto',
             }}>
-              <CheckCircle2 size={48} />
+              <CheckCircle2 size={46} />
             </div>
 
-            <h2 style={{ margin: '0 0 12px 0', fontSize: '1.5rem', fontWeight: 800, color: '#1e293b' }}>
+            <h2 style={{ margin: '0 0 10px 0', fontSize: '1.45rem', fontWeight: 800, color: '#1e293b' }}>
               Parabéns!
             </h2>
-            <p style={{ margin: '0 0 28px 0', fontSize: '0.95rem', color: '#64748b', lineHeight: 1.5 }}>
-              Todas as entregas do lote foram concluídas com sucesso!
+            <p style={{ margin: '0 0 22px 0', fontSize: '0.92rem', color: '#64748b', lineHeight: 1.5 }}>
+              Todas as entregas do lote foram concluídas! Inicie o retorno para <strong>{destinoBase.nome}</strong> para finalizar a rota.
             </p>
 
-            <button
-              onClick={() => {
-                setShowCelebration(false);
-                navigate('/inicio');
-              }}
-              style={{
-                width: '100%',
-                background: 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
-                color: '#ffffff',
-                border: 'none',
-                padding: '14px',
-                borderRadius: '12px',
-                fontSize: '0.95rem',
-                fontWeight: 700,
-                cursor: 'pointer',
-                boxShadow: '0 4px 14px rgba(140, 44, 245, 0.3)',
-                transition: 'transform 0.2s'
-              }}
-            >
-              Voltar para Minhas Entregas
-            </button>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCelebration(false);
+                  abrirModalRetornoBase(true);
+                }}
+                style={{
+                  width: '100%',
+                  background: 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
+                  color: '#ffffff',
+                  border: 'none',
+                  padding: '14px',
+                  borderRadius: '12px',
+                  fontSize: '0.95rem',
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '8px',
+                  boxShadow: '0 4px 14px rgba(37, 99, 235, 0.35)',
+                }}
+              >
+                <Home size={18} />
+                Iniciar Retorno à Base
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCelebration(false)}
+                style={{
+                  width: '100%',
+                  background: '#f1f5f9',
+                  color: '#475569',
+                  border: 'none',
+                  padding: '12px',
+                  borderRadius: '12px',
+                  fontSize: '0.86rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                Voltar para a lista
+              </button>
+            </div>
           </div>
 
           <style>{`
@@ -3169,6 +4970,122 @@ export default function Entregas() {
           `}</style>
         </div>
       )}
+
+      {/* Pop-up Momento B: Rota Finalizada com Sucesso na Base */}
+      {showRotaFinalizadaModal && (() => {
+        const qtdEntreguesFinal =
+          resumoRotaFinalizada?.entregues ??
+          entregas.filter((e: any) => isStatusEntregue(e.StatusEntrega || e.SITUACAOENTREGA)).length;
+        const qtdNaoEntreguesFinal =
+          resumoRotaFinalizada?.naoEntregues ??
+          entregas.filter((e: any) => isStatusNaoEntregue(e.StatusEntrega || e.SITUACAOENTREGA)).length;
+
+        return (
+        <div style={{
+          position: 'fixed',
+          inset: 0,
+          background: 'rgba(15, 23, 42, 0.85)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 9999,
+          fontFamily: 'sans-serif',
+          backdropFilter: 'blur(8px)',
+          animation: 'fadeIn 0.3s ease-out',
+          padding: '16px',
+        }}>
+          <div style={{
+            background: '#ffffff',
+            borderRadius: '24px',
+            width: '100%',
+            maxWidth: '400px',
+            padding: '32px 24px',
+            textAlign: 'center',
+            boxShadow: '0 20px 40px rgba(0,0,0,0.3)',
+            animation: 'scaleUp 0.35s cubic-bezier(0.34, 1.56, 0.64, 1)',
+            position: 'relative',
+          }}>
+            <div style={{
+              width: '78px',
+              height: '78px',
+              borderRadius: '50%',
+              background: 'rgba(16, 185, 129, 0.14)',
+              color: '#059669',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              margin: '0 auto 18px auto',
+            }}>
+              <Flag size={42} />
+            </div>
+
+            <h2 style={{ margin: '0 0 8px 0', fontSize: '1.4rem', fontWeight: 800, color: '#0f172a' }}>
+              Rota Finalizada com Sucesso!
+            </h2>
+            <p style={{ margin: '0 0 18px 0', fontSize: '0.88rem', color: '#64748b', lineHeight: 1.45 }}>
+              {qtdNaoEntreguesFinal > 0
+                ? `Chegada na base confirmada e lote #${idLote} encerrado com ${qtdEntreguesFinal} entregue(s) e ${qtdNaoEntreguesFinal} não entregue(s).`
+                : `Chegada na base confirmada e lote #${idLote} encerrado.`}
+            </p>
+
+            <div style={{
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              borderRadius: '14px',
+              padding: '12px 14px',
+              marginBottom: '20px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '6px',
+              textAlign: 'left',
+              fontSize: '0.82rem',
+              color: '#334155',
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ color: '#64748b' }}>Entregas realizadas</span>
+                <strong style={{ color: '#059669' }}>{qtdEntreguesFinal}</strong>
+              </div>
+              {qtdNaoEntreguesFinal > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#64748b' }}>Não entregues</span>
+                  <strong style={{ color: '#b91c1c' }}>{qtdNaoEntreguesFinal}</strong>
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ color: '#64748b' }}>Pausas registradas</span>
+                <strong>{pausas.length > 0 ? `${pausas.length} (${formatarDuracaoMin(totalMinutosPausa)})` : 'Nenhuma'}</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                <span style={{ color: '#64748b' }}>Base</span>
+                <strong style={{ textAlign: 'right' }}>{destinoBase.nome}</strong>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowRotaFinalizadaModal(false);
+                navigate('/inicio');
+              }}
+              style={{
+                width: '100%',
+                background: 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
+                color: '#ffffff',
+                border: 'none',
+                padding: '14px',
+                borderRadius: '12px',
+                fontSize: '0.95rem',
+                fontWeight: 800,
+                cursor: 'pointer',
+                boxShadow: '0 4px 14px rgba(140, 44, 245, 0.3)',
+              }}
+            >
+              Voltar para Minhas Entregas
+            </button>
+          </div>
+        </div>
+        );
+      })()}
       
       {/* Indicador de versão imperceptível no rodapé para controle do cache PWA */}
       <div style={{
@@ -3182,11 +5099,12 @@ export default function Entregas() {
         userSelect: 'none',
         width: '100%'
       }}>
-        Versão: 1.1.9 - GPS &amp; Nav Custom Overlay
+        Versão: 1.2.0 - Retorno à Base &amp; Pausas
       </div>
 
       {/* ── Modal de Seleção de Navegador (Popup Discreto Fundo Branco) ─────── */}
       {showNavModal && navModalEntrega && (() => {
+        const isRetornoModal = String(navModalEntrega.NumeroPedido) === 'RETORNO';
         const fecharNavModal = () => {
           setShowNavModal(false);
           if (navModalAudio) {
@@ -3229,10 +5147,12 @@ export default function Entregas() {
               }}
             >
               <h3 style={{ color: '#1e293b', margin: '0 0 8px 0', fontSize: '1.05rem', fontWeight: 700 }}>
-                Escolha o Navegador
+                {isRetornoModal ? 'Retorno à Base' : 'Escolha o Navegador'}
               </h3>
               <p style={{ color: '#64748b', fontSize: '0.78rem', margin: '0 0 20px 0', lineHeight: '1.4' }}>
-                Selecione o aplicativo para guiar até o destino:
+                {isRetornoModal
+                  ? `Selecione o aplicativo para guiar até ${navModalEntrega.NomeCliente || 'a Base'}:`
+                  : 'Selecione o aplicativo para guiar até o destino:'}
               </p>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -3294,6 +5214,35 @@ export default function Entregas() {
                   <span style={{ marginLeft: 'auto', color: '#8c2cf5', fontSize: '1.1rem' }}>›</span>
                 </button>
 
+                {/* Opção extra no Retorno à Base formal: Seguir sem mapa (apenas GPS) */}
+                {isRetornoModal && !navModalEntrega.somenteNavegacao && (
+                  <button
+                    id="btn-nav-gps-only"
+                    onClick={() => {
+                      setShowNavModal(false);
+                      prosseguirNavegacao(navModalEntrega, navModalAudio, 'none');
+                    }}
+                    style={{
+                      display: 'flex', alignItems: 'center', justifySelf: 'center', gap: '12px',
+                      background: '#eff6ff',
+                      border: '1px solid #bfdbfe',
+                      borderRadius: '10px', padding: '12px 16px',
+                      cursor: 'pointer', color: '#1e3a8a',
+                      fontSize: '0.86rem', fontWeight: 600,
+                      width: '100%',
+                      textAlign: 'left',
+                      transition: 'all 0.15s ease',
+                    }}
+                  >
+                    <span style={{ fontSize: '1.2rem' }}>📍</span>
+                    <div>
+                      <div style={{ color: '#1e3a8a' }}>Seguir sem mapa (apenas GPS)</div>
+                      <div style={{ fontSize: '0.7rem', color: '#3b82f6', fontWeight: 400 }}>Rastrear retorno sem abrir navegador</div>
+                    </div>
+                    <span style={{ marginLeft: 'auto', color: '#2563eb', fontSize: '1.1rem' }}>›</span>
+                  </button>
+                )}
+
                 {/* Cancelar */}
                 <button
                   id="btn-nav-cancel"
@@ -3318,125 +5267,147 @@ export default function Entregas() {
         );
       })()}
 
-      {/* ── Widget Flutuante "Em Transporte" (Tema Claro Padrão do App) ────── */}
-      {entregaEmTransporte && (
-        <div
-          id="floating-transport-widget"
-          style={{
-            position: 'fixed',
-            bottom: (isAdm || permiteRoteirizar) ? '92px' : '20px',
-            left: '50%',
-            transform: 'translateX(-50%)',
-            zIndex: 8000,
-            animation: 'slideUpFade 0.3s cubic-bezier(0.34, 1.56, 0.64, 1)',
-            width: 'calc(100% - 32px)',
-            maxWidth: '360px',
-          }}
-        >
-          <div style={{
-            background: '#ffffff',
-            border: '1px solid #e2e8f0',
-            borderRadius: '14px',
-            padding: '12px 14px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '10px',
-            boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.08), 0 4px 6px -4px rgba(0, 0, 0, 0.08)',
-          }}>
-            {/* Indicador pulsante */}
-            <div style={{ position: 'relative', flexShrink: 0, display: 'flex', alignItems: 'center' }}>
-              <div style={{
-                width: '10px', height: '10px',
-                borderRadius: '50%',
-                background: '#22c55e',
-                boxShadow: '0 0 6px #22c55e',
-                animation: 'pulseDot 1.5s ease-in-out infinite',
-              }} />
-            </div>
+      {/* ── Widget Flutuante "Em Transporte" ou "Retornando à Base" ────── */}
+      {hasWidget && (() => {
+        const isModoRetorno = !entregaEmTransporte && retornandoBase;
+        const widgetKey = entregaEmTransporte ? getEntregaKey(entregaEmTransporte) : 'RETORNO';
+        const isWidgetBusy = isModoRetorno ? finalizandoRota : finalizandoKey === widgetKey;
 
-            {/* Info da entrega */}
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ color: '#22c55e', fontSize: '0.68rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.03em' }}>
-                Em Rota
+        return (
+          <div
+            id="floating-transport-widget"
+            style={{
+              position: 'fixed',
+              bottom: hasRoteirizar
+                ? 'calc(92px + env(safe-area-inset-bottom, 0px))'
+                : 'calc(20px + env(safe-area-inset-bottom, 0px))',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 8000,
+              animation: 'slideUpFade 0.3s cubic-bezier(0.34, 1.56, 0.64, 1)',
+              width: 'calc(100% - 24px)',
+              maxWidth: '380px',
+            }}
+          >
+            <div style={{
+              background: '#ffffff',
+              border: isModoRetorno ? '1.5px solid #93c5fd' : '1px solid #e2e8f0',
+              borderRadius: '14px',
+              padding: '10px 10px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.08), 0 4px 6px -4px rgba(0, 0, 0, 0.08)',
+            }}>
+              {/* Indicador pulsante */}
+              <div style={{ position: 'relative', flexShrink: 0, display: 'flex', alignItems: 'center' }}>
+                <div style={{
+                  width: '9px', height: '9px',
+                  borderRadius: '50%',
+                  background: isModoRetorno ? '#2563eb' : '#22c55e',
+                  boxShadow: isModoRetorno ? '0 0 6px #2563eb' : '0 0 6px #22c55e',
+                  animation: 'pulseDot 1.5s ease-in-out infinite',
+                }} />
               </div>
-              <div style={{
-                color: '#1e293b', fontSize: '0.78rem', fontWeight: 600,
-                overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'
-              }}>
-                {entregaEmTransporte.NomeCliente || entregaEmTransporte.NOMECLIENTE || `Pedido ${entregaEmTransporte.NumeroPedido}`}
-              </div>
-            </div>
 
-            {/* Botão de Janela Flutuante (PiP) */}
-            {(Capacitor.isNativePlatform() || (typeof window !== 'undefined' && (window as any).AndroidPip?.isPipSupported?.())) && (
+              {/* Info da entrega ou retorno */}
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ color: isModoRetorno ? '#2563eb' : '#22c55e', fontSize: '0.65rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                  {isModoRetorno ? 'RETORNANDO À BASE' : 'Em Rota'}
+                </div>
+                <div style={{
+                  color: '#1e293b', fontSize: '0.78rem', fontWeight: 600,
+                  overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'
+                }}>
+                  {isModoRetorno
+                    ? destinoBase.nome
+                    : (entregaEmTransporte.NomeCliente || entregaEmTransporte.NOMECLIENTE || `Pedido ${entregaEmTransporte.NumeroPedido}`)}
+                </div>
+              </div>
+
+              {/* Botão de Janela Flutuante (PiP) compacto para 360px */}
+              {(Capacitor.isNativePlatform() || (typeof window !== 'undefined' && (window as any).AndroidPip?.isPipSupported?.())) && (
+                <button
+                  id="btn-widget-pip"
+                  onClick={() => ativarModoPiP()}
+                  style={{
+                    background: 'rgba(140, 44, 245, 0.12)',
+                    border: '1px solid rgba(140, 44, 245, 0.3)',
+                    borderRadius: '8px',
+                    padding: '6px 8px',
+                    color: '#8c2cf5',
+                    fontSize: '0.72rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                    transition: 'all 0.15s ease',
+                    flexShrink: 0,
+                  }}
+                  title="Minimizar para Janela Flutuante (PiP)"
+                >
+                  PiP
+                </button>
+              )}
+
+              {/* Botão principal compacto: Finalizar Entrega ou Na Base */}
               <button
-                id="btn-widget-pip"
-                onClick={() => ativarModoPiP()}
+                id="btn-widget-voltar-app"
+                disabled={isWidgetBusy}
+                onClick={() => {
+                  if (isModoRetorno) {
+                    handleFinalizarRotaNaBase();
+                  } else {
+                    handleFinalizarEntrega(entregaEmTransporte);
+                  }
+                }}
                 style={{
-                  background: 'rgba(140, 44, 245, 0.12)',
-                  border: '1px solid rgba(140, 44, 245, 0.3)',
+                  background: isWidgetBusy
+                    ? '#94a3b8'
+                    : isModoRetorno
+                      ? '#10b981'
+                      : '#8c2cf5',
+                  border: 'none',
                   borderRadius: '8px',
-                  padding: '6px 10px',
-                  color: '#8c2cf5',
+                  padding: '6px 9px',
+                  color: '#ffffff',
                   fontSize: '0.72rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
+                  fontWeight: 700,
+                  cursor: isWidgetBusy ? 'wait' : 'pointer',
                   whiteSpace: 'nowrap',
+                  boxShadow: isModoRetorno
+                    ? '0 2px 4px rgba(16, 185, 129, 0.25)'
+                    : '0 2px 4px rgba(140, 44, 245, 0.2)',
                   transition: 'all 0.15s ease',
                   flexShrink: 0,
                 }}
-                title="Minimizar para Janela Flutuante (PiP)"
               >
-                🗗 Flutuante
+                {isWidgetBusy ? '...' : isModoRetorno ? 'Na Base' : 'Finalizar'}
               </button>
-            )}
 
-            {/* Botão de voltar ao app e finalizar */}
-            <button
-              id="btn-widget-voltar-app"
-              onClick={() => {
-                handleFinalizarEntrega(entregaEmTransporte);
-              }}
-              style={{
-                background: '#8c2cf5',
-                border: 'none',
-                borderRadius: '8px',
-                padding: '6px 12px',
-                color: '#ffffff',
-                fontSize: '0.72rem',
-                fontWeight: 600,
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-                boxShadow: '0 2px 4px rgba(140, 44, 245, 0.2)',
-                transition: 'all 0.15s ease',
-                flexShrink: 0,
-              }}
-              onMouseEnter={e => (e.currentTarget.style.transform = 'scale(1.02)')}
-              onMouseLeave={e => (e.currentTarget.style.transform = 'scale(1)')}
-            >
-              Finalizar
-            </button>
-
-            {/* Fechar widget */}
-            <button
-              onClick={() => setEntregaEmTransporte(null)}
-              style={{
-                background: 'transparent',
-                border: 'none',
-                color: '#94a3b8',
-                cursor: 'pointer',
-                padding: '4px',
-                fontSize: '0.9rem',
-                lineHeight: 1,
-                flexShrink: 0,
-              }}
-              title="Fechar Widget"
-            >
-              ✕
-            </button>
+              {/* Fechar widget */}
+              <button
+                onClick={() => {
+                  widgetDismissedRef.current = true;
+                  setWidgetDismissed(true);
+                }}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: '#94a3b8',
+                  cursor: 'pointer',
+                  padding: '4px',
+                  fontSize: '0.9rem',
+                  lineHeight: 1,
+                  flexShrink: 0,
+                }}
+                title="Fechar Widget"
+              >
+                ✕
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       <style>{`
         @keyframes fadeIn {
@@ -3450,6 +5421,10 @@ export default function Entregas() {
         @keyframes pulseDot {
           0%, 100% { opacity: 1; transform: scale(1); }
           50%       { opacity: 0.4; transform: scale(1.35); }
+        }
+        @keyframes scaleUp {
+          from { transform: scale(0.85); opacity: 0; }
+          to { transform: scale(1); opacity: 1; }
         }
       `}</style>
     </div>

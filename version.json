@@ -1,8 +1,8 @@
 {
-  "version": "1.0.7",
-  "versionCode": 8,
-  "releaseDate": "2026-12-21",
-  "title": "MagicRoute v1.0.7 — Ícone Oficial e Estabilidade em Campo",
-  "notes": "• Novo ícone oficial da MagicRoute no aplicativo Android e na tela de abertura (Splash Screen).\n• GPS nativo otimizado para Android 13–16 (Fused Location balanceado, menos bateria e timestamp real offline).\n• Fila offline real para baixas e eventos de entrega com sincronização automática.\n• Blindagem de segurança (JWT, senhas criptografadas e isolamento por empresa).",
+  "version": "1.0.8",
+  "versionCode": 9,
+  "releaseDate": "2026-12-22",
+  "title": "MagicRoute v1.0.8 — Retorno à Base, Próxima Entrega e Pausas na Rota",
+  "notes": "• Retorno à base em 2 etapas: após concluir entregas, inicie o retorno à base com Waze/Maps/GPS e finalize a rota somente ao chegar.\n• Atualização instantânea na tela ao marcar Entrega Realizada (sem precisar recarregar).\n• Pergunta automática para iniciar a próxima entrega logo após finalizar uma parada.\n• Botão flutuante amarelo Pausar (Abastecimento, Alimentação, Descanso, Manutenção ou Outro) com cronômetro ao vivo e registro na lista da rota.",
   "apkUrl": "https://github.com/John89010130/MagicRoute/raw/main/app-debug.apk"
 }

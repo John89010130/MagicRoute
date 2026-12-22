@@ -19,12 +19,20 @@ export function isStatusNaoEntregue(raw?: string | null): boolean {
 export function isStatusEntregue(raw?: string | null): boolean {
   const s = normStatus(raw);
   if (!s || isStatusNaoEntregue(s) || s.includes('pendente')) return false;
-  return s === 'entregue' || s.includes('concluido') || s.includes('finalizad') || s.includes('entrega realizada');
+  return s === 'entregue' || s.includes('concluid') || s.includes('finalizad') || s.includes('realizad');
 }
 
 export function isStatusEmTransporte(raw?: string | null): boolean {
   const s = normStatus(raw);
   return s.includes('transporte') || s.includes('rota') || s.includes('andamento') || s.includes('progresso');
+}
+
+export function isStatusTratada(raw?: string | null): boolean {
+  return isStatusEntregue(raw) || isStatusNaoEntregue(raw);
+}
+
+export function isLoteConcluido(raw?: string | null): boolean {
+  return normStatus(raw) === 'concluido';
 }
 
 /**
