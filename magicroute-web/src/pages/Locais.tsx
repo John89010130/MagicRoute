@@ -151,7 +151,7 @@ export default function Locais() {
         await adicionarLocal({ IdEmpresa: user.idEmpresa, UsuarioCriacao: user.codigo || '', ...formData });
       }
       setShowModal(false);
-      fetchLocais();
+      await fetchLocais();
     } catch (err: any) {
       alert('Erro ao salvar: ' + err.message);
     } finally {
@@ -164,7 +164,7 @@ export default function Locais() {
     try {
       await excluirLocal({ IdEmpresa: user.idEmpresa, CodigoLocal: local.CodigoLocal });
       setConfirmDelete(null);
-      fetchLocais();
+      await fetchLocais();
     } catch (err: any) {
       alert('Erro ao excluir: ' + err.message);
     }

@@ -32,7 +32,8 @@ export function isStatusTratada(raw?: string | null): boolean {
 }
 
 export function isLoteConcluido(raw?: string | null): boolean {
-  return normStatus(raw) === 'concluido';
+  const s = normStatus(raw);
+  return s === 'concluido' || s === 'finalizado' || s === 'finalizada' || s === 'entregue';
 }
 
 /**

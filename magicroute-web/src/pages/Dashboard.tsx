@@ -135,8 +135,25 @@ export default function Dashboard() {
 
   useEffect(() => {
     fetchDashboardData(false);
-    const interval = setInterval(() => fetchDashboardData(true), 15000);
-    return () => clearInterval(interval);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') fetchDashboardData(true);
+    }, 15000);
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (document.visibilityState === 'visible') fetchDashboardData(true);
+      }, 300);
+    };
+    window.addEventListener('focus', handleVisible);
+    document.addEventListener('visibilitychange', handleVisible);
+    return () => {
+      clearInterval(interval);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      window.removeEventListener('focus', handleVisible);
+      document.removeEventListener('visibilitychange', handleVisible);
+    };
   }, [user]);
 
   // Gráficos circulares auxiliares

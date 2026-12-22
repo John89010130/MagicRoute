@@ -45,6 +45,16 @@ function canAttemptGeocode(key: string): boolean {
 // Middlewares globais de segurança
 // ==========================================
 app.set('trust proxy', 1);
+app.set('etag', false);
+
+// Desabilitar cache HTTP em toda a API (previne respostas obsoletas no CapacitorHttp/Android WebView e proxies)
+app.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+  next();
+});
 
 app.use(helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' },

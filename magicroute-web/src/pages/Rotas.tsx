@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { buscarEntregasPorData, criarNovaRota, listarLocais, listarMotoristas, listarVeiculos } from '../services/api';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
+import { isLoteConcluido } from '../utils/statusEntrega';
 import {
   Route as RouteIcon,
   RefreshCw,
@@ -13,6 +14,7 @@ import ImportarRotasExcelModal from '../components/ImportarRotasExcelModal';
 export default function Rotas() {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [rotas, setRotas] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [busca, setBusca] = useState('');
@@ -140,9 +142,9 @@ export default function Rotas() {
   };
 
 
-  const fetchRotas = async () => {
+  const fetchRotas = async (silent: boolean = false) => {
     if (!user) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const result = await buscarEntregasPorData(
         user.idEmpresa,
@@ -155,15 +157,33 @@ export default function Rotas() {
       setRotas(result || []);
     } catch (err) {
       console.error('Erro ao buscar rotas:', err);
-      setRotas([]);
+      if (!silent) setRotas([]);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchRotas();
-  }, [user, dataInicial, dataFinal]);
+    fetchRotas(false);
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (document.visibilityState === 'visible') fetchRotas(true);
+      }, 300);
+    };
+
+    window.addEventListener('focus', handleVisible);
+    document.addEventListener('visibilitychange', handleVisible);
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      window.removeEventListener('focus', handleVisible);
+      document.removeEventListener('visibilitychange', handleVisible);
+    };
+  }, [user, dataInicial, dataFinal, location.key]);
 
   const filteredRotas = rotas.filter(rota => {
     const q = busca.toLowerCase();
@@ -174,8 +194,7 @@ export default function Rotas() {
       (rota.Observacoes || '').toLowerCase().includes(q) ||
       String(rota.IDLote).includes(busca);
 
-    const sit = (rota.SituacaoLote || rota.Situacao || '').toLowerCase();
-    const isBaixada = sit === 'concluido' || sit === 'concluído' || sit === 'entregue';
+    const isBaixada = isLoteConcluido(rota.SituacaoLote || rota.Situacao);
 
     let matchBaixa = true;
     if (baixaFiltro === 'NaoBaixadas') {
@@ -215,7 +234,7 @@ export default function Rotas() {
           <p style={{ fontSize: '0.85rem', color: '#868e96', margin: '4px 0 0 0' }}>Gerencie todas as rotas de entrega</p>
         </div>
         <button 
-          onClick={fetchRotas}
+          onClick={() => fetchRotas(false)}
           style={{
             background: '#ffffff',
             border: '1.5px solid #eaeaea',
@@ -256,10 +275,7 @@ export default function Rotas() {
           <div>
             <p style={{ fontSize: '0.8rem', fontWeight: 600, color: '#adb5bd', margin: '0 0 8px 0', textTransform: 'uppercase' }}>Rotas Ativas</p>
             <h3 style={{ fontSize: '2rem', fontWeight: 700, color: '#333', margin: 0 }}>
-              {rotas.filter(r => {
-                const sit = (r.SituacaoLote || r.Situacao || '').toLowerCase();
-                return sit !== 'concluido' && sit !== 'concluído' && sit !== 'entregue';
-              }).length}
+              {rotas.filter(r => !isLoteConcluido(r.SituacaoLote || r.Situacao)).length}
             </h3>
           </div>
           <div style={{ width: '40px', height: '40px', borderRadius: '8px', background: '#e7f5ff', color: '#228be6', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -272,10 +288,7 @@ export default function Rotas() {
           <div>
             <p style={{ fontSize: '0.8rem', fontWeight: 600, color: '#adb5bd', margin: '0 0 8px 0', textTransform: 'uppercase' }}>Rotas Concluídas</p>
             <h3 style={{ fontSize: '2rem', fontWeight: 700, color: '#333', margin: 0 }}>
-              {rotas.filter(r => {
-                const sit = (r.SituacaoLote || r.Situacao || '').toLowerCase();
-                return sit === 'concluido' || sit === 'concluído' || sit === 'entregue';
-              }).length}
+              {rotas.filter(r => isLoteConcluido(r.SituacaoLote || r.Situacao)).length}
             </h3>
           </div>
           <div style={{ width: '40px', height: '40px', borderRadius: '8px', background: '#e3fafc', color: '#0c8599', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>

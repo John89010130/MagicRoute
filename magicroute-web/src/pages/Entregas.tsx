@@ -97,8 +97,10 @@ export default function Entregas() {
   const [pausaMotivo, setPausaMotivo] = useState<string>('Abastecimento');
   const [pausaDescricao, setPausaDescricao] = useState<string>('');
   const [pausaLoading, setPausaLoading] = useState<boolean>(false);
+  const [acaoLoteLoading, setAcaoLoteLoading] = useState<boolean>(false);
   const [pausaElapsedSec, setPausaElapsedSec] = useState<number>(0);
   const pausaAnchorMsRef = useRef<number | null>(null);
+  const pausasVersionRef = useRef<number>(0);
 
   const MOTIVOS_PAUSA = ['Abastecimento', 'Alimentação', 'Descanso', 'Manutenção', 'Outro'];
 
@@ -644,7 +646,8 @@ export default function Entregas() {
       if (res && res.sucesso) {
         setShowImportModal(false);
         alert(res.mensagem || 'Importação realizada com sucesso!');
-        fetchEntregas(true);
+        await fetchEntregas(true);
+        fetchLoteLogs(true);
       } else {
         alert('Erro ao importar: ' + (res.erro || 'Desconhecido'));
       }
@@ -781,11 +784,15 @@ export default function Entregas() {
 
   const fetchPausas = async () => {
     if (!user || !idLote) return;
+    const reqVer = ++pausasVersionRef.current;
     try {
       const data = await buscarPausasLote(idLote);
+      // Ignora resposta obsoleta caso já tenha ocorrido iniciar/retomar pausa mais recente
+      if (reqVer !== pausasVersionRef.current) return;
       const list = Array.isArray(data) ? data : [];
       setPausas(list);
       const ativa = list.find((p: any) => !p.DataHoraFim) || null;
+      pausaAtivaRef.current = ativa;
       if (ativa) {
         const segs =
           ativa.DuracaoSegundosAtual !== undefined && ativa.DuracaoSegundosAtual !== null
@@ -997,7 +1004,8 @@ export default function Entregas() {
         UsuarioNome: user.nomeUsuario
       });
       setShowAddModal(false);
-      fetchEntregas();
+      await fetchEntregas(true);
+      fetchLoteLogs(true);
     } catch (err: any) {
       console.error(err);
       alert('Erro ao adicionar entrega: ' + err.message);
@@ -1041,7 +1049,39 @@ export default function Entregas() {
         UsuarioNome: user.nomeUsuario
       });
       setShowEditModal(false);
-      fetchEntregas();
+      // Atualização otimista imediata na linha editada (incluindo troca de StatusEntrega)
+      fetchVersionRef.current++;
+      const atualizadasEdit = entregasRef.current.map(ent =>
+        isSameEntrega(ent, selectedEntrega)
+          ? {
+              ...ent,
+              NomeCliente: formCliente,
+              EnderecoEntrega: formEndereco,
+              Bairro: formBairro,
+              Cidade: formCidade,
+              CEP: formCep,
+              UFEntrega: formUf,
+              ValorRecebido: Number(formValor),
+              TipoPagamento: formPagamento,
+              StatusEntrega: formStatus,
+              SITUACAOENTREGA: formStatus,
+              Observacoes: formObs,
+              DocumentoRecebedor: formDocRecebedor,
+              NomeRecebimento: formNomeRecebimento,
+              DataEntregaExigida: formDataExigida,
+              HoraEntregaExigida: formHoraExigida,
+              HoraRecebimentoInicio1: formHoraInicio1,
+              HoraRecebimentoFim1: formHoraFim1,
+              HoraRecebimentoInicio2: formHoraInicio2,
+              HoraRecebimentoFim2: formHoraFim2,
+              DataEntrega: formDataEntrega,
+            }
+          : ent
+      );
+      entregasRef.current = atualizadasEdit;
+      setEntregas(atualizadasEdit);
+      await fetchEntregas(true);
+      fetchLoteLogs(true);
     } catch (err: any) {
       console.error(err);
       alert('Erro ao editar entrega: ' + err.message);
@@ -1061,7 +1101,13 @@ export default function Entregas() {
         NrNotaFiscal: ent.NrNotaFiscal,
         UsuarioNome: user.nomeUsuario
       });
-      fetchEntregas();
+      // Remoção otimista imediata da lista
+      fetchVersionRef.current++;
+      const restantes = entregasRef.current.filter(e => !isSameEntrega(e, ent));
+      entregasRef.current = restantes;
+      setEntregas(restantes);
+      await fetchEntregas(true);
+      fetchLoteLogs(true);
     } catch (err: any) {
       console.error(err);
       alert('Erro ao excluir entrega: ' + err.message);
@@ -1446,7 +1492,8 @@ export default function Entregas() {
         `Alterou o motorista do lote para ${motNome}`
       );
       alert('Motorista alterado com sucesso!');
-      fetchEntregas(true);
+      await fetchEntregas(true);
+      fetchLoteLogs(true);
     } catch (err: any) {
       alert('Erro ao alterar motorista: ' + err.message);
       if (entregas.length > 0) {
@@ -1524,7 +1571,8 @@ export default function Entregas() {
       await salvarTempoAtendimentoLote(user.idEmpresa, idLote, formTempoAtendimento);
       await roteirizarLote(user.idEmpresa, idLote, '1', formHoraSaida, formTempoAtendimento, user.nomeUsuario);
       setIsRouteForced(false); 
-      await fetchEntregas();
+      await fetchEntregas(true);
+      fetchLoteLogs(true);
     } catch (err) {
       console.error('Erro ao roteirizar:', err);
       alert('Erro ao roteirizar. Verifique se o serviço de rotas está ativo.');
@@ -1616,11 +1664,28 @@ export default function Entregas() {
 
   // Helpers de Pausas na Rota
   const encerrarPausaSilenciosa = async () => {
-    if (!idLote || !pausaAtivaRef.current) return;
+    const ativa = pausaAtivaRef.current;
+    if (!idLote || !ativa) return;
     try {
-      await finalizarPausaLote(idLote, pausaAtivaRef.current.ID);
+      const res = await finalizarPausaLote(idLote, ativa.ID);
       try { localStorage.removeItem('gps_tracking_paused_context'); } catch {}
+      pausasVersionRef.current++;
+      const nowIso = new Date().toISOString();
+      const pausaFechada = res?.pausa;
+      setPausas(prev =>
+        prev.map((p: any) => {
+          if (pausaFechada && Number(p.ID) === Number(pausaFechada.ID)) return pausaFechada;
+          if (!p.DataHoraFim) {
+            return { ...p, DataHoraFim: nowIso, DataHoraFimISO: nowIso, DuracaoMinutos: p.DuracaoMinutos ?? 0 };
+          }
+          return p;
+        })
+      );
+      pausaAtivaRef.current = null;
+      pausaAnchorMsRef.current = null;
+      setPausaElapsedSec(0);
       await fetchPausas();
+      fetchLoteLogs(true);
     } catch (err) {
       console.error('Aviso: falha ao encerrar pausa ativa automaticamente:', err);
     }
@@ -1642,7 +1707,29 @@ export default function Entregas() {
     setPausaLoading(true);
     try {
       const coords = await capturarCoordsRapidas(2000);
-      await iniciarPausaLote(idLote, motivoLimpo, descLimpa, coords);
+      const res = await iniciarPausaLote(idLote, motivoLimpo, descLimpa, coords);
+
+      // Atualização otimista imediata usando o registro retornado pelo servidor (botão vira "Retomar" em 0ms)
+      const novaPausa = res?.pausa || {
+        ID: Date.now(),
+        IDEmpresa: Number(user.idEmpresa),
+        IDLote: Number(idLote),
+        CodigoMotorista: Number(user.codigo || 0),
+        NomeMotorista: user.nomeUsuario || '',
+        Motivo: motivoLimpo,
+        Descricao: descLimpa || null,
+        DataHoraInicio: new Date().toISOString(),
+        DataHoraInicioISO: new Date().toISOString(),
+        DataHoraFim: null,
+        DataHoraFimISO: null,
+        DuracaoMinutos: 0,
+        DuracaoSegundosAtual: 0,
+      };
+      pausasVersionRef.current++;
+      pausaAtivaRef.current = novaPausa;
+      pausaAnchorMsRef.current = Date.now();
+      setPausaElapsedSec(0);
+      setPausas(prev => [...prev.filter((p: any) => Number(p.ID) !== Number(novaPausa.ID)), novaPausa]);
 
       // Pausar GPS salvando o contexto ativo para retomar automaticamente depois
       try {
@@ -1684,7 +1771,26 @@ export default function Entregas() {
     if (!user || !idLote || pausaLoading) return;
     setPausaLoading(true);
     try {
-      await finalizarPausaLote(idLote, pausaAtivaRef.current?.ID);
+      const idPausaAtual = pausaAtiva?.ID ?? pausaAtivaRef.current?.ID;
+      const res = await finalizarPausaLote(idLote, idPausaAtual);
+
+      // Atualização otimista imediata usando o registro fechado retornado pelo servidor (botão volta para "Pausar" em 0ms)
+      pausasVersionRef.current++;
+      const nowIso = new Date().toISOString();
+      const pausaFechada = res?.pausa;
+      const minDecorridos = Math.max(0, Math.floor(pausaElapsedSec / 60));
+      setPausas(prev =>
+        prev.map((p: any) => {
+          if (pausaFechada && Number(p.ID) === Number(pausaFechada.ID)) return pausaFechada;
+          if (!p.DataHoraFim) {
+            return { ...p, DataHoraFim: nowIso, DataHoraFimISO: nowIso, DuracaoMinutos: p.DuracaoMinutos ?? minDecorridos };
+          }
+          return p;
+        })
+      );
+      pausaAtivaRef.current = null;
+      pausaAnchorMsRef.current = null;
+      setPausaElapsedSec(0);
 
       // Reativar GPS automaticamente se havia entrega em transporte ou retorno à base ativo
       let contextoGps: any = null;
@@ -1801,7 +1907,28 @@ export default function Entregas() {
         localStorage.removeItem('magicroute_retorno_base');
         localStorage.removeItem('gps_tracking_paused_context');
         localStorage.removeItem('lote_recem_finalizado');
+        sessionStorage.setItem(
+          'magicroute_lote_finalizado_recente',
+          JSON.stringify({ idLote: String(idLote), ts: Date.now() })
+        );
       } catch {}
+
+      // Atualização otimista imediata da situação do lote e encerramento local de pausas
+      fetchVersionRef.current++;
+      pausasVersionRef.current++;
+      const loteConcluidoLista = entregasRef.current.map((e: any) => ({
+        ...e,
+        SituacaoLote: 'Concluido',
+      }));
+      entregasRef.current = loteConcluidoLista;
+      setEntregas(loteConcluidoLista);
+      const nowIsoFim = new Date().toISOString();
+      setPausas(prev =>
+        prev.map((p: any) => (!p.DataHoraFim ? { ...p, DataHoraFim: nowIsoFim, DataHoraFimISO: nowIsoFim } : p))
+      );
+      pausaAtivaRef.current = null;
+      pausaAnchorMsRef.current = null;
+      setPausaElapsedSec(0);
 
       setRetornandoBase(false);
       setEntregaEmTransporte(null);
@@ -1924,7 +2051,10 @@ export default function Entregas() {
     // Gravar evento (com fila offline se sem sinal) e abrir app de navegação
     const chave = buildEntregaChave(entrega);
     gravarEvento(user.codigo, user.codigo, 'InicioEntrega', chave)
-      .then(() => fetchEntregas(true))
+      .then(async () => {
+        await fetchEntregas(true);
+        fetchLoteLogs(true);
+      })
       .catch((err) => {
         console.error('Aviso: falha ao gravar início de entrega (salvo na fila offline):', err);
         enfileirarEventoOffline({
@@ -2048,6 +2178,7 @@ export default function Entregas() {
         navigator.serviceWorker.controller.postMessage({ type: 'CLOSE_TRANSPORT_NOTIFICATION' });
       }
       await fetchEntregas(true);
+      fetchLoteLogs(true);
     } catch (err) {
       console.error('Erro ao cancelar início da entrega:', err);
       alert('Não foi possível cancelar agora (verifique sua conexão com a internet). O rastreamento segue ativo.');
@@ -2184,6 +2315,7 @@ export default function Entregas() {
       entregasRef.current = atualizadas;
       setEntregas(atualizadas);
       await fetchEntregas(true);
+      fetchLoteLogs(true);
     } catch (err) {
       console.error('Erro ao reabrir entrega:', err);
       alert('Não foi possível reabrir a entrega agora. Verifique sua conexão com a internet e tente novamente.');
@@ -2191,26 +2323,46 @@ export default function Entregas() {
   };
 
   const handleFinalizarLote = async () => {
-    if (!user || !idLote) return;
+    if (!user || !idLote || acaoLoteLoading) return;
     if (!window.confirm('Deseja realmente dar baixa / finalizar este lote de entrega?')) return;
+    setAcaoLoteLoading(true);
     try {
       await finalizarLote(user.idEmpresa, idLote, user.nomeUsuario);
-      fetchEntregas();
-      fetchPausas();
-      fetchLoteLogs(true);
+      // Atualização otimista imediata da situação do lote e fechamento de pausas abertas
+      fetchVersionRef.current++;
+      pausasVersionRef.current++;
+      const atualizadas = entregasRef.current.map((e: any) => ({ ...e, SituacaoLote: 'Concluido' }));
+      entregasRef.current = atualizadas;
+      setEntregas(atualizadas);
+      const nowIso = new Date().toISOString();
+      setPausas(prev => prev.map((p: any) => (!p.DataHoraFim ? { ...p, DataHoraFim: nowIso, DataHoraFimISO: nowIso } : p)));
+      pausaAtivaRef.current = null;
+      pausaAnchorMsRef.current = null;
+      setPausaElapsedSec(0);
+      await Promise.all([fetchEntregas(true), fetchPausas(), fetchLoteLogs(true)]);
     } catch (err: any) {
       alert('Erro ao finalizar lote: ' + err.message);
+    } finally {
+      setAcaoLoteLoading(false);
     }
   };
 
   const handleReabrirLote = async () => {
-    if (!user || !idLote) return;
+    if (!user || !idLote || acaoLoteLoading) return;
     if (!window.confirm('Deseja realmente reabrir este lote de entrega?')) return;
+    setAcaoLoteLoading(true);
     try {
       await reabrirLote(user.idEmpresa, idLote, user.nomeUsuario);
-      fetchEntregas();
+      // Atualização otimista imediata da situação do lote para Em Aberto
+      fetchVersionRef.current++;
+      const atualizadas = entregasRef.current.map((e: any) => ({ ...e, SituacaoLote: 'Em Aberto' }));
+      entregasRef.current = atualizadas;
+      setEntregas(atualizadas);
+      await Promise.all([fetchEntregas(true), fetchPausas(), fetchLoteLogs(true)]);
     } catch (err: any) {
       alert('Erro ao reabrir lote: ' + err.message);
+    } finally {
+      setAcaoLoteLoading(false);
     }
   };
 
@@ -3032,16 +3184,18 @@ export default function Entregas() {
             {isLoteConcluido(loteSituacao) ? (
               <button 
                 onClick={handleReabrirLote}
-                style={{ background: '#ffc107', color: '#212529', border: 'none', borderRadius: '8px', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: 600, fontSize: '0.85rem' }}
+                disabled={acaoLoteLoading}
+                style={{ background: '#ffc107', color: '#212529', border: 'none', borderRadius: '8px', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: '8px', cursor: acaoLoteLoading ? 'wait' : 'pointer', opacity: acaoLoteLoading ? 0.7 : 1, fontWeight: 600, fontSize: '0.85rem' }}
               >
-                <RotateCcw size={16} /> Reabrir Lote
+                <RotateCcw size={16} /> {acaoLoteLoading ? 'Reabrindo...' : 'Reabrir Lote'}
               </button>
             ) : (
               <button 
                 onClick={handleFinalizarLote}
-                style={{ background: '#28a745', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: 600, fontSize: '0.85rem', boxShadow: '0 2px 8px rgba(40, 167, 69, 0.2)' }}
+                disabled={acaoLoteLoading}
+                style={{ background: '#28a745', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: '8px', cursor: acaoLoteLoading ? 'wait' : 'pointer', opacity: acaoLoteLoading ? 0.7 : 1, fontWeight: 600, fontSize: '0.85rem', boxShadow: '0 2px 8px rgba(40, 167, 69, 0.2)' }}
               >
-                <CheckCircle2 size={16} /> Dar Baixa no Lote
+                <CheckCircle2 size={16} /> {acaoLoteLoading ? 'Finalizando...' : 'Dar Baixa no Lote'}
               </button>
             )}
           </div>
@@ -5065,7 +5219,7 @@ export default function Entregas() {
               type="button"
               onClick={() => {
                 setShowRotaFinalizadaModal(false);
-                navigate('/inicio');
+                navigate('/inicio', { state: { loteFinalizadoId: String(idLote), refreshTs: Date.now() } });
               }}
               style={{
                 width: '100%',
@@ -5099,7 +5253,7 @@ export default function Entregas() {
         userSelect: 'none',
         width: '100%'
       }}>
-        Versão: 1.2.0 - Retorno à Base &amp; Pausas
+        Versão: 1.0.9 - Atualização Instantânea
       </div>
 
       {/* ── Modal de Seleção de Navegador (Popup Discreto Fundo Branco) ─────── */}

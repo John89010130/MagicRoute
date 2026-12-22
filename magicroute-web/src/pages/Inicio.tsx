@@ -1,18 +1,48 @@
-import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useState, useEffect, useRef } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { buscarEntregasPorData } from '../services/api';
+import { isLoteConcluido } from '../utils/statusEntrega';
 import { Calendar, List, Map, MapPin, Truck, RefreshCw, Package } from 'lucide-react';
 
 export default function Inicio() {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [lotes, setLotes] = useState<any[]>([]);
   const [abaAtiva, setAbaAtiva] = useState<'abertos' | 'finalizados'>('abertos');
   const [loading, setLoading] = useState(true);
-  const fetchLotes = async () => {
+  const fetchVersionRef = useRef<number>(0);
+
+  const aplicarLoteRecemFinalizado = (lista: any[]) => {
+    const navState = (location.state as any) || null;
+    const navFresh =
+      navState?.loteFinalizadoId &&
+      Date.now() - Number(navState.refreshTs || 0) < 15000;
+    let loteFinId: string | null = navFresh ? String(navState.loteFinalizadoId) : null;
+    if (!loteFinId) {
+      try {
+        const raw = sessionStorage.getItem('magicroute_lote_finalizado_recente');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.idLote && Date.now() - Number(parsed.ts || 0) < 15000) {
+            loteFinId = String(parsed.idLote);
+          } else {
+            sessionStorage.removeItem('magicroute_lote_finalizado_recente');
+          }
+        }
+      } catch {}
+    }
+    if (!loteFinId) return lista;
+    return lista.map((l: any) =>
+      String(l.IDLote) === loteFinId ? { ...l, SituacaoLote: 'Concluido', Situacao: 'Concluido' } : l
+    );
+  };
+
+  const fetchLotes = async (silent: boolean = false) => {
     if (!user) return;
-    setLoading(true);
+    const reqVer = ++fetchVersionRef.current;
+    if (!silent) setLoading(true);
     try {
       const result = await buscarEntregasPorData(
         user.idEmpresa,
@@ -21,39 +51,60 @@ export default function Inicio() {
         undefined,
         true // ignorarData
       );
-      setLotes(result || []);
+      if (reqVer !== fetchVersionRef.current) return;
+      const lista = Array.isArray(result) ? result : [];
+      setLotes(aplicarLoteRecemFinalizado(lista));
+      try {
+        const raw = sessionStorage.getItem('magicroute_lote_finalizado_recente');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          const confirmado = lista.find((l: any) => String(l.IDLote) === String(parsed?.idLote));
+          if (!confirmado || isLoteConcluido(confirmado.SituacaoLote || confirmado.Situacao)) {
+            sessionStorage.removeItem('magicroute_lote_finalizado_recente');
+          }
+        }
+      } catch {}
     } catch (err) {
       console.error('Erro ao buscar lotes:', err);
-      setLotes([]);
+      if (!silent && reqVer === fetchVersionRef.current) setLotes([]);
     } finally {
-      setLoading(false);
+      if (!silent && reqVer === fetchVersionRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchLotes();
+    fetchLotes(false);
 
-    const handleFocus = () => {
-      console.log('[Inicio] App ganhou foco/visibilidade. Atualizando lotes...');
-      fetchLotes();
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (document.visibilityState !== 'visible') return;
+        console.log('[Inicio] App ganhou foco/visibilidade. Atualizando lotes...');
+        fetchLotes(true);
+      }, 300);
     };
 
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleFocus);
+    window.addEventListener('focus', handleVisible);
+    document.addEventListener('visibilitychange', handleVisible);
 
     return () => {
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleFocus);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      window.removeEventListener('focus', handleVisible);
+      document.removeEventListener('visibilitychange', handleVisible);
     };
-  }, [user]);
+  }, [user, location.key]);
 
   const handleLoteClick = (lote: any) => {
     navigate(`/entregas?idLote=${lote.IDLote}`);
   };
 
+  const qtdAbertos = lotes.filter(l => !isLoteConcluido(l.SituacaoLote || l.Situacao)).length;
+  const qtdFinalizados = lotes.filter(l => isLoteConcluido(l.SituacaoLote || l.Situacao)).length;
+
   const lotesFiltrados = lotes.filter(l => {
-    const sit = (l.SituacaoLote || l.Situacao || '').toLowerCase();
-    const isFinalizado = sit === 'concluido' || sit === 'concluído' || sit === 'entregue';
+    const isFinalizado = isLoteConcluido(l.SituacaoLote || l.Situacao);
     if (abaAtiva === 'finalizados') return isFinalizado;
     return !isFinalizado;
   });
@@ -84,7 +135,7 @@ export default function Inicio() {
           })()}!
         </p>
         <button 
-          onClick={fetchLotes}
+          onClick={() => fetchLotes(false)}
           style={{
             position: 'absolute',
             left: '16px',
@@ -120,7 +171,7 @@ export default function Inicio() {
             outline: 'none'
           }}
         >
-          Em Aberto
+          Em Aberto ({qtdAbertos})
         </button>
         <button 
           onClick={() => setAbaAtiva('finalizados')}
@@ -137,7 +188,7 @@ export default function Inicio() {
             outline: 'none'
           }}
         >
-          Finalizados
+          Finalizados ({qtdFinalizados})
         </button>
       </div>
 

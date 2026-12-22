@@ -44,9 +44,11 @@ async function apiRequest<T = any>(endpoint: string, options: RequestOptions = {
   let url = `${baseUrl}${endpoint}`;
 
   // Injetar o skip do ngrok como parâmetro de query string (evita OPTIONS preflight CORS blocks)
-  const queryParams = {
+  // Em requisições GET, injeta cache-buster (_t) para impedir cache do CapacitorHttp/Android WebView/proxies
+  const queryParams: Record<string, string | number | undefined> = {
     ...params,
-    'ngrok-skip-browser-warning': 'true'
+    'ngrok-skip-browser-warning': 'true',
+    ...(method === 'GET' ? { _t: String(Date.now()) } : {}),
   };
 
   const searchParams = new URLSearchParams();

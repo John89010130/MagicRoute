@@ -136,7 +136,7 @@ export default function Usuarios() {
         CategoriaCNH: formCategoriaCnh || 'AB'
       });
       setShowAddModal(false);
-      fetchUsuarios();
+      await fetchUsuarios();
     } catch (err: any) {
       console.error(err);
       alert('Erro ao adicionar usuário: ' + (err.message || 'Código duplicado ou inválido.'));
@@ -170,7 +170,7 @@ export default function Usuarios() {
         CategoriaCNH: formCategoriaCnh || 'AB'
       });
       setShowEditModal(false);
-      fetchUsuarios();
+      await fetchUsuarios();
     } catch (err: any) {
       console.error(err);
       alert('Erro ao editar usuário: ' + (err.message || 'Código ou tipo duplicado.'));
@@ -188,7 +188,7 @@ export default function Usuarios() {
         Codigo: Number(u.Codigo),
         TipoPessoa: u.TipoPessoa || u.tipopessoa
       });
-      fetchUsuarios();
+      await fetchUsuarios();
     } catch (err: any) {
       console.error(err);
       alert('Erro ao excluir usuário: ' + err.message);

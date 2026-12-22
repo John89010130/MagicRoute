@@ -38,7 +38,7 @@ export default function Configuracoes() {
     setSucesso('');
     try {
       await salvarConfiguracoes(user.idEmpresa, tempoAtendimento, permiteRoteirizar);
-      setSucesso('Configurações updated successfully!');
+      setSucesso('Configurações salvas com sucesso!');
       setTimeout(() => setSucesso(''), 3000);
     } catch (err: any) {
       alert('Erro ao salvar: ' + err.message);

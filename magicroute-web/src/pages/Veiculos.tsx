@@ -108,7 +108,7 @@ export default function Veiculos() {
         UrlVeiculo: formUrlVeiculo
       });
       setShowAddModal(false);
-      fetchVeiculos();
+      await fetchVeiculos();
     } catch (err: any) {
       console.error(err);
       alert('Erro ao adicionar veículo: ' + err.message);
@@ -134,7 +134,7 @@ export default function Veiculos() {
         UrlVeiculo: formUrlVeiculo
       });
       setShowEditModal(false);
-      fetchVeiculos();
+      await fetchVeiculos();
     } catch (err: any) {
       console.error(err);
       alert('Erro ao editar veículo: ' + err.message);
@@ -151,7 +151,7 @@ export default function Veiculos() {
         IdEmpresa: user.idEmpresa,
         CodigoVeiculo: Number(v.CodigoVeiculo)
       });
-      fetchVeiculos();
+      await fetchVeiculos();
     } catch (err: any) {
       console.error(err);
       alert('Erro ao excluir veículo: ' + err.message);
