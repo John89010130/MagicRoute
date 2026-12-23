@@ -13,6 +13,7 @@ Este documento consolida todas as decisões técnicas, arquitetura, armadilhas r
   - API: `https://api.startapp.net.br/`
   - VPS: `vps10647` (AlmaLinux, 4 vCPU AMD EPYC, 6 GB RAM, 100 GB NVMe, R$ 34,90/mês) rodando via `pm2` em `/magicroute-api`.
 - **Deploy na VPS (1 única linha, preservando `.env` e evitando `cp -i` do AlmaLinux):**
+  - **Regra obrigatória:** sempre que subir alterações no Git (`git push origin main`), gerar e enviar automaticamente na resposta o comando pronto de atualização da VPS abaixo:
   ```bash
   git -C /opt/MagicRoute pull origin main && \cp -rf /opt/MagicRoute/magicroute-api/src /opt/MagicRoute/magicroute-api/package.json /opt/MagicRoute/magicroute-api/package-lock.json /opt/MagicRoute/magicroute-api/tsconfig.json /magicroute-api/ && cd /magicroute-api && npm install && npm run build && pm2 restart all && sleep 3 && curl -s http://localhost:3001/api/health && echo ""
   ```
@@ -61,7 +62,11 @@ Este documento consolida todas as decisões técnicas, arquitetura, armadilhas r
 - **Autenticação e isolamento:** `jwtAuthMiddleware` global + `enforceTenant` + `requireAdmin` nas rotas de gestão + senhas com hash `bcrypt`. Nunca confiar em `IdEmpresa` ou `CodigoMotorista` enviado pelo cliente quando contradizer o JWT.
 - **SQL:** 100% parametrizado via `request.input(...)`.
 - **CORS:** manter `maxAge: 86400` para reduzir rajadas de `OPTIONS` durante polling.
-- **Tabela `LotesPausas`:** criada automaticamente no `startServer()` se não existir.
+- **Tabela `LotesPausas` e coluna `Lotes.LiberadoInicio`:** criadas automaticamente no `startServer()` se não existirem (`LiberadoInicio BIT NOT NULL DEFAULT 0`, usando `EXEC(N'...')` para evitar erro de compilação do batch SQL Server).
+- **Liberação de rota para o motorista (`Lotes.LiberadoInicio`):**
+  - Todo lote novo nasce com `LiberadoInicio = 0` (oculto para o motorista).
+  - Na tela de detalhes do lote (`Entregas.tsx`), entre **Adicionar Entrega** e **Dar Baixa no Lote**, o Admin alterna entre **"Liberar Rota p/ Iniciar"** (`1`) e **"Desabilitar rota do Inicio"** (`0`) via `PATCH /api/entregas/liberar-inicio`.
+  - Consultas de motorista (`/BuscaEntregasData`, `/BuscaEntregasIDLote`, `/api/entregas/por-data`, `/api/entregas/por-lote`, `/api/entregas/lote-info/:idLote`) filtram automaticamente `ISNULL(lot.LiberadoInicio, 0) = 1`.
 - **Stored Procedure `GravaDataEvento`:** após executá-la, reforçar com `UPDATE` explícito parametrizado em `LotesEntregas.StatusEntrega` (com checagem de ownership do motorista) para garantir persistência imediata do status.
 
 ---

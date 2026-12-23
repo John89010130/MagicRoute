@@ -577,17 +577,31 @@ export default function Rotas() {
                         {entregue}/{total} entregas
                       </td>
                       <td style={{ padding: '16px 8px' }}>
-                        <span style={{
-                          background: badgeBg,
-                          color: badgeColor,
-                          fontSize: '0.75rem',
-                          fontWeight: 700,
-                          padding: '4px 12px',
-                          borderRadius: '20px',
-                          display: 'inline-block'
-                        }}>
-                          {statusTexto}
-                        </span>
+                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                          <span style={{
+                            background: badgeBg,
+                            color: badgeColor,
+                            fontSize: '0.75rem',
+                            fontWeight: 700,
+                            padding: '4px 12px',
+                            borderRadius: '20px',
+                            display: 'inline-block'
+                          }}>
+                            {statusTexto}
+                          </span>
+                          <span style={{
+                            background: Number(rota.LiberadoInicio) === 1 ? 'rgba(2, 132, 199, 0.1)' : '#f8f9fa',
+                            color: Number(rota.LiberadoInicio) === 1 ? '#0369a1' : '#868e96',
+                            border: Number(rota.LiberadoInicio) === 1 ? '1px solid rgba(2, 132, 199, 0.22)' : '1px solid #e9ecef',
+                            fontSize: '0.68rem',
+                            fontWeight: 700,
+                            padding: '2px 8px',
+                            borderRadius: '12px',
+                            display: 'inline-block'
+                          }}>
+                            {Number(rota.LiberadoInicio) === 1 ? 'Liberada p/ Motorista' : 'Não liberada'}
+                          </span>
+                        </div>
                       </td>
                       <td style={{ padding: '16px 8px', textAlign: 'center' }}>
                         <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>

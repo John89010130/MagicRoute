@@ -272,6 +272,10 @@ app.get('/BuscaEntregasData', async (req: Request, res: Response) => {
       whereConds.push('lot.CodigoMotorista = @codMot');
     }
 
+    if (isMotoristaSession(req)) {
+      whereConds.push('ISNULL(lot.LiberadoInicio, 0) = 1');
+    }
+
     const incluirEmAndamento = req.query.incluirEmAndamento === 'true';
 
     if (req.query.ignorarData !== 'true' && dInicialISO) {
@@ -313,7 +317,8 @@ app.get('/BuscaEntregasData', async (req: Request, res: Response) => {
         COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('EM TRANSPORTE', 'EM_ROTA', 'EM ROTA', 'EM PROGRESSO', 'EM ANDAMENTO') THEN ent.NumeroPedido END) AS EmTransporte,
         COUNT(DISTINCT ent.NumeroPedido) AS Total,
         ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
-        lot.StatusRoteirizacao
+        lot.StatusRoteirizacao,
+        CAST(ISNULL(lot.LiberadoInicio, 0) AS INT) AS LiberadoInicio
       FROM startapp_magicroute..Lotes lot
       LEFT JOIN startapp_magicroute..Usuarios u ON u.IDEmpresa = lot.IDEmpresa AND u.Codigo = CAST(lot.CodigoMotorista AS NVARCHAR) AND u.TipoPessoa IN ('M', 'A/M')
       LEFT JOIN startapp_magicroute..Veiculos vei ON vei.IdEmpresa = lot.IDEmpresa AND vei.CodigoVeiculo = lot.CodigoVeiculo
@@ -321,7 +326,7 @@ app.get('/BuscaEntregasData', async (req: Request, res: Response) => {
       LEFT JOIN startapp_magicroute..Locais locChegada ON locChegada.IDEmpresa = lot.IDEmpresa AND locChegada.CodigoLocal = lot.CodigoLocalChegada
       LEFT JOIN startapp_magicroute..LotesEntregas ent ON ent.IDEmpresa = lot.IDEmpresa AND ent.IDLote = lot.IDLote
       WHERE ${whereConds.join(' AND ')}
-      GROUP BY lot.IDLote, lot.IDEmpresa, lot.DataLote, lot.CodigoMotorista, lot.HoraSaidaPrevista, lot.HoraRetornoPrevista, lot.Situacao, lot.StatusRoteirizacao
+      GROUP BY lot.IDLote, lot.IDEmpresa, lot.DataLote, lot.CodigoMotorista, lot.HoraSaidaPrevista, lot.HoraRetornoPrevista, lot.Situacao, lot.StatusRoteirizacao, lot.LiberadoInicio
       ORDER BY CASE WHEN COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('EM TRANSPORTE', 'EM_ROTA', 'EM ROTA', 'EM PROGRESSO', 'EM ANDAMENTO') THEN ent.NumeroPedido END) > 0 THEN 0 ELSE 1 END, lot.IDLote DESC
     `);
 
@@ -357,11 +362,15 @@ app.get('/BuscaEntregasIDLote', async (req: Request, res: Response) => {
       request.input('codMot', sql.Int, codMot);
       filterQuery += ' AND ent.CodigoMotorista = @codMot';
     }
+    if (isMotoristaSession(req)) {
+      filterQuery += ' AND ISNULL(lot.LiberadoInicio, 0) = 1';
+    }
 
     const result = await request.query(`
       SELECT
         ent.*,
         ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
+        CAST(ISNULL(lot.LiberadoInicio, 0) AS INT) AS LiberadoInicio,
         lot.Observacoes AS ObservacoesLote,
         COALESCE(locCheg.NomeLocal, locSaida.NomeLocal) AS NomeLocalChegadaBase,
         COALESCE(locCheg.Endereco, locSaida.Endereco) AS EnderecoLocalChegadaBase,
@@ -1705,6 +1714,39 @@ async function startServer() {
       console.log('✅ Migração de banco: Coluna PermiteMotoristaRoteirizar verificada/criada.');
     } catch (migErr) {
       console.error('⚠️ Falha ao verificar/adicionar coluna PermiteMotoristaRoteirizar:', migErr);
+    }
+
+    // Migração de banco: adicionar coluna LiberadoInicio em Lotes se não existir
+    try {
+      await pool.request().query(`
+        IF NOT EXISTS (
+            SELECT * FROM sys.columns
+            WHERE object_id = OBJECT_ID('startapp_magicroute..Lotes')
+              AND name = 'LiberadoInicio'
+        )
+        BEGIN
+            ALTER TABLE startapp_magicroute..Lotes ADD LiberadoInicio BIT NOT NULL DEFAULT 0;
+
+            -- Preservar visibilidade de lotes já concluídos ou com entregas em andamento (EXEC evita erro de compilação do batch no SQL Server)
+            EXEC(N'
+              UPDATE lot
+              SET LiberadoInicio = 1
+              FROM startapp_magicroute..Lotes lot
+              WHERE UPPER(LTRIM(RTRIM(ISNULL(lot.Situacao, '''')))) IN (''CONCLUIDO'', ''CONCLUÍDO'', ''FINALIZADO'', ''FINALIZADA'')
+                 OR EXISTS (
+                     SELECT 1 FROM startapp_magicroute..LotesEntregas le
+                     WHERE le.IDEmpresa = lot.IDEmpresa
+                       AND le.IDLote = lot.IDLote
+                       AND UPPER(LTRIM(RTRIM(ISNULL(le.StatusEntrega, '''')))) IN (
+                           ''EM TRANSPORTE'', ''EM_ROTA'', ''EM ROTA'', ''EM PROGRESSO'', ''EM ANDAMENTO''
+                       )
+                 );
+            ');
+        END
+      `);
+      console.log('✅ Migração de banco: Coluna Lotes.LiberadoInicio verificada/criada.');
+    } catch (libMigErr) {
+      console.error('⚠️ Falha ao verificar/adicionar coluna Lotes.LiberadoInicio:', libMigErr);
     }
 
     // Migração de banco: criar tabela LotesPausas e índice IX_LotesPausas_Empresa_Lote

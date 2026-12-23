@@ -38,6 +38,9 @@ router.get('/por-data', async (req, res) => {
             request.input('codMot', mssql_1.default.Int, codMot);
             whereConds.push('lot.CodigoMotorista = @codMot');
         }
+        if (isMotoristaSessao) {
+            whereConds.push('ISNULL(lot.LiberadoInicio, 0) = 1');
+        }
         const incluirEmAndamento = req.query.incluirEmAndamento === 'true';
         if (dataInicial) {
             request.input('dataInicial', mssql_1.default.VarChar(20), dataInicial);
@@ -77,7 +80,8 @@ router.get('/por-data', async (req, res) => {
         COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('EM TRANSPORTE', 'EM_ROTA', 'EM ROTA', 'EM PROGRESSO', 'EM ANDAMENTO') THEN ent.NumeroPedido END) AS EmTransporte,
         COUNT(DISTINCT ent.NumeroPedido) AS Total,
         ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
-        lot.StatusRoteirizacao
+        lot.StatusRoteirizacao,
+        CAST(ISNULL(lot.LiberadoInicio, 0) AS INT) AS LiberadoInicio
       FROM startapp_magicroute..Lotes lot
       LEFT JOIN startapp_magicroute..Usuarios u ON u.IDEmpresa = lot.IDEmpresa AND u.Codigo = CAST(lot.CodigoMotorista AS NVARCHAR) AND u.TipoPessoa IN ('M', 'A/M')
       LEFT JOIN startapp_magicroute..Veiculos vei ON vei.IdEmpresa = lot.IDEmpresa AND vei.CodigoVeiculo = lot.CodigoVeiculo
@@ -85,7 +89,7 @@ router.get('/por-data', async (req, res) => {
       LEFT JOIN startapp_magicroute..Locais locChegada ON locChegada.IDEmpresa = lot.IDEmpresa AND locChegada.CodigoLocal = lot.CodigoLocalChegada
       LEFT JOIN startapp_magicroute..LotesEntregas ent ON ent.IDEmpresa = lot.IDEmpresa AND ent.IDLote = lot.IDLote
       WHERE ${whereConds.join(' AND ')}
-      GROUP BY lot.IDLote, lot.IDEmpresa, lot.DataLote, lot.CodigoMotorista, lot.HoraSaidaPrevista, lot.HoraRetornoPrevista, lot.Situacao, lot.StatusRoteirizacao
+      GROUP BY lot.IDLote, lot.IDEmpresa, lot.DataLote, lot.CodigoMotorista, lot.HoraSaidaPrevista, lot.HoraRetornoPrevista, lot.Situacao, lot.StatusRoteirizacao, lot.LiberadoInicio
       ORDER BY CASE WHEN COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('EM TRANSPORTE', 'EM_ROTA', 'EM ROTA', 'EM PROGRESSO', 'EM ANDAMENTO') THEN ent.NumeroPedido END) > 0 THEN 0 ELSE 1 END, lot.IDLote DESC
     `);
         res.json(result.recordset);
@@ -109,13 +113,16 @@ router.get('/por-lote', async (req, res) => {
             return res.status(400).json({ mensagem: 'Parâmetros obrigatórios ausentes ou inválidos.' });
         }
         const pool = await (0, database_1.getPool)();
+        const filterLiberado = isMotoristaSessao ? ' AND ISNULL(lot.LiberadoInicio, 0) = 1' : '';
         const result = await pool.request()
             .input('idEmpresa', mssql_1.default.Int, idEmpresa)
             .input('codigoMotorista', mssql_1.default.Int, codigoMotorista)
             .input('idLote', mssql_1.default.Int, idLote)
             .query(`
-        SELECT * FROM startapp_magicroute..Entregas ent
-        WHERE ent.IDEmpresa = @idEmpresa AND ent.CodigoMotorista = @codigoMotorista AND ent.IDLote = @idLote
+        SELECT ent.*, CAST(ISNULL(lot.LiberadoInicio, 0) AS INT) AS LiberadoInicio
+        FROM startapp_magicroute..Entregas ent
+        LEFT JOIN startapp_magicroute..Lotes lot ON lot.IDEmpresa = ent.IDEmpresa AND lot.IDLote = ent.IDLote
+        WHERE ent.IDEmpresa = @idEmpresa AND ent.CodigoMotorista = @codigoMotorista AND ent.IDLote = @idLote${filterLiberado}
         ORDER BY ent.SequenciaRoteirizada, ent.SequenciaOriginal ASC
       `);
         res.json(result.recordset);
@@ -1727,6 +1734,105 @@ router.patch('/reabrir-lote', auth_1.requireAdmin, async (req, res) => {
     catch (err) {
         console.error('[ENTREGAS reabrir-lote]', err?.message);
         res.status(500).json({ sucesso: false, mensagem: 'Erro ao reabrir lote.' });
+    }
+});
+/**
+ * GET /api/entregas/lote-info/:idLote
+ * Retorna metadados básicos do lote direto da tabela Lotes (inclusive quando ainda não há entregas)
+ */
+router.get('/lote-info/:idLote', async (req, res) => {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.params.idLote);
+    if (!idEmpresa || !idLote || isNaN(idLote)) {
+        return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+    }
+    try {
+        const isMotoristaSessao = req.auth?.tipoPessoaAtivo === 'Motorista' || String(req.auth?.tipoPessoa || '').toUpperCase() === 'M';
+        const pool = await (0, database_1.getPool)();
+        const request = pool.request()
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote);
+        let extraWhere = '';
+        if (isMotoristaSessao) {
+            request.input('codMot', mssql_1.default.Int, Number(req.auth?.codigo || 0));
+            extraWhere = ' AND CodigoMotorista = @codMot AND ISNULL(LiberadoInicio, 0) = 1';
+        }
+        const result = await request.query(`
+      SELECT
+        IDLote,
+        IDEmpresa,
+        DataLote,
+        CodigoMotorista,
+        ISNULL(Situacao, 'Em Aberto') AS SituacaoLote,
+        HoraSaidaPrevista,
+        HoraRetornoPrevista,
+        TempoAtendimento,
+        Observacoes,
+        CAST(ISNULL(LiberadoInicio, 0) AS INT) AS LiberadoInicio
+      FROM startapp_magicroute..Lotes
+      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote${extraWhere}
+    `);
+        if (!result.recordset || result.recordset.length === 0) {
+            return res.status(404).json({ sucesso: false, mensagem: 'Lote não encontrado.' });
+        }
+        res.json(result.recordset[0]);
+    }
+    catch (err) {
+        console.error('[ENTREGAS lote-info]', err?.message);
+        res.status(500).json({ sucesso: false, mensagem: 'Erro ao buscar informações do lote.' });
+    }
+});
+/**
+ * PATCH /api/entregas/liberar-inicio
+ * Libera (1) ou desabilita (0) a rota para aparecer na tela inicial do motorista (Admin)
+ */
+router.patch('/liberar-inicio', auth_1.requireAdmin, async (req, res) => {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const idLote = Number(req.body.IDLote);
+    const rawLiberado = req.body.LiberadoInicio;
+    const liberadoNum = rawLiberado === true || rawLiberado === 1 || rawLiberado === '1' || rawLiberado === 'true' ? 1 : 0;
+    if (!idEmpresa || !idLote || isNaN(idLote)) {
+        return res.status(400).json({ sucesso: false, mensagem: 'Faltam parâmetros obrigatórios.' });
+    }
+    try {
+        const pool = await (0, database_1.getPool)();
+        const updateRes = await pool.request()
+            .input('liberado', mssql_1.default.Bit, liberadoNum)
+            .input('idEmpresa', mssql_1.default.Int, idEmpresa)
+            .input('idLote', mssql_1.default.Int, idLote)
+            .query(`
+        UPDATE startapp_magicroute..Lotes
+        SET LiberadoInicio = @liberado
+        WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+      `);
+        if (!updateRes.rowsAffected || updateRes.rowsAffected[0] === 0) {
+            return res.status(404).json({ sucesso: false, mensagem: 'Lote não encontrado.' });
+        }
+        try {
+            await (0, logs_routes_1.registrarLogInterno)({
+                idEmpresa,
+                idLote,
+                usuario: req.auth?.nomeUsuario || req.body.UsuarioNome || 'Admin',
+                tipoAcao: 'ALTERACAO_ADM',
+                descricao: liberadoNum === 1
+                    ? `Liberou a rota do Lote #${idLote} para o motorista iniciar.`
+                    : `Desabilitou a rota do Lote #${idLote} da tela inicial do motorista.`
+            });
+        }
+        catch (logErr) {
+            console.error('Erro ao registrar log de liberação:', logErr);
+        }
+        res.json({
+            sucesso: true,
+            LiberadoInicio: liberadoNum,
+            mensagem: liberadoNum === 1
+                ? 'Rota liberada para o motorista iniciar.'
+                : 'Rota desabilitada da tela inicial do motorista.'
+        });
+    }
+    catch (err) {
+        console.error('[ENTREGAS liberar-inicio]', err?.message);
+        res.status(500).json({ sucesso: false, mensagem: 'Erro ao atualizar liberação da rota.' });
     }
 });
 // ==========================================

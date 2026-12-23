@@ -485,6 +485,29 @@ export async function reabrirLote(idEmpresa: string, idLote: string, usuarioNome
   });
 }
 
+export async function buscarInfoLote(idLote: string | number) {
+  return apiRequest(`/api/entregas/lote-info/${idLote}`, {
+    method: 'GET',
+  });
+}
+
+export async function alterarLiberacaoInicioLote(
+  idEmpresa: string,
+  idLote: string,
+  liberadoInicio: 0 | 1,
+  usuarioNome: string
+) {
+  return apiRequest('/api/entregas/liberar-inicio', {
+    method: 'PATCH',
+    body: {
+      IDEmpresa: idEmpresa,
+      IDLote: idLote,
+      LiberadoInicio: liberadoInicio,
+      UsuarioNome: usuarioNome,
+    },
+  });
+}
+
 // ==========================================
 // Retorno à Base, Finalização pelo Motorista e Pausas
 // ==========================================

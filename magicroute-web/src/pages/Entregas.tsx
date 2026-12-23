@@ -2,8 +2,8 @@ import { useState, useEffect, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { buscarEntregasPorLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote, iniciarRetornoBase, motoristaFinalizarRota, buscarPausasLote, iniciarPausaLote, finalizarPausaLote } from '../services/api';
-import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, Pause, Play, Home, Clock, ArrowRight, Flag } from 'lucide-react';
+import { buscarEntregasPorLote, buscarInfoLote, alterarLiberacaoInicioLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote, iniciarRetornoBase, motoristaFinalizarRota, buscarPausasLote, iniciarPausaLote, finalizarPausaLote } from '../services/api';
+import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, Pause, Play, Home, Clock, ArrowRight, Flag, Send, EyeOff } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { adicionarGpsLog, ativarModoPiP, setEntregaAtivaPiP, abrirNavegacaoNativaComPiP } from '../hooks/useGpsTracker';
 import { imprimirRomaneioLote } from '../utils/imprimirRomaneio';
@@ -98,6 +98,9 @@ export default function Entregas() {
   const [pausaDescricao, setPausaDescricao] = useState<string>('');
   const [pausaLoading, setPausaLoading] = useState<boolean>(false);
   const [acaoLoteLoading, setAcaoLoteLoading] = useState<boolean>(false);
+  const [liberadoInicio, setLiberadoInicio] = useState<number>(0);
+  const [liberacaoLoading, setLiberacaoLoading] = useState<boolean>(false);
+  const [loteSituacaoFallback, setLoteSituacaoFallback] = useState<string>('Em Aberto');
   const [pausaElapsedSec, setPausaElapsedSec] = useState<number>(0);
   const pausaAnchorMsRef = useRef<number | null>(null);
   const pausasVersionRef = useRef<number>(0);
@@ -1287,6 +1290,8 @@ export default function Entregas() {
 
       if (sorted && sorted.length > 0) {
         const situacaoAtual = String(sorted[0].SituacaoLote || 'Em Aberto');
+        setLoteSituacaoFallback(situacaoAtual);
+        setLiberadoInicio(Number(sorted[0].LiberadoInicio) === 1 ? 1 : 0);
         const todasTratadasLista = sorted.every((e: any) => isStatusTratada(e.StatusEntrega || e.SITUACAOENTREGA));
         if (isLoteConcluido(situacaoAtual) || !todasTratadasLista) {
           setRetornandoBase(false);
@@ -1320,6 +1325,27 @@ export default function Entregas() {
           } catch (e) {
             console.error('Erro ao formatar DataLote:', e);
           }
+        }
+      } else if (isAdmFetch) {
+        try {
+          const info = await buscarInfoLote(idLote);
+          if (reqVersion !== fetchVersionRef.current) return;
+          if (info) {
+            setLiberadoInicio(Number(info.LiberadoInicio) === 1 ? 1 : 0);
+            setLoteSituacaoFallback(String(info.SituacaoLote || 'Em Aberto'));
+            if (info.HoraSaidaPrevista) setFormHoraSaida(String(info.HoraSaidaPrevista).substring(0, 5));
+            if (info.TempoAtendimento !== undefined && info.TempoAtendimento !== null) {
+              setFormTempoAtendimento(String(info.TempoAtendimento));
+            }
+            if (info.CodigoMotorista) setSelectedMotorista(String(info.CodigoMotorista));
+            if (info.DataLote) {
+              try {
+                setFormDataLote(new Date(info.DataLote).toISOString().split('T')[0]);
+              } catch {}
+            }
+          }
+        } catch (infoErr) {
+          console.warn('Não foi possível buscar metadados do lote vazio:', infoErr);
         }
       }
     } catch (err) {
@@ -2322,6 +2348,25 @@ export default function Entregas() {
     }
   };
 
+  const handleAlterarLiberacaoInicio = async (novoValor: 0 | 1) => {
+    if (!user || !idLote || liberacaoLoading) return;
+    setLiberacaoLoading(true);
+    try {
+      await alterarLiberacaoInicioLote(user.idEmpresa, idLote, novoValor, user.nomeUsuario);
+      // Atualização otimista imediata da flag LiberadoInicio
+      fetchVersionRef.current++;
+      setLiberadoInicio(novoValor);
+      const atualizadas = entregasRef.current.map((e: any) => ({ ...e, LiberadoInicio: novoValor }));
+      entregasRef.current = atualizadas;
+      setEntregas(atualizadas);
+      await Promise.all([fetchEntregas(true), fetchLoteLogs(true)]);
+    } catch (err: any) {
+      alert('Erro ao atualizar liberação da rota: ' + err.message);
+    } finally {
+      setLiberacaoLoading(false);
+    }
+  };
+
   const handleFinalizarLote = async () => {
     if (!user || !idLote || acaoLoteLoading) return;
     if (!window.confirm('Deseja realmente dar baixa / finalizar este lote de entrega?')) return;
@@ -2553,7 +2598,7 @@ export default function Entregas() {
   };
 
   const isAdm = user?.tipoPessoaAtivo === 'Administrador';
-  const loteSituacao = entregas.length > 0 ? (entregas[0].SituacaoLote || 'Em Aberto') : 'Em Aberto';
+  const loteSituacao = entregas.length > 0 ? (entregas[0].SituacaoLote || 'Em Aberto') : loteSituacaoFallback;
 
   const formatCPF_CNPJ = (val: string) => {
     let v = val.replace(/\D/g, "");
@@ -3180,6 +3225,26 @@ export default function Entregas() {
             >
               <Plus size={16} /> Adicionar Entrega
             </button>
+
+            {liberadoInicio === 1 ? (
+              <button
+                onClick={() => handleAlterarLiberacaoInicio(0)}
+                disabled={liberacaoLoading}
+                style={{ background: '#e8590c', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: '8px', cursor: liberacaoLoading ? 'wait' : 'pointer', opacity: liberacaoLoading ? 0.7 : 1, fontWeight: 600, fontSize: '0.85rem', boxShadow: '0 2px 8px rgba(232, 89, 12, 0.22)' }}
+                title="Ocultar esta rota da tela inicial do motorista"
+              >
+                <EyeOff size={16} /> {liberacaoLoading ? 'Desabilitando...' : 'Desabilitar rota do Inicio'}
+              </button>
+            ) : (
+              <button
+                onClick={() => handleAlterarLiberacaoInicio(1)}
+                disabled={liberacaoLoading}
+                style={{ background: '#0284c7', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: '8px', cursor: liberacaoLoading ? 'wait' : 'pointer', opacity: liberacaoLoading ? 0.7 : 1, fontWeight: 600, fontSize: '0.85rem', boxShadow: '0 2px 8px rgba(2, 132, 199, 0.22)' }}
+                title="Liberar esta rota para aparecer ao motorista"
+              >
+                <Send size={16} /> {liberacaoLoading ? 'Liberando...' : 'Liberar Rota p/ Iniciar'}
+              </button>
+            )}
 
             {isLoteConcluido(loteSituacao) ? (
               <button 
