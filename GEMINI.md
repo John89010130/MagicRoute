@@ -1,0 +1,97 @@
+# Aprendizados e Regras do Projeto — MagicRoute
+
+Este documento consolida todas as decisões técnicas, arquitetura, armadilhas resolvidas e regras de negócio aprendidas em produção no **MagicRoute** (Web, API e APK Android).
+
+---
+
+## 1. Arquitetura, Caminhos e Deploy
+- **Repositório raiz:** `C:\Users\TID-ERIC\Desktop\VisualCode\MagicRoute` (`origin/main`: `https://github.com/John89010130/MagicRoute.git`).
+- **Backend (`magicroute-api`):** Node.js + Express + TypeScript + SQL Server (`startapp_magicroute` em `184.107.160.127`).
+- **Frontend + App Android (`magicroute-web`):** React + Vite + TypeScript + Capacitor Android (`magicroute-web/android`).
+- **Produção:**
+  - Web: `https://magicroute.startapp.net.br/`
+  - API: `https://api.startapp.net.br/`
+  - VPS: `vps10647` (AlmaLinux, 4 vCPU AMD EPYC, 6 GB RAM, 100 GB NVMe, R$ 34,90/mês) rodando via `pm2` em `/magicroute-api`.
+- **Deploy na VPS (1 única linha, preservando `.env` e evitando `cp -i` do AlmaLinux):**
+  ```bash
+  git -C /opt/MagicRoute pull origin main && \cp -rf /opt/MagicRoute/magicroute-api/src /opt/MagicRoute/magicroute-api/package.json /opt/MagicRoute/magicroute-api/package-lock.json /opt/MagicRoute/magicroute-api/tsconfig.json /magicroute-api/ && cd /magicroute-api && npm install && npm run build && pm2 restart all && sleep 3 && curl -s http://localhost:3001/api/health && echo ""
+  ```
+- **Git Push no Windows:** tentar rodar `git push origin main` diretamente no terminal primeiro (com `GCM_INTERACTIVE=never`). Só pedir ao usuário se o Git Credential Manager bloquear por exigir janela interativa de autenticação.
+
+---
+
+## 2. Build do APK Android e Versionamento
+- **Variáveis obrigatórias no PowerShell para compilar com Gradle no Windows:**
+  ```powershell
+  $env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+  $env:GRADLE_USER_HOME="C:\Users\TID-ERIC\.gradle-mr"
+  .\gradlew.bat assembleDebug --project-cache-dir "C:\Users\TID-ERIC\.gradle-mr\proj-cache" --no-daemon
+  ```
+- Sempre copiar o APK gerado (`magicroute-web/android/app/build/outputs/apk/debug/app-debug.apk`) para a raiz `app-debug.apk`.
+- Sempre atualizar os **3 arquivos de versão juntos** a cada release:
+  1. `magicroute-web/android/app/build.gradle` (`versionCode` e `versionName`)
+  2. `magicroute-web/src/components/AppUpdater.tsx` (`CURRENT_APP_VERSION` e `CURRENT_VERSION_CODE`)
+  3. `version.json` na raiz do repositório
+- O modal de atualização (`AppUpdater.tsx`) só deve aparecer no APK nativo Android (`Capacitor.isNativePlatform()`), lendo o `version.json` raw do GitHub.
+- O ícone e splash do APK usam o logo oficial da MagicRoute.
+
+---
+
+## 3. Blindagem Anti-Cache e Atualização Instantânea de Tela (CRÍTICO)
+- **Armadilha descoberta em produção:** `CapacitorHttp: { enabled: true }` (`capacitor.config.ts`) intercepta `window.fetch` usando `HttpURLConnection` nativo do Android e **ignora `fetchOptions.cache = 'no-store'`**. Sem proteção, chamadas `GET` logo após `POST`/`PATCH`/`DELETE` devolvem respostas velhas em cache até sair da tela e entrar novamente.
+- **Regra obrigatória em 3 camadas:**
+  1. **API (`magicroute-api/src/index.ts`):** manter `app.set('etag', false)` e middleware global com `Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate`, `Pragma: no-cache`, `Expires: 0`, `Surrogate-Control: no-store`.
+  2. **Cliente HTTP (`magicroute-web/src/services/api.ts`):** injetar `_t: String(Date.now())` na query string de **toda** requisição `GET` (não adicionar headers novos que quebrem CORS preflight).
+  3. **Service Worker (`magicroute-web/index.html` e `public/sw.js`):** nunca registrar `sw.js` dentro do APK nativo Capacitor — e quando `isCapacitorNative === true`, chamar `getRegistrations().forEach(r => r.unregister())` + limpar `caches` para remover SW antigo em upgrades por cima. No Web PWA, ignorar no `sw.js` qualquer requisição não-GET, de origem externa, de API ou que contenha `_t`.
+- **Regra obrigatória nos botões de ação (React):**
+  - Todo handler que muda situação (Pausar, Retomar, Iniciar/Finalizar/Cancelar/Reabrir Entrega, Finalizar Rota na Base, Dar Baixa/Reabrir Lote, Editar/Excluir) deve aplicar **atualização otimista imediata** no estado local (usando o registro retornado pelo `POST` quando existir) + controle de versão (`fetchVersionRef` / `pausasVersionRef`) para descartar respostas `GET` antigas em voo.
+  - Em listas com abas (`Inicio.tsx`, `Rotas.tsx`), recarregar no `useEffect` usando `location.key` e no evento `visibilitychange` somente quando `document.visibilityState === 'visible'` com debounce (~300 ms).
+  - Qualquer sinal temporário entre telas (como `loteFinalizadoId` em `Inicio.tsx`) deve ter TTL curto (ex.: 15 s) para nunca mascarar uma reabertura feita pelo Admin.
+
+---
+
+## 4. GPS em Segundo Plano e Picture-in-Picture (PiP) no Android
+- Quando o motorista abre Waze ou Google Maps, o Android congela o `navigator.geolocation` da WebView após 3–4 envios.
+- **Solução ativa:** serviço nativo Java `MagicGpsService` (Foreground Service) + `MagicPipPlugin` (Picture-in-Picture com `FLAG_ACTIVITY_NEW_TASK`). Não gera custo extra de API (envia coordenadas GPS nativas direto para a própria API).
+- Ao pausar rota: salvar `gps_tracking_paused_context` no `localStorage` e parar GPS; ao retomar (ou iniciar entrega/retorno), restaurar automaticamente o rastreamento.
+
+---
+
+## 5. Segurança, Multi-Tenant e Banco de Dados
+- **Autenticação e isolamento:** `jwtAuthMiddleware` global + `enforceTenant` + `requireAdmin` nas rotas de gestão + senhas com hash `bcrypt`. Nunca confiar em `IdEmpresa` ou `CodigoMotorista` enviado pelo cliente quando contradizer o JWT.
+- **SQL:** 100% parametrizado via `request.input(...)`.
+- **CORS:** manter `maxAge: 86400` para reduzir rajadas de `OPTIONS` durante polling.
+- **Tabela `LotesPausas`:** criada automaticamente no `startServer()` se não existir.
+- **Stored Procedure `GravaDataEvento`:** após executá-la, reforçar com `UPDATE` explícito parametrizado em `LotesEntregas.StatusEntrega` (com checagem de ownership do motorista) para garantir persistência imediata do status.
+
+---
+
+## 6. Regras de Negócio — Fluxo do Motorista e Painel Admin
+- **Normalização de status (`magicroute-web/src/utils/statusEntrega.ts`):**
+  - `"Não Entregue"`, `"Não Realizada"`, `"Insucesso"`, `"Devolvida"`, `"Recusada"` **NUNCA** podem ser contadas como `"Entregue"`.
+  - `"Em Progresso"`, `"Em Transporte"`, `"Em Rota"`, `"Em Andamento"` são todos tratados como status ativo/em andamento no Dashboard, Rotas e Mapa.
+  - `isLoteConcluido` reconhece `concluido`, `concluído`, `finalizado`, `finalizada`, `entregue`.
+- **Identificação de entregas:** usar `NumeroPedido` (+ `SequenciaOriginal`/`NrNotaFiscal`), não apenas `NrNotaFiscal`.
+- **Retorno à Base em 2 etapas:**
+  1. Ao concluir todas as entregas, exibir modal **"Parabéns!"** convidando a **Iniciar Retorno à Base** (sem encerrar o lote automaticamente).
+  2. Durante o retorno (GPS com `NumeroPedido = 'RETORNO'`), exibir banner azul com botão **"Cheguei na Base — Finalizar Rota"** — somente ao confirmar a chegada na base o lote vira `Concluido` e eventuais pausas abertas são encerradas.
+- **Próxima entrega:** ao clicar em **Entrega Realizada**, atualizar a tela na hora e perguntar imediatamente se deseja iniciar a próxima parada pendente.
+- **Pausas na rota:** botão flutuante amarelo **Pausar** (motivos: Abastecimento, Alimentação, Descanso, Manutenção, Outro com descrição obrigatória) que vira verde **Retomar • MM:SS**; pausas ficam registradas na lista do motorista e no painel do Admin.
+- **Acompanhamento ao vivo:** no Dashboard, rotas em andamento aparecem mesmo quando a `DataLote` não é hoje (`incluirEmAndamento=true`), com botão **"Ver ao vivo"** levando ao Mapa com `focarMotorista=true`.
+
+---
+
+## 7. Mapas, Roteirização e Geocodificação
+- **Rotas com mais de 25 paradas:** dividir chamadas do Google Directions em blocos de até 23 waypoints (`CHUNK_SIZE = 23`), renderizar com `PolylineF` e cachear por assinatura de coordenadas (`lastRouteSigRef`) para não recalcular nem piscar no polling de 5s.
+- **Geocodificação:** sempre usar a **UF real** do endereço (evitar viés fixo de SP) e manter cache de tentativas falhas (`GEOCODE_TTL_MS = 15 min`) para não queimar cota da API do Google.
+- **Romaneio de lote:** layout A4 paisagem profissional com todos os dados do lote, veículo, motorista e paradas.
+
+---
+
+## 8. Integração ERP SCI / CADREL e Implantação Eletroaço (Cliente 737)
+- **Banco ERP de referência:** `192.168.14.1\TIDSCI`; depósito de saída fica no cadastro da loja `Emp04` (tabela `empresas`).
+- **Importação via Excel (sem API):** cargas exportadas pelo CADREL (`Carga.app > Mostra Rotas > Imprime Romaneio`) podem ser importadas diretamente pela tela de Rotas (cria ou atualiza lotes existentes). Atenção à passagem do parâmetro `@Carga` quando o relatório CADREL é chamado a partir do módulo `Carga.app`.
+- **Comparativos de economia de rota:**
+  - A ordem original do cliente no ERP fica em `CargaPedidos.LongLivre1`.
+  - Sempre manter **uma linha única por carga** (sem duplicar registros) nos relatórios comparativos de km, tempo e economia de combustível.
+- **Padrão visual de propostas/relatórios:** usar identidade Startapp + logo MagicRoute (`padrao-pdf-startapp/`), linguagem técnica e objetiva voltada a provar retorno real com números do cliente.
