@@ -11,4 +11,9 @@ bin/
 obj/
 *.log
 # *.apk
+# Chaves e bundles de assinatura Android (nunca comitar no Git)
+*.jks
+*.keystore
+keystore.properties
+*.aab
 

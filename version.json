@@ -1,8 +1,8 @@
 {
-  "version": "1.0.9",
-  "versionCode": 10,
-  "releaseDate": "2026-12-22",
-  "title": "MagicRoute v1.0.9 — Atualização Instantânea de Botões e Situações",
-  "notes": "• Correção definitiva de cache HTTP no app Android (CapacitorHttp) e API: todos os botões de ação agora atualizam a tela na hora, sem precisar sair e entrar novamente.\n• Pausar e Retomar rota atualizam botão, banner e cronômetro instantaneamente.\n• Finalizar rota na base já atualiza Minhas Entregas (Em Aberto / Finalizados) imediatamente ao voltar.\n• Atualização imediata garantida também em Dar Baixa/Reabrir Lote, Entregas, Rotas, Dashboard, Usuários, Locais e Veículos.",
+  "version": "1.0.10",
+  "versionCode": 11,
+  "releaseDate": "2026-12-23",
+  "title": "MagicRoute v1.0.10 — Liberação de Rotas e Conformidade Google Play",
+  "notes": "• Novo controle para o Administrador liberar ou desabilitar rotas para o início do motorista.\n• Política de Privacidade integrada ao app e otimização de permissões para a Google Play Store.\n• Rastreamento GPS contínuo via Foreground Service de localização.",
   "apkUrl": "https://github.com/John89010130/MagicRoute/raw/main/app-debug.apk"
 }

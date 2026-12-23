@@ -25,3 +25,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Chaves e bundles Android Release
+*.jks
+*.keystore
+keystore.properties
+*.aab

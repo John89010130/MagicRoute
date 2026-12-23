@@ -34,6 +34,14 @@ Este documento consolida todas as decisões técnicas, arquitetura, armadilhas r
   2. `magicroute-web/src/components/AppUpdater.tsx` (`CURRENT_APP_VERSION` e `CURRENT_VERSION_CODE`)
   3. `version.json` na raiz do repositório
 - O modal de atualização (`AppUpdater.tsx`) só deve aparecer no APK nativo Android (`Capacitor.isNativePlatform()`), lendo o `version.json` raw do GitHub.
+- **Build Release para Google Play Store (`.aab` assinado):**
+  - Chave de upload fica fora do Git em `C:\Users\TID-ERIC\MagicRoute-Keys\magicroute-upload.jks` e configurada via `magicroute-web/android/keystore.properties` (ignorado no `.gitignore`).
+  - Compilar sempre com `$env:VITE_PLAY_STORE="true"` (desativa download de `.apk` externo no `AppUpdater.tsx`):
+  ```powershell
+  $env:VITE_PLAY_STORE="true"; $env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"; $env:GRADLE_USER_HOME="C:\Users\TID-ERIC\.gradle-mr"
+  cd magicroute-web && npm run build && npx cap sync android && cd android && .\gradlew.bat bundleRelease --project-cache-dir "C:\Users\TID-ERIC\.gradle-mr\proj-cache" --no-daemon
+  ```
+  - Política de privacidade pública: `https://magicroute.startapp.net.br/privacidade.html` (e rota interna `/privacidade`).
 - O ícone e splash do APK usam o logo oficial da MagicRoute.
 
 ---

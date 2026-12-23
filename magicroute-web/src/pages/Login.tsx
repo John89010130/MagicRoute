@@ -462,6 +462,24 @@ export default function Login() {
             </button>
           </div>
         </form>
+
+        <div style={{ textAlign: 'center', marginTop: '24px' }}>
+          <button
+            type="button"
+            onClick={() => navigate('/privacidade')}
+            style={{
+              background: 'none',
+              border: 'none',
+              color: '#868e96',
+              fontSize: '0.78rem',
+              cursor: 'pointer',
+              textDecoration: 'underline',
+              padding: '4px 8px',
+            }}
+          >
+            Política de Privacidade
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -2,8 +2,9 @@ import { useState, useEffect } from 'react';
 import { Download, Sparkles, X, RefreshCw, CheckCircle2, ShieldCheck } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 
-export const CURRENT_APP_VERSION = '1.0.9';
-export const CURRENT_VERSION_CODE = 10;
+export const CURRENT_APP_VERSION = '1.0.10';
+export const CURRENT_VERSION_CODE = 11;
+const IS_PLAY_STORE_BUILD = import.meta.env.VITE_PLAY_STORE === 'true';
 
 interface UpdateInfo {
   version: string;
@@ -69,8 +70,8 @@ export default function AppUpdater() {
   };
 
   useEffect(() => {
-    // Apenas executa verificação de atualização se estiver rodando no APP NATIVO ANDROID
-    if (!Capacitor.isNativePlatform()) {
+    // Na build distribuída pela Google Play Store, atualizações são gerenciadas exclusivamente pela própria loja
+    if (IS_PLAY_STORE_BUILD || !Capacitor.isNativePlatform()) {
       return;
     }
 
@@ -111,7 +112,7 @@ export default function AppUpdater() {
     }, 4000);
   };
 
-  if (!Capacitor.isNativePlatform() || !updateAvailable || modalDismissed || !updateInfo) return null;
+  if (IS_PLAY_STORE_BUILD || !Capacitor.isNativePlatform() || !updateAvailable || modalDismissed || !updateInfo) return null;
 
   return (
     <div style={{

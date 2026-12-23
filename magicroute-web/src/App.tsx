@@ -12,6 +12,7 @@ import Usuarios from './pages/Usuarios';
 import Locais from './pages/Locais';
 import Configuracoes from './pages/Configuracoes';
 import Veiculos from './pages/Veiculos';
+import Privacidade from './pages/Privacidade';
 import AppUpdater from './components/AppUpdater';
 
 function ProtectedLayout() {
@@ -45,6 +46,7 @@ function AppRoutes() {
         path="/"
         element={isAuthenticated ? <Navigate to={getRedirectPath()} replace /> : <Login />}
       />
+      <Route path="/privacidade" element={<Privacidade />} />
       {/* Layout Route persistente: trocar entre /inicio, /entregas, /mapa, /rotas não desmonta o Layout nem o serviço de GPS */}
       <Route element={<ProtectedLayout />}>
         <Route path="/inicio" element={<Inicio />} />
