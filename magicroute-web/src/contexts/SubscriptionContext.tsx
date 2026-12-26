@@ -17,6 +17,7 @@ export interface PlanoAssinatura {
   PermiteImportacaoExcel: boolean;
   PermiteAcessoApp: boolean;
   PermiteIntegracaoApi: boolean;
+  MaxCnpjsAdicionais: number;
   Destaque: boolean;
   Ativo: boolean;
 }
@@ -44,6 +45,10 @@ export interface AssinaturaData {
   motivoBloqueio: string | null;
   diasAvisoConfig: number;
   whatsappSuporte: string;
+  idEmpresaTitular?: number | null;
+  ehEmpresaVinculada?: boolean;
+  titularGrupo?: { idEmpresa: number; nomeEmpresa: string; cnpj: string } | null;
+  cnpjsVinculadosAtivos?: number;
   isSuperAdmin: boolean;
   infinitePayConfigurado: boolean;
   plano: PlanoAssinatura;

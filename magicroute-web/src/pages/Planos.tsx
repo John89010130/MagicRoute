@@ -13,6 +13,10 @@ import {
   Crown,
   Sparkles,
   Receipt,
+  Building2,
+  Upload,
+  FileText,
+  Trash2,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import {
@@ -22,9 +26,11 @@ import {
   PlanoAssinatura,
 } from '../contexts/SubscriptionContext';
 import {
+  buscarGrupoEconomico,
   buscarHistoricoPagamentos,
   confirmarPagamentoInfinitePay,
   criarCheckoutInfinitePay,
+  solicitarVinculoCnpjGrupo,
 } from '../services/api';
 
 interface PagamentoHistorico {
@@ -91,8 +97,41 @@ export default function Planos() {
   const [verificandoOrder, setVerificandoOrder] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tipo: 'ok' | 'erro' | 'info'; texto: string } | null>(null);
 
+  // Grupo Econômico (Multi-CNPJ)
+  const [grupoData, setGrupoData] = useState<{
+    maxCnpjsAdicionais: number;
+    cnpjsVinculadosAtivos: number;
+    pendentes: number;
+    vinculadas: Array<{ IDEmpresa: number; NomeEmpresa: string; CNPJ: string; VinculadoEm?: string }>;
+    solicitacoes: Array<{
+      ID: number;
+      CnpjSolicitado: string;
+      RazaoSocialSolicitada: string;
+      ObservacaoCliente: string;
+      Documentos: Array<{ nome: string; mimeType: string; tamanhoBytes: number }>;
+      Status: string;
+      MotivoDecisao: string;
+      CriadoEm: string;
+      AnalisadoEm?: string | null;
+    }>;
+  } | null>(null);
+  const [cnpjGrupo, setCnpjGrupo] = useState('');
+  const [razaoGrupo, setRazaoGrupo] = useState('');
+  const [obsGrupo, setObsGrupo] = useState('');
+  const [docsGrupo, setDocsGrupo] = useState<Array<{ nome: string; mimeType: string; tamanhoBytes: number; base64: string }>>([]);
+  const [enviandoGrupo, setEnviandoGrupo] = useState(false);
+
   // Política Google Play Store: no APK distribuído pela Play Store não abrir pagamento externo
   const isPlayStoreApp = import.meta.env.VITE_PLAY_STORE === 'true' && Capacitor.isNativePlatform();
+
+  const carregarGrupo = async () => {
+    try {
+      const data = await buscarGrupoEconomico();
+      if (data) setGrupoData(data);
+    } catch {
+      // ignora erro silenciosamente
+    }
+  };
 
   const carregarHistorico = async () => {
     setLoadingHist(true);
@@ -109,7 +148,79 @@ export default function Planos() {
   useEffect(() => {
     refreshSubscription();
     carregarHistorico();
+    carregarGrupo();
   }, [refreshSubscription]);
+
+  const handleAnexarDocsGrupo = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setFeedback(null);
+    const novos: Array<{ nome: string; mimeType: string; tamanhoBytes: number; base64: string }> = [...docsGrupo];
+
+    for (const file of Array.from(files)) {
+      if (novos.length >= 4) {
+        setFeedback({ tipo: 'erro', texto: 'Máximo de 4 documentos por solicitação.' });
+        break;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        setFeedback({ tipo: 'erro', texto: `O arquivo "${file.name}" excede o limite de 5 MB.` });
+        continue;
+      }
+      const allowed = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+      if (!allowed.includes(file.type.toLowerCase())) {
+        setFeedback({ tipo: 'erro', texto: `Formato não suportado em "${file.name}". Envie PDF, JPG, PNG ou WEBP.` });
+        continue;
+      }
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Falha ao ler arquivo'));
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+      novos.push({
+        nome: file.name,
+        mimeType: file.type.toLowerCase(),
+        tamanhoBytes: file.size,
+        base64,
+      });
+    }
+    setDocsGrupo(novos);
+  };
+
+  const handleEnviarSolicitacaoGrupo = async () => {
+    setFeedback(null);
+    if (!cnpjGrupo.trim() || !razaoGrupo.trim()) {
+      setFeedback({ tipo: 'erro', texto: 'Informe o CNPJ e a Razão Social da empresa do grupo.' });
+      return;
+    }
+    if (docsGrupo.length === 0) {
+      setFeedback({ tipo: 'erro', texto: 'Anexe os documentos das empresas e o quadro societário para comprovação.' });
+      return;
+    }
+    setEnviandoGrupo(true);
+    try {
+      const res = await solicitarVinculoCnpjGrupo({
+        cnpj: cnpjGrupo,
+        razaoSocial: razaoGrupo,
+        observacao: obsGrupo,
+        documentos: docsGrupo.map((d) => ({ nome: d.nome, mimeType: d.mimeType, base64: d.base64 })),
+      });
+      if (res?.sucesso) {
+        setFeedback({ tipo: 'ok', texto: res.mensagem || 'Solicitação enviada para análise!' });
+        setCnpjGrupo('');
+        setRazaoGrupo('');
+        setObsGrupo('');
+        setDocsGrupo([]);
+        await carregarGrupo();
+      } else {
+        setFeedback({ tipo: 'erro', texto: res?.mensagem || 'Não foi possível enviar a solicitação.' });
+      }
+    } catch (err: any) {
+      setFeedback({ tipo: 'erro', texto: err?.message || 'Erro ao enviar solicitação.' });
+    } finally {
+      setEnviandoGrupo(false);
+    }
+  };
 
   const handlePagarInfinitePay = async (plano: PlanoAssinatura) => {
     setFeedback(null);
@@ -220,6 +331,7 @@ export default function Planos() {
           onClick={() => {
             refreshSubscription();
             carregarHistorico();
+            carregarGrupo();
           }}
           disabled={loading}
           style={{
@@ -378,11 +490,42 @@ export default function Planos() {
             {renderUsoCard('Veículos Cadastrados', assinatura.uso.veiculos, assinatura.plano.MaxVeiculos)}
             {renderUsoCard('Rotas no Mês Atual', assinatura.uso.rotasMes, assinatura.plano.MaxRotasMes)}
           </div>
+
+          {assinatura.ehEmpresaVinculada && assinatura.titularGrupo && (
+            <div
+              style={{
+                background: 'rgba(140,44,245,0.09)',
+                border: '1px solid #8c2cf5',
+                borderRadius: '10px',
+                padding: '14px 16px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '12px',
+                color: 'var(--text-primary)',
+                fontSize: '0.88rem',
+              }}
+            >
+              <Building2 size={22} color="#8c2cf5" style={{ flexShrink: 0 }} />
+              <div>
+                <strong>Empresa vinculada ao Grupo Econômico (sem cobrança individual)</strong>
+                <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                  Esta empresa consome o plano <strong>{assinatura.plano.NomeExibicao}</strong> sob responsabilidade da empresa titular{' '}
+                  <strong>{assinatura.titularGrupo.nomeEmpresa}</strong> ({assinatura.titularGrupo.cnpj}).
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!assinatura.ehEmpresaVinculada && (assinatura.cnpjsVinculadosAtivos || 0) > 0 && (
+            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+              * Uso consolidado do grupo econômico (esta empresa titular + {assinatura.cnpjsVinculadosAtivos} CNPJ(s) vinculado(s)).
+            </div>
+          )}
         </div>
       )}
 
       {/* Aviso Play Store (se aplicável) */}
-      {isPlayStoreApp && (
+      {isPlayStoreApp && !assinatura?.ehEmpresaVinculada && (
         <div
           style={{
             background: 'var(--bg-secondary)',
@@ -398,7 +541,8 @@ export default function Planos() {
         </div>
       )}
 
-      {/* Grade dos Planos Mensais */}
+      {/* Grade dos Planos Mensais (oculta para empresas filiais vinculadas a um titular) */}
+      {!assinatura?.ehEmpresaVinculada && (
       <div>
         <h2 style={{ margin: '0 0 14px 0', fontSize: '1.15rem', fontWeight: 700, color: 'var(--text-primary)' }}>
           Escolha ou renove seu plano mensal
@@ -568,6 +712,14 @@ export default function Planos() {
                     {plano.PermiteIntegracaoApi ? <Check size={15} color="#10b981" /> : <XIcon size={15} color="#ef4444" />}
                     <span>Integração via API</span>
                   </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: (plano.MaxCnpjsAdicionais || 0) > 0 ? 1 : 0.55 }}>
+                    {(plano.MaxCnpjsAdicionais || 0) > 0 ? <Check size={15} color="#10b981" /> : <XIcon size={15} color="#ef4444" />}
+                    <span>
+                      {(plano.MaxCnpjsAdicionais || 0) > 0
+                        ? `Até +${plano.MaxCnpjsAdicionais} CNPJs do mesmo grupo`
+                        : 'CNPJs adicionais do grupo'}
+                    </span>
+                  </div>
                 </div>
 
                 {!isPlayStoreApp && (
@@ -641,8 +793,286 @@ export default function Planos() {
           </span>
         </div>
       </div>
+      )}
 
-      {/* Histórico de Pagamentos */}
+      {/* Grupo Econômico — CNPJs Adicionais sob o mesmo plano */}
+      {!assinatura?.ehEmpresaVinculada && (
+        <div
+          style={{
+            background: 'var(--bg-secondary)',
+            border: '1px solid var(--border)',
+            borderRadius: '14px',
+            padding: '20px 24px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '16px',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Building2 size={19} color="#8c2cf5" />
+                CNPJs do Mesmo Grupo Econômico
+              </h3>
+              <p style={{ margin: '4px 0 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                Inclua outras empresas do seu grupo para consumirem este mesmo plano sem cobrança individual (sujeito à comprovação societária e aprovação).
+              </p>
+            </div>
+            {(assinatura?.plano?.MaxCnpjsAdicionais || 0) > 0 && (
+              <span
+                style={{
+                  background: 'rgba(140,44,245,0.12)',
+                  color: '#7c22e8',
+                  padding: '5px 12px',
+                  borderRadius: '999px',
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                }}
+              >
+                {grupoData?.cnpjsVinculadosAtivos ?? 0} / {assinatura?.plano?.MaxCnpjsAdicionais} CNPJ(s) vinculados
+                {(grupoData?.pendentes || 0) > 0 ? ` (+${grupoData?.pendentes} em análise)` : ''}
+              </span>
+            )}
+          </div>
+
+          {(assinatura?.plano?.MaxCnpjsAdicionais || 0) <= 0 ? (
+            <div
+              style={{
+                padding: '14px 16px',
+                borderRadius: '10px',
+                background: 'var(--bg-primary)',
+                border: '1px dashed var(--border)',
+                fontSize: '0.84rem',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              A vinculação de CNPJs adicionais do mesmo grupo econômico está disponível nos planos{' '}
+              <strong>Ouro (até +2 CNPJs)</strong> e <strong>Diamante (até +5 CNPJs)</strong>.
+            </div>
+          ) : (
+            <>
+              {/* Empresas já vinculadas */}
+              {grupoData && grupoData.vinculadas.length > 0 && (
+                <div>
+                  <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '8px' }}>
+                    CNPJs ativos consumindo este plano:
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                    {grupoData.vinculadas.map((v) => (
+                      <div
+                        key={v.IDEmpresa}
+                        style={{
+                          padding: '10px 14px',
+                          borderRadius: '9px',
+                          background: 'rgba(16,185,129,0.1)',
+                          border: '1px solid #10b981',
+                          fontSize: '0.82rem',
+                        }}
+                      >
+                        <strong style={{ color: 'var(--text-primary)' }}>#{v.IDEmpresa} — {v.NomeEmpresa}</strong>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{v.CNPJ}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Formulário de nova solicitação */}
+              {grupoData && grupoData.cnpjsVinculadosAtivos + grupoData.pendentes < (assinatura?.plano?.MaxCnpjsAdicionais || 0) && (
+                <div
+                  style={{
+                    background: 'var(--bg-primary)',
+                    border: '1px solid var(--border)',
+                    borderRadius: '12px',
+                    padding: '16px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '12px',
+                  }}
+                >
+                  <div style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>
+                    Solicitar inclusão de novo CNPJ do grupo
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+                    <label style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      CNPJ da empresa do grupo *
+                      <input
+                        value={cnpjGrupo}
+                        onChange={(e) => setCnpjGrupo(e.target.value)}
+                        placeholder="00.000.000/0001-00"
+                        style={{ width: '100%', marginTop: '4px', padding: '8px 10px', borderRadius: '7px', border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'var(--text-primary)', boxSizing: 'border-box' }}
+                      />
+                    </label>
+                    <label style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      Razão Social / Nome da empresa *
+                      <input
+                        value={razaoGrupo}
+                        onChange={(e) => setRazaoGrupo(e.target.value)}
+                        placeholder="Ex: Empresa Filial Ltda"
+                        style={{ width: '100%', marginTop: '4px', padding: '8px 10px', borderRadius: '7px', border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'var(--text-primary)', boxSizing: 'border-box' }}
+                      />
+                    </label>
+                  </div>
+
+                  <label style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                    Observações (opcional)
+                    <input
+                      value={obsGrupo}
+                      onChange={(e) => setObsGrupo(e.target.value)}
+                      placeholder="Ex: Mesmos sócios da matriz — contrato social em anexo"
+                      style={{ width: '100%', marginTop: '4px', padding: '8px 10px', borderRadius: '7px', border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'var(--text-primary)', boxSizing: 'border-box' }}
+                    />
+                  </label>
+
+                  <div>
+                    <div style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                      Documentos comprobatórios (Cartão CNPJ e Contrato Social / Quadro Societário — PDF, JPG ou PNG, até 4 arquivos de 5 MB) *
+                    </div>
+                    <label
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        padding: '8px 14px',
+                        borderRadius: '8px',
+                        border: '1px dashed #8c2cf5',
+                        color: '#7c22e8',
+                        fontWeight: 700,
+                        fontSize: '0.8rem',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Upload size={15} />
+                      Anexar documentos
+                      <input
+                        type="file"
+                        multiple
+                        accept=".pdf,image/png,image/jpeg,image/webp"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          handleAnexarDocsGrupo(e.target.files);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+
+                    {docsGrupo.length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '10px' }}>
+                        {docsGrupo.map((d, i) => (
+                          <div
+                            key={`${d.nome}-${i}`}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              padding: '6px 10px',
+                              borderRadius: '7px',
+                              background: 'var(--bg-secondary)',
+                              border: '1px solid var(--border)',
+                              fontSize: '0.76rem',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            <FileText size={14} color="#8c2cf5" />
+                            <span>{d.nome} ({Math.max(1, Math.round(d.tamanhoBytes / 1024))} KB)</span>
+                            <button
+                              type="button"
+                              onClick={() => setDocsGrupo((prev) => prev.filter((_, idx) => idx !== i))}
+                              style={{ border: 'none', background: 'none', cursor: 'pointer', color: '#dc2626', display: 'flex', padding: 0 }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <button
+                      onClick={handleEnviarSolicitacaoGrupo}
+                      disabled={enviandoGrupo}
+                      style={{
+                        padding: '10px 18px',
+                        borderRadius: '9px',
+                        border: 'none',
+                        background: '#8c2cf5',
+                        color: '#ffffff',
+                        fontWeight: 700,
+                        fontSize: '0.84rem',
+                        cursor: enviandoGrupo ? 'not-allowed' : 'pointer',
+                      }}
+                    >
+                      {enviandoGrupo ? 'Enviando documentos...' : 'Enviar para Análise e Aprovação'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Histórico de solicitações enviadas */}
+              {grupoData && grupoData.solicitacoes.length > 0 && (
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem' }}>
+                    <thead>
+                      <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--text-secondary)' }}>
+                        <th style={{ padding: '8px' }}>Data</th>
+                        <th style={{ padding: '8px' }}>CNPJ / Razão Social</th>
+                        <th style={{ padding: '8px' }}>Documentos</th>
+                        <th style={{ padding: '8px' }}>Status</th>
+                        <th style={{ padding: '8px' }}>Retorno da Análise</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {grupoData.solicitacoes.map((s) => (
+                        <tr key={s.ID} style={{ borderBottom: '1px solid var(--border)' }}>
+                          <td style={{ padding: '8px', color: 'var(--text-primary)' }}>{formatarDataBR(s.CriadoEm)}</td>
+                          <td style={{ padding: '8px', color: 'var(--text-primary)' }}>
+                            <strong>{s.RazaoSocialSolicitada}</strong>
+                            <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>{s.CnpjSolicitado}</div>
+                          </td>
+                          <td style={{ padding: '8px', color: 'var(--text-secondary)' }}>
+                            {s.Documentos.length} arquivo(s)
+                          </td>
+                          <td style={{ padding: '8px', fontWeight: 700 }}>
+                            <span
+                              style={{
+                                padding: '3px 9px',
+                                borderRadius: '999px',
+                                fontSize: '0.72rem',
+                                background:
+                                  s.Status === 'APROVADO'
+                                    ? 'rgba(16,185,129,0.14)'
+                                    : s.Status === 'PENDENTE'
+                                    ? 'rgba(245,158,11,0.16)'
+                                    : 'rgba(239,68,68,0.14)',
+                                color:
+                                  s.Status === 'APROVADO'
+                                    ? '#059669'
+                                    : s.Status === 'PENDENTE'
+                                    ? '#d97706'
+                                    : '#dc2626',
+                              }}
+                            >
+                              {s.Status === 'PENDENTE' ? 'Em Análise' : s.Status}
+                            </span>
+                          </td>
+                          <td style={{ padding: '8px', color: 'var(--text-secondary)' }}>
+                            {s.MotivoDecisao || (s.Status === 'PENDENTE' ? 'Aguardando aprovação do administrador' : '—')}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Histórico de Pagamentos (oculto para empresas filiais vinculadas) */}
+      {!assinatura?.ehEmpresaVinculada && (
       <div
         style={{
           background: 'var(--bg-secondary)',
@@ -780,6 +1210,7 @@ export default function Planos() {
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

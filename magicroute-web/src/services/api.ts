@@ -664,3 +664,56 @@ export async function masterSalvarConfig(payload: Record<string, any>) {
     body: payload,
   });
 }
+
+// ==========================================
+// Grupo Econômico / Multi-CNPJ
+// ==========================================
+
+export async function buscarGrupoEconomico() {
+  return apiRequest('/api/pagamentos/grupo', { method: 'GET' });
+}
+
+export async function solicitarVinculoCnpjGrupo(payload: {
+  cnpj: string;
+  razaoSocial: string;
+  observacao?: string;
+  documentos: Array<{ nome: string; mimeType: string; base64: string }>;
+}) {
+  return apiRequest('/api/pagamentos/grupo/solicitar', {
+    method: 'POST',
+    json: true,
+    body: payload,
+  });
+}
+
+export async function masterListarVinculos(status?: string) {
+  return apiRequest('/api/pagamentos/master/vinculos', {
+    method: 'GET',
+    params: status && status !== 'TODOS' ? { status } : undefined,
+  });
+}
+
+export async function masterBaixarDocumentoVinculo(id: number, docIndex: number) {
+  return apiRequest(`/api/pagamentos/master/vinculos/${id}/documento/${docIndex}`, {
+    method: 'GET',
+  });
+}
+
+export async function masterDecidirVinculo(
+  id: number,
+  payload: { acao: 'APROVAR' | 'REJEITAR'; motivoDecisao?: string; idEmpresaVinculada?: number | null }
+) {
+  return apiRequest(`/api/pagamentos/master/vinculos/${id}/decidir`, {
+    method: 'POST',
+    json: true,
+    body: payload,
+  });
+}
+
+export async function masterDesvincularEmpresa(idEmpresa: number) {
+  return apiRequest(`/api/pagamentos/master/vinculos/desvincular/${idEmpresa}`, {
+    method: 'POST',
+    json: true,
+    body: {},
+  });
+}

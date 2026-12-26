@@ -12,13 +12,20 @@ import {
   Search,
   Save,
   X,
+  Link2,
+  FileText,
+  Unlink,
 } from 'lucide-react';
 import {
   masterAtualizarEmpresa,
+  masterBaixarDocumentoVinculo,
   masterBuscarConfig,
+  masterDecidirVinculo,
+  masterDesvincularEmpresa,
   masterListarEmpresas,
   masterListarPagamentos,
   masterListarPlanos,
+  masterListarVinculos,
   masterSalvarConfig,
   masterSalvarPlano,
   masterVerificarPagamento,
@@ -37,6 +44,10 @@ interface EmpresaMaster {
   DataInicio: string | null;
   DataVencimento: string | null;
   CortesiaVitalicia: boolean;
+  IDEmpresaTitular?: number | null;
+  NomeTitular?: string | null;
+  CnpjTitular?: string | null;
+  CnpjsVinculadosAtivos?: number;
   ObservacoesAdmin: string;
   DiasRestantes: number | null;
   MotoristasAtivos: number;
@@ -78,6 +89,40 @@ interface ConfigMaster {
   };
 }
 
+interface SolicitacaoVinculoMaster {
+  ID: number;
+  IDEmpresaTitular: number;
+  NomeTitular: string;
+  CnpjTitular: string;
+  PlanoTitular: string;
+  NomePlanoTitular: string;
+  LimiteCnpjsTitular: number;
+  VinculadosAtivosTitular: number;
+  IDEmpresaVinculada: number | null;
+  EmpresaEncontradaNome: string | null;
+  CnpjSolicitado: string;
+  RazaoSocialSolicitada: string;
+  ObservacaoCliente: string;
+  Documentos: Array<{ nome: string; mimeType: string; tamanhoBytes: number }>;
+  Status: string;
+  MotivoDecisao: string;
+  SolicitadoPorNome: string;
+  AnalisadoPorNome: string;
+  CriadoEm: string;
+  AnalisadoEm: string | null;
+}
+
+interface VinculoAtivoMaster {
+  IDEmpresa: number;
+  NomeEmpresa: string;
+  CNPJ: string;
+  IDEmpresaTitular: number;
+  NomeTitular: string;
+  CnpjTitular: string;
+  NomePlanoTitular: string;
+  VinculadoEm: string;
+}
+
 function fmtDate(iso?: string | null) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -94,10 +139,17 @@ function fmtDateInput(iso?: string | null) {
 
 export default function PainelMaster() {
   const { refreshSubscription } = useSubscription();
-  const [aba, setAba] = useState<'empresas' | 'planos' | 'pagamentos'>('empresas');
+  const [aba, setAba] = useState<'empresas' | 'planos' | 'vinculos' | 'pagamentos'>('empresas');
   const [empresas, setEmpresas] = useState<EmpresaMaster[]>([]);
   const [planos, setPlanos] = useState<PlanoAssinatura[]>([]);
   const [pagamentos, setPagamentos] = useState<PagamentoMaster[]>([]);
+  const [solicitacoesVinculo, setSolicitacoesVinculo] = useState<SolicitacaoVinculoMaster[]>([]);
+  const [vinculosAtivos, setVinculosAtivos] = useState<VinculoAtivoMaster[]>([]);
+  const [totalVinculosPendentes, setTotalVinculosPendentes] = useState(0);
+  const [filtroVinc, setFiltroVinc] = useState('TODOS');
+  const [motivosDecisao, setMotivosDecisao] = useState<Record<number, string>>({});
+  const [idEmpManual, setIdEmpManual] = useState<Record<number, string>>({});
+  const [processandoVincId, setProcessandoVincId] = useState<number | null>(null);
   const [config, setConfig] = useState<ConfigMaster | null>(null);
   const [busca, setBusca] = useState('');
   const [filtroPag, setFiltroPag] = useState('TODOS');
@@ -133,15 +185,21 @@ export default function PainelMaster() {
   const carregarTudo = async () => {
     setLoading(true);
     try {
-      const [emps, pls, pags, cfg] = await Promise.all([
+      const [emps, pls, pags, cfg, vincs] = await Promise.all([
         masterListarEmpresas(),
         masterListarPlanos(),
         masterListarPagamentos(filtroPag),
         masterBuscarConfig(),
+        masterListarVinculos(filtroVinc),
       ]);
       setEmpresas(Array.isArray(emps) ? emps : []);
       setPlanos(Array.isArray(pls) ? pls : []);
       setPagamentos(Array.isArray(pags) ? pags : []);
+      if (vincs) {
+        setSolicitacoesVinculo(Array.isArray(vincs.solicitacoes) ? vincs.solicitacoes : []);
+        setVinculosAtivos(Array.isArray(vincs.vinculosAtivos) ? vincs.vinculosAtivos : []);
+        setTotalVinculosPendentes(Number(vincs.totalPendentes || 0));
+      }
       if (cfg) {
         setConfig(cfg);
         setCfgWhatsapp(cfg.whatsappSuporte || '');
@@ -157,7 +215,65 @@ export default function PainelMaster() {
 
   useEffect(() => {
     carregarTudo();
-  }, [filtroPag]);
+  }, [filtroPag, filtroVinc]);
+
+  const abrirDocumentoVinculo = async (solId: number, docIndex: number) => {
+    setMsg(null);
+    try {
+      const doc = await masterBaixarDocumentoVinculo(solId, docIndex);
+      if (!doc?.base64) {
+        setMsg({ tipo: 'erro', texto: 'Documento não disponível.' });
+        return;
+      }
+      const byteChars = atob(doc.base64);
+      const byteNumbers = new Array(byteChars.length);
+      for (let i = 0; i < byteChars.length; i++) {
+        byteNumbers[i] = byteChars.charCodeAt(i);
+      }
+      const blob = new Blob([new Uint8Array(byteNumbers)], { type: doc.mimeType || 'application/octet-stream' });
+      const blobUrl = URL.createObjectURL(blob);
+      window.open(blobUrl, '_blank', 'noopener,noreferrer');
+    } catch (err: any) {
+      setMsg({ tipo: 'erro', texto: err?.message || 'Erro ao abrir documento.' });
+    }
+  };
+
+  const decidirVinculo = async (sol: SolicitacaoVinculoMaster, acao: 'APROVAR' | 'REJEITAR') => {
+    const label = acao === 'APROVAR' ? 'APROVAR e vincular' : 'REJEITAR';
+    if (!window.confirm(`Confirmar ${label} o CNPJ ${sol.CnpjSolicitado} (${sol.RazaoSocialSolicitada}) ao grupo de ${sol.NomeTitular}?`)) {
+      return;
+    }
+    setProcessandoVincId(sol.ID);
+    setMsg(null);
+    try {
+      const idManualStr = idEmpManual[sol.ID];
+      const res = await masterDecidirVinculo(sol.ID, {
+        acao,
+        motivoDecisao: motivosDecisao[sol.ID] || '',
+        idEmpresaVinculada: idManualStr ? Number(idManualStr) : sol.IDEmpresaVinculada,
+      });
+      setMsg({ tipo: 'ok', texto: res?.mensagem || 'Decisão registrada.' });
+      await Promise.all([carregarTudo(), refreshSubscription()]);
+    } catch (err: any) {
+      setMsg({ tipo: 'erro', texto: err?.message || 'Erro ao registrar decisão.' });
+    } finally {
+      setProcessandoVincId(null);
+    }
+  };
+
+  const desvincularFilial = async (v: VinculoAtivoMaster) => {
+    if (!window.confirm(`Desvincular a empresa #${v.IDEmpresa} (${v.NomeEmpresa}) do grupo de ${v.NomeTitular}? Ela voltará a ter cobrança própria.`)) {
+      return;
+    }
+    setMsg(null);
+    try {
+      const res = await masterDesvincularEmpresa(v.IDEmpresa);
+      setMsg({ tipo: 'ok', texto: res?.mensagem || 'Vínculo removido.' });
+      await Promise.all([carregarTudo(), refreshSubscription()]);
+    } catch (err: any) {
+      setMsg({ tipo: 'erro', texto: err?.message || 'Erro ao desvincular empresa.' });
+    }
+  };
 
   const abrirModalEmpresa = (emp: EmpresaMaster) => {
     setEditEmp(emp);
@@ -345,9 +461,10 @@ export default function PainelMaster() {
       {/* Abas */}
       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', borderBottom: '1px solid var(--border)', paddingBottom: '10px' }}>
         {[
-          { id: 'empresas', label: `Empresas (${empresas.length})`, icon: Building2 },
-          { id: 'planos', label: `Planos & Preços (${planos.length})`, icon: CreditCard },
-          { id: 'pagamentos', label: 'Pagamentos & Configurações', icon: Settings },
+          { id: 'empresas', label: `Empresas (${empresas.length})`, icon: Building2, badge: 0 },
+          { id: 'planos', label: `Planos & Preços (${planos.length})`, icon: CreditCard, badge: 0 },
+          { id: 'vinculos', label: 'CNPJs / Grupo Econômico', icon: Link2, badge: totalVinculosPendentes },
+          { id: 'pagamentos', label: 'Pagamentos & Configurações', icon: Settings, badge: 0 },
         ].map((t) => {
           const Icon = t.icon;
           const ativo = aba === t.id;
@@ -371,6 +488,20 @@ export default function PainelMaster() {
             >
               <Icon size={16} />
               {t.label}
+              {t.badge > 0 && (
+                <span
+                  style={{
+                    background: '#ef4444',
+                    color: '#ffffff',
+                    fontSize: '0.72rem',
+                    fontWeight: 800,
+                    padding: '1px 7px',
+                    borderRadius: '999px',
+                  }}
+                >
+                  {t.badge}
+                </span>
+              )}
             </button>
           );
         })}
@@ -422,6 +553,16 @@ export default function PainelMaster() {
                           #{emp.IDEmpresa} — {emp.NomeEmpresa}
                         </div>
                         <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{emp.CNPJ}</div>
+                        {emp.IDEmpresaTitular && (
+                          <div style={{ marginTop: '4px', display: 'inline-block', padding: '2px 7px', borderRadius: '6px', background: 'rgba(140,44,245,0.12)', color: '#7c22e8', fontSize: '0.7rem', fontWeight: 700 }}>
+                            Vinculada ao grupo de #{emp.IDEmpresaTitular} ({emp.NomeTitular || 'Titular'})
+                          </div>
+                        )}
+                        {!emp.IDEmpresaTitular && (emp.CnpjsVinculadosAtivos || 0) > 0 && (
+                          <div style={{ marginTop: '4px', display: 'inline-block', padding: '2px 7px', borderRadius: '6px', background: 'rgba(16,185,129,0.14)', color: '#059669', fontSize: '0.7rem', fontWeight: 700 }}>
+                            Titular (+{emp.CnpjsVinculadosAtivos} CNPJ vinculado)
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: '11px 8px', fontWeight: 700, color: 'var(--text-primary)' }}>
                         {emp.NomePlano || emp.CodigoPlano}
@@ -563,6 +704,7 @@ export default function PainelMaster() {
                 <div>GPS ao Vivo: <strong>{pl.PermiteGpsAoVivo ? 'Sim' : 'Não'}</strong></div>
                 <div>Importação Excel: <strong>{pl.PermiteImportacaoExcel ? 'Sim' : 'Não'}</strong></div>
                 <div>Integração API: <strong>{pl.PermiteIntegracaoApi ? 'Sim' : 'Não'}</strong></div>
+                <div>CNPJs Adicionais (Grupo): <strong>{pl.MaxCnpjsAdicionais || 0}</strong></div>
               </div>
               <button
                 onClick={() => abrirEdicaoPlano(pl)}
@@ -585,6 +727,272 @@ export default function PainelMaster() {
               </button>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* ABA 2.5: CNPJs / GRUPO ECONÔMICO */}
+      {aba === 'vinculos' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          <div style={{ background: 'var(--bg-secondary)', border: '1px solid var(--border)', borderRadius: '14px', padding: '18px 20px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                  Solicitações de Vínculo de CNPJ (Comprovação de Grupo Econômico)
+                </h3>
+                <p style={{ margin: '4px 0 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  Analise o Cartão CNPJ e o Contrato Social / Quadro Societário enviados antes de aprovar.
+                </p>
+              </div>
+              <select
+                value={filtroVinc}
+                onChange={(e) => setFiltroVinc(e.target.value)}
+                style={{ padding: '7px 10px', borderRadius: '7px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', fontSize: '0.82rem' }}
+              >
+                <option value="TODOS">Todos os status</option>
+                <option value="PENDENTE">Pendentes</option>
+                <option value="APROVADO">Aprovados</option>
+                <option value="REJEITADO">Rejeitados</option>
+                <option value="REVOGADO">Revogados</option>
+              </select>
+            </div>
+
+            {solicitacoesVinculo.length === 0 ? (
+              <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                Nenhuma solicitação encontrada para este filtro.
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {solicitacoesVinculo.map((sol) => {
+                  const pendente = sol.Status === 'PENDENTE';
+                  return (
+                    <div
+                      key={sol.ID}
+                      style={{
+                        background: 'var(--bg-primary)',
+                        border: pendente ? '1px solid #f59e0b' : '1px solid var(--border)',
+                        borderRadius: '12px',
+                        padding: '16px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '12px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '10px' }}>
+                        <div>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                            Solicitação #{sol.ID} • {new Date(sol.CriadoEm).toLocaleString('pt-BR')} • Por {sol.SolicitadoPorNome}
+                          </div>
+                          <div style={{ fontSize: '0.95rem', fontWeight: 800, color: 'var(--text-primary)', marginTop: '3px' }}>
+                            Titular: #{sol.IDEmpresaTitular} {sol.NomeTitular} ({sol.CnpjTitular})
+                          </div>
+                          <div style={{ fontSize: '0.8rem', color: '#7c22e8', fontWeight: 700 }}>
+                            Plano {sol.NomePlanoTitular} • Cota usada: {sol.VinculadosAtivosTitular} / {sol.LimiteCnpjsTitular} CNPJ(s)
+                          </div>
+                        </div>
+
+                        <span
+                          style={{
+                            padding: '4px 10px',
+                            borderRadius: '999px',
+                            fontSize: '0.75rem',
+                            fontWeight: 700,
+                            background:
+                              sol.Status === 'APROVADO'
+                                ? 'rgba(16,185,129,0.14)'
+                                : sol.Status === 'PENDENTE'
+                                ? 'rgba(245,158,11,0.16)'
+                                : 'rgba(239,68,68,0.14)',
+                            color:
+                              sol.Status === 'APROVADO'
+                                ? '#059669'
+                                : sol.Status === 'PENDENTE'
+                                ? '#d97706'
+                                : '#dc2626',
+                          }}
+                        >
+                          {sol.Status}
+                        </span>
+                      </div>
+
+                      <div style={{ padding: '10px 12px', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border)', fontSize: '0.84rem' }}>
+                        <div>
+                          <strong>CNPJ solicitado para inclusão:</strong> {sol.CnpjSolicitado} — <strong>{sol.RazaoSocialSolicitada}</strong>
+                        </div>
+                        <div style={{ fontSize: '0.78rem', marginTop: '4px', color: sol.IDEmpresaVinculada ? '#059669' : '#d97706', fontWeight: 600 }}>
+                          {sol.IDEmpresaVinculada
+                            ? `Empresa localizada no MagicRoute: #${sol.IDEmpresaVinculada} (${sol.EmpresaEncontradaNome || sol.RazaoSocialSolicitada})`
+                            : 'CNPJ ainda não encontrado automaticamente na tabela Empresas (cadastre a empresa ou informe o IDEmpresa abaixo para aprovar).'}
+                        </div>
+                        {sol.ObservacaoCliente && (
+                          <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                            Observação do cliente: {sol.ObservacaoCliente}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Documentos anexados */}
+                      <div>
+                        <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                          Documentos enviados para comprovação ({sol.Documentos.length}):
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                          {sol.Documentos.map((doc, idx) => (
+                            <button
+                              key={`${sol.ID}-${idx}`}
+                              onClick={() => abrirDocumentoVinculo(sol.ID, idx)}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                padding: '7px 12px',
+                                borderRadius: '8px',
+                                border: '1px solid #8c2cf5',
+                                background: 'var(--bg-secondary)',
+                                color: '#7c22e8',
+                                fontWeight: 700,
+                                fontSize: '0.78rem',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <FileText size={14} />
+                              Abrir: {doc.nome} ({Math.max(1, Math.round(doc.tamanhoBytes / 1024))} KB)
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {pendente ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', borderTop: '1px solid var(--border)', paddingTop: '12px' }}>
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+                            <label style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                              IDEmpresa da filial (preenchido automático se encontrado)
+                              <input
+                                type="number"
+                                value={idEmpManual[sol.ID] ?? (sol.IDEmpresaVinculada ? String(sol.IDEmpresaVinculada) : '')}
+                                onChange={(e) => setIdEmpManual({ ...idEmpManual, [sol.ID]: e.target.value })}
+                                placeholder="Ex: 738"
+                                style={{ width: '100%', marginTop: '4px', padding: '8px', borderRadius: '7px', border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'var(--text-primary)', boxSizing: 'border-box' }}
+                              />
+                            </label>
+                            <label style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                              Motivo / Observação da sua decisão
+                              <input
+                                value={motivosDecisao[sol.ID] || ''}
+                                onChange={(e) => setMotivosDecisao({ ...motivosDecisao, [sol.ID]: e.target.value })}
+                                placeholder="Ex: Quadro societário conferido e aprovado"
+                                style={{ width: '100%', marginTop: '4px', padding: '8px', borderRadius: '7px', border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'var(--text-primary)', boxSizing: 'border-box' }}
+                              />
+                            </label>
+                          </div>
+
+                          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                            <button
+                              onClick={() => decidirVinculo(sol, 'APROVAR')}
+                              disabled={processandoVincId === sol.ID}
+                              style={{
+                                padding: '9px 16px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                background: '#059669',
+                                color: '#ffffff',
+                                fontWeight: 700,
+                                fontSize: '0.82rem',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {processandoVincId === sol.ID ? 'Processando...' : 'Aprovar e Vincular ao Plano'}
+                            </button>
+                            <button
+                              onClick={() => decidirVinculo(sol, 'REJEITAR')}
+                              disabled={processandoVincId === sol.ID}
+                              style={{
+                                padding: '9px 16px',
+                                borderRadius: '8px',
+                                border: '1px solid #ef4444',
+                                background: 'transparent',
+                                color: '#dc2626',
+                                fontWeight: 700,
+                                fontSize: '0.82rem',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Rejeitar
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', borderTop: '1px solid var(--border)', paddingTop: '8px' }}>
+                          Analisado por <strong>{sol.AnalisadoPorNome || 'Master'}</strong>
+                          {sol.AnalisadoEm ? ` em ${new Date(sol.AnalisadoEm).toLocaleString('pt-BR')}` : ''}
+                          {sol.MotivoDecisao ? ` — ${sol.MotivoDecisao}` : ''}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Vínculos ativos */}
+          <div style={{ background: 'var(--bg-secondary)', border: '1px solid var(--border)', borderRadius: '14px', padding: '18px 20px' }}>
+            <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+              Empresas Vinculadas Ativas ({vinculosAtivos.length})
+            </h3>
+            {vinculosAtivos.length === 0 ? (
+              <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                Nenhuma empresa vinculada a grupo econômico no momento.
+              </p>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--text-secondary)' }}>
+                      <th style={{ padding: '9px 8px' }}>Empresa Filial / Vinculada</th>
+                      <th style={{ padding: '9px 8px' }}>Titular Responsável</th>
+                      <th style={{ padding: '9px 8px' }}>Plano Herdado</th>
+                      <th style={{ padding: '9px 8px', textAlign: 'right' }}>Ação</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {vinculosAtivos.map((v) => (
+                      <tr key={v.IDEmpresa} style={{ borderBottom: '1px solid var(--border)' }}>
+                        <td style={{ padding: '9px 8px', color: 'var(--text-primary)' }}>
+                          <strong>#{v.IDEmpresa} — {v.NomeEmpresa}</strong>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>{v.CNPJ}</div>
+                        </td>
+                        <td style={{ padding: '9px 8px', color: 'var(--text-primary)' }}>
+                          <strong>#{v.IDEmpresaTitular} — {v.NomeTitular}</strong>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>{v.CnpjTitular}</div>
+                        </td>
+                        <td style={{ padding: '9px 8px', fontWeight: 700, color: '#7c22e8' }}>{v.NomePlanoTitular}</td>
+                        <td style={{ padding: '9px 8px', textAlign: 'right' }}>
+                          <button
+                            onClick={() => desvincularFilial(v)}
+                            style={{
+                              padding: '6px 10px',
+                              borderRadius: '7px',
+                              border: '1px solid #ef4444',
+                              background: 'transparent',
+                              color: '#dc2626',
+                              fontWeight: 700,
+                              fontSize: '0.75rem',
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                            }}
+                          >
+                            <Unlink size={13} /> Desvincular
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1000,6 +1408,16 @@ export default function PainelMaster() {
                   type="number"
                   value={editPlano.MaxRotasMes}
                   onChange={(e) => setEditPlano({ ...editPlano, MaxRotasMes: Number(e.target.value) })}
+                  style={{ width: '100%', marginTop: '4px', padding: '8px', borderRadius: '7px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', boxSizing: 'border-box' }}
+                />
+              </label>
+              <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                Máx. CNPJs Adicionais (Grupo)
+                <input
+                  type="number"
+                  min={0}
+                  value={editPlano.MaxCnpjsAdicionais ?? 0}
+                  onChange={(e) => setEditPlano({ ...editPlano, MaxCnpjsAdicionais: Math.max(0, Number(e.target.value)) })}
                   style={{ width: '100%', marginTop: '4px', padding: '8px', borderRadius: '7px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', boxSizing: 'border-box' }}
                 />
               </label>

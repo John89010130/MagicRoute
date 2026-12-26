@@ -92,8 +92,8 @@ app.use(cors({
   maxAge: 86400, // Cache de preflight CORS por 24h (reduz rajadas de OPTIONS no polling)
 }));
 
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
 // Rate limit específico para login (proteção contra força bruta)
 const loginLimiter = rateLimit({
