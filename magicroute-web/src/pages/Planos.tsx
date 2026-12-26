@@ -83,7 +83,7 @@ function statusBadgeStyle(status: string): { bg: string; color: string; label: s
 
 export default function Planos() {
   const { user } = useAuth();
-  const { assinatura, planos, loading, bloqueada, avisoVencimento, refreshSubscription } = useSubscription();
+  const { assinatura, planos, loading, erro, bloqueada, avisoVencimento, refreshSubscription } = useSubscription();
 
   const [historico, setHistorico] = useState<PagamentoHistorico[]>([]);
   const [loadingHist, setLoadingHist] = useState(false);
@@ -403,6 +403,72 @@ export default function Planos() {
         <h2 style={{ margin: '0 0 14px 0', fontSize: '1.15rem', fontWeight: 700, color: 'var(--text-primary)' }}>
           Escolha ou renove seu plano mensal
         </h2>
+
+        {assinatura && !assinatura.infinitePayConfigurado && !isPlayStoreApp && (
+          <div
+            style={{
+              marginBottom: '14px',
+              padding: '12px 16px',
+              borderRadius: '10px',
+              background: 'rgba(245,158,11,0.14)',
+              border: '1px solid #f59e0b',
+              color: '#92400e',
+              fontSize: '0.85rem',
+              fontWeight: 600,
+            }}
+          >
+            Checkout online InfinitePay ainda não ativado no servidor (verifique <code>INFINITEPAY_HANDLE</code> e <code>INFINITEPAY_API_KEY</code> no <code>.env</code> da VPS e reinicie o PM2).
+          </div>
+        )}
+
+        {erro && (
+          <div
+            style={{
+              marginBottom: '14px',
+              padding: '12px 16px',
+              borderRadius: '10px',
+              background: 'rgba(239,68,68,0.12)',
+              border: '1px solid #ef4444',
+              color: '#b91c1c',
+              fontSize: '0.86rem',
+              fontWeight: 600,
+            }}
+          >
+            Erro ao carregar planos: {erro}. Clique em &quot;Atualizar status&quot; para tentar novamente.
+          </div>
+        )}
+
+        {!loading && planos.length === 0 && !erro && (
+          <div
+            style={{
+              padding: '24px',
+              borderRadius: '12px',
+              border: '1px solid var(--border)',
+              background: 'var(--bg-secondary)',
+              color: 'var(--text-secondary)',
+              fontSize: '0.88rem',
+              textAlign: 'center',
+            }}
+          >
+            Nenhum plano disponível encontrado. Clique em &quot;Atualizar status&quot; acima.
+          </div>
+        )}
+
+        {loading && planos.length === 0 && (
+          <div
+            style={{
+              padding: '24px',
+              borderRadius: '12px',
+              border: '1px solid var(--border)',
+              background: 'var(--bg-secondary)',
+              color: 'var(--text-secondary)',
+              fontSize: '0.88rem',
+              textAlign: 'center',
+            }}
+          >
+            Carregando planos disponíveis...
+          </div>
+        )}
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(235px, 1fr))', gap: '16px' }}>
           {planos.map((plano) => {

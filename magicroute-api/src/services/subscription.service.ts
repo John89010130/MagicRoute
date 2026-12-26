@@ -120,12 +120,12 @@ export async function ensureSubscriptionSchema(): Promise<void> {
   try {
     await pool.request().query(`
       IF NOT EXISTS (
-        SELECT 1 FROM sys.columns
-        WHERE object_id = OBJECT_ID('startapp_magicroute..Usuarios')
+        SELECT 1 FROM startapp_magicroute.sys.columns
+        WHERE object_id = OBJECT_ID('startapp_magicroute.dbo.Usuarios')
           AND name = 'IsSuperAdmin'
       )
       BEGIN
-        ALTER TABLE startapp_magicroute..Usuarios
+        ALTER TABLE startapp_magicroute.dbo.Usuarios
         ADD IsSuperAdmin BIT NOT NULL DEFAULT 0;
       END
     `);
@@ -133,152 +133,179 @@ export async function ensureSubscriptionSchema(): Promise<void> {
     console.warn('[SUBSCRIPTION SCHEMA] Aviso coluna Usuarios.IsSuperAdmin:', err?.message);
   }
 
-  // 2. Tabela PlanosAssinatura
-  await pool.request().query(`
-    IF OBJECT_ID('startapp_magicroute..PlanosAssinatura', 'U') IS NULL
-    BEGIN
-      CREATE TABLE startapp_magicroute..PlanosAssinatura (
-        CodigoPlano VARCHAR(30) NOT NULL PRIMARY KEY,
-        NomeExibicao NVARCHAR(80) NOT NULL,
-        Descricao NVARCHAR(300) NULL,
-        Ordem INT NOT NULL DEFAULT 0,
-        PrecoCentavos INT NOT NULL DEFAULT 0,
-        MaxMotoristas INT NOT NULL DEFAULT 2,
-        MaxAdmins INT NOT NULL DEFAULT 1,
-        MaxVeiculos INT NOT NULL DEFAULT 2,
-        MaxRotasMes INT NOT NULL DEFAULT 30,
-        PermiteRoteirizacao BIT NOT NULL DEFAULT 0,
-        PermiteGpsAoVivo BIT NOT NULL DEFAULT 0,
-        PermiteImportacaoExcel BIT NOT NULL DEFAULT 0,
-        Destaque BIT NOT NULL DEFAULT 0,
-        Ativo BIT NOT NULL DEFAULT 1,
-        AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
-      );
-    END
-  `);
+  // 2. Tabela PlanosAssinatura + Seed inicial
+  try {
+    await pool.request().query(`
+      IF OBJECT_ID('startapp_magicroute.dbo.PlanosAssinatura', 'U') IS NULL
+      BEGIN
+        CREATE TABLE startapp_magicroute.dbo.PlanosAssinatura (
+          CodigoPlano VARCHAR(30) NOT NULL PRIMARY KEY,
+          NomeExibicao NVARCHAR(80) NOT NULL,
+          Descricao NVARCHAR(300) NULL,
+          Ordem INT NOT NULL DEFAULT 0,
+          PrecoCentavos INT NOT NULL DEFAULT 0,
+          MaxMotoristas INT NOT NULL DEFAULT 2,
+          MaxAdmins INT NOT NULL DEFAULT 1,
+          MaxVeiculos INT NOT NULL DEFAULT 2,
+          MaxRotasMes INT NOT NULL DEFAULT 30,
+          PermiteRoteirizacao BIT NOT NULL DEFAULT 0,
+          PermiteGpsAoVivo BIT NOT NULL DEFAULT 0,
+          PermiteImportacaoExcel BIT NOT NULL DEFAULT 0,
+          Destaque BIT NOT NULL DEFAULT 0,
+          Ativo BIT NOT NULL DEFAULT 1,
+          AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
+        );
+      END
+    `);
 
-  // Seed inicial dos 5 planos mensais (somente se a tabela estiver vazia)
-  await pool.request().query(`
-    IF NOT EXISTS (SELECT 1 FROM startapp_magicroute..PlanosAssinatura)
-    BEGIN
-      INSERT INTO startapp_magicroute..PlanosAssinatura
-        (CodigoPlano, NomeExibicao, Descricao, Ordem, PrecoCentavos, MaxMotoristas, MaxAdmins, MaxVeiculos, MaxRotasMes, PermiteRoteirizacao, PermiteGpsAoVivo, PermiteImportacaoExcel, Destaque, Ativo)
-      VALUES
-        ('basico',   N'Essencial', N'Ideal para pequenas operações iniciando o controle de entregas.',           1,  9990,  2,  1,  2,  30, 0, 0, 0, 0, 1),
-        ('bronze',   N'Bronze',    N'Para equipes em crescimento com roteirização inteligente automática.',      2, 19990,  5,  2,  5, 100, 1, 0, 0, 0, 1),
-        ('prata',    N'Prata',     N'Roteirização + rastreamento GPS ao vivo dos motoristas em tempo real.',     3, 34990, 15,  4, 15, 300, 1, 1, 0, 1, 1),
-        ('ouro',     N'Ouro',      N'Operação completa com rotas ilimitadas e importação de cargas via Excel.',  4, 59990, 40, 10, 40,  -1, 1, 1, 1, 0, 1),
-        ('diamante', N'Diamante',  N'Sem limites de usuários, veículos ou rotas para grandes frotas.',           5, 99990, -1, -1, -1,  -1, 1, 1, 1, 0, 1);
-    END
-  `);
+    await pool.request().query(`
+      IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.dbo.PlanosAssinatura)
+      BEGIN
+        INSERT INTO startapp_magicroute.dbo.PlanosAssinatura
+          (CodigoPlano, NomeExibicao, Descricao, Ordem, PrecoCentavos, MaxMotoristas, MaxAdmins, MaxVeiculos, MaxRotasMes, PermiteRoteirizacao, PermiteGpsAoVivo, PermiteImportacaoExcel, Destaque, Ativo)
+        VALUES
+          ('basico',   N'Essencial', N'Ideal para pequenas operações iniciando o controle de entregas.',           1,  9990,  2,  1,  2,  30, 0, 0, 0, 0, 1),
+          ('bronze',   N'Bronze',    N'Para equipes em crescimento com roteirização inteligente automática.',      2, 19990,  5,  2,  5, 100, 1, 0, 0, 0, 1),
+          ('prata',    N'Prata',     N'Roteirização + rastreamento GPS ao vivo dos motoristas em tempo real.',     3, 34990, 15,  4, 15, 300, 1, 1, 0, 1, 1),
+          ('ouro',     N'Ouro',      N'Operação completa com rotas ilimitadas e importação de cargas via Excel.',  4, 59990, 40, 10, 40,  -1, 1, 1, 1, 0, 1),
+          ('diamante', N'Diamante',  N'Sem limites de usuários, veículos ou rotas para grandes frotas.',           5, 99990, -1, -1, -1,  -1, 1, 1, 1, 0, 1);
+      END
+    `);
+  } catch (err: any) {
+    console.error('[SUBSCRIPTION SCHEMA] Erro em PlanosAssinatura:', err?.message);
+  }
 
-  // 3. Tabela EmpresasAssinaturas
-  await pool.request().query(`
-    IF OBJECT_ID('startapp_magicroute..EmpresasAssinaturas', 'U') IS NULL
-    BEGIN
-      CREATE TABLE startapp_magicroute..EmpresasAssinaturas (
-        IDEmpresa INT NOT NULL PRIMARY KEY,
-        CodigoPlano VARCHAR(30) NOT NULL DEFAULT 'ouro',
-        Status VARCHAR(20) NOT NULL DEFAULT 'trial',
-        DataInicio DATETIME NOT NULL DEFAULT GETDATE(),
-        DataVencimento DATETIME NOT NULL,
-        CortesiaVitalicia BIT NOT NULL DEFAULT 0,
-        ObservacoesAdmin NVARCHAR(500) NULL,
-        UltimaRenovacaoEm DATETIME NULL,
-        AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
-      );
-    END
-  `);
+  // 3. Tabela EmpresasAssinaturas + Seed para empresas existentes
+  try {
+    await pool.request().query(`
+      IF OBJECT_ID('startapp_magicroute.dbo.EmpresasAssinaturas', 'U') IS NULL
+      BEGIN
+        CREATE TABLE startapp_magicroute.dbo.EmpresasAssinaturas (
+          IDEmpresa INT NOT NULL PRIMARY KEY,
+          CodigoPlano VARCHAR(30) NOT NULL DEFAULT 'ouro',
+          Status VARCHAR(20) NOT NULL DEFAULT 'trial',
+          DataInicio DATETIME NOT NULL DEFAULT GETDATE(),
+          DataVencimento DATETIME NOT NULL,
+          CortesiaVitalicia BIT NOT NULL DEFAULT 0,
+          ObservacoesAdmin NVARCHAR(500) NULL,
+          UltimaRenovacaoEm DATETIME NULL,
+          AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
+        );
+      END
+    `);
 
-  // Garante que todas as empresas já existentes em produção ganhem 30 dias no plano Ouro para zero impacto no deploy
-  await pool.request().query(`
-    INSERT INTO startapp_magicroute..EmpresasAssinaturas
-      (IDEmpresa, CodigoPlano, Status, DataInicio, DataVencimento, CortesiaVitalicia, ObservacoesAdmin)
-    SELECT
-      e.IDEmpresa,
-      'ouro',
-      'trial',
-      GETDATE(),
-      DATEADD(DAY, 30, GETDATE()),
-      0,
-      N'Período inicial automático na ativação do módulo de assinaturas'
-    FROM startapp_magicroute..Empresas e
-    WHERE NOT EXISTS (
-      SELECT 1 FROM startapp_magicroute..EmpresasAssinaturas ea WHERE ea.IDEmpresa = e.IDEmpresa
-    );
-  `);
+    await pool.request().query(`
+      INSERT INTO startapp_magicroute.dbo.EmpresasAssinaturas
+        (IDEmpresa, CodigoPlano, Status, DataInicio, DataVencimento, CortesiaVitalicia, ObservacoesAdmin)
+      SELECT DISTINCT
+        e.IDEmpresa,
+        'ouro',
+        'trial',
+        GETDATE(),
+        DATEADD(DAY, 30, GETDATE()),
+        0,
+        N'Período inicial automático na ativação do módulo de assinaturas'
+      FROM startapp_magicroute.dbo.Empresas e
+      WHERE e.IDEmpresa IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM startapp_magicroute.dbo.EmpresasAssinaturas ea WHERE ea.IDEmpresa = e.IDEmpresa
+        );
+    `);
+  } catch (err: any) {
+    console.error('[SUBSCRIPTION SCHEMA] Erro em EmpresasAssinaturas:', err?.message);
+  }
 
-  // 4. Tabela PagamentosAssinatura
-  await pool.request().query(`
-    IF OBJECT_ID('startapp_magicroute..PagamentosAssinatura', 'U') IS NULL
-    BEGIN
-      CREATE TABLE startapp_magicroute..PagamentosAssinatura (
-        ID INT IDENTITY(1,1) PRIMARY KEY,
-        OrderNSU VARCHAR(80) NOT NULL UNIQUE,
-        IDEmpresa INT NOT NULL,
-        CodigoPlano VARCHAR(30) NOT NULL,
-        ValorCentavos INT NOT NULL,
-        ValorPagoCentavos INT NULL,
-        MetodoPagamento VARCHAR(30) NULL,
-        Parcelas INT NULL,
-        Status VARCHAR(20) NOT NULL DEFAULT 'PENDENTE',
-        CheckoutUrl NVARCHAR(1000) NULL,
-        InfiniteSlug VARCHAR(120) NULL,
-        TransactionNSU VARCHAR(120) NULL,
-        ReceiptUrl NVARCHAR(1000) NULL,
-        PayloadWebhook NVARCHAR(MAX) NULL,
-        Observacoes NVARCHAR(500) NULL,
-        CriadoPorCodigo INT NULL,
-        CriadoPorNome NVARCHAR(120) NULL,
-        CriadoEm DATETIME NOT NULL DEFAULT GETDATE(),
-        PagoEm DATETIME NULL,
-        AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
-      );
-    END;
+  // 4. Tabela PagamentosAssinatura + Índice (CREATE INDEX no SQL Server não aceita nome do banco no alvo)
+  try {
+    await pool.request().query(`
+      IF OBJECT_ID('startapp_magicroute.dbo.PagamentosAssinatura', 'U') IS NULL
+      BEGIN
+        CREATE TABLE startapp_magicroute.dbo.PagamentosAssinatura (
+          ID INT IDENTITY(1,1) PRIMARY KEY,
+          OrderNSU VARCHAR(80) NOT NULL UNIQUE,
+          IDEmpresa INT NOT NULL,
+          CodigoPlano VARCHAR(30) NOT NULL,
+          ValorCentavos INT NOT NULL,
+          ValorPagoCentavos INT NULL,
+          MetodoPagamento VARCHAR(30) NULL,
+          Parcelas INT NULL,
+          Status VARCHAR(20) NOT NULL DEFAULT 'PENDENTE',
+          CheckoutUrl NVARCHAR(1000) NULL,
+          InfiniteSlug VARCHAR(120) NULL,
+          TransactionNSU VARCHAR(120) NULL,
+          ReceiptUrl NVARCHAR(1000) NULL,
+          PayloadWebhook NVARCHAR(MAX) NULL,
+          Observacoes NVARCHAR(500) NULL,
+          CriadoPorCodigo INT NULL,
+          CriadoPorNome NVARCHAR(120) NULL,
+          CriadoEm DATETIME NOT NULL DEFAULT GETDATE(),
+          PagoEm DATETIME NULL,
+          AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
+        );
+      END
+    `);
 
-    IF NOT EXISTS (
-      SELECT 1 FROM startapp_magicroute.sys.indexes
-      WHERE name = 'IX_PagamentosAssinatura_Empresa_Data'
-        AND object_id = OBJECT_ID('startapp_magicroute..PagamentosAssinatura')
-    )
-    BEGIN
-      CREATE INDEX IX_PagamentosAssinatura_Empresa_Data
-      ON startapp_magicroute..PagamentosAssinatura (IDEmpresa, CriadoEm DESC);
-    END;
-  `);
+    await pool.request().query(`
+      IF NOT EXISTS (
+        SELECT 1 FROM sys.indexes
+        WHERE name = 'IX_PagamentosAssinatura_Empresa_Data'
+          AND object_id = OBJECT_ID('dbo.PagamentosAssinatura')
+      )
+      BEGIN
+        CREATE INDEX IX_PagamentosAssinatura_Empresa_Data
+        ON dbo.PagamentosAssinatura (IDEmpresa, CriadoEm DESC);
+      END
+    `);
+  } catch (err: any) {
+    console.error('[SUBSCRIPTION SCHEMA] Erro em PagamentosAssinatura:', err?.message);
+  }
 
   // 5. Tabela ConfiguracoesSistema
-  await pool.request().query(`
-    IF OBJECT_ID('startapp_magicroute..ConfiguracoesSistema', 'U') IS NULL
-    BEGIN
-      CREATE TABLE startapp_magicroute..ConfiguracoesSistema (
-        Chave VARCHAR(60) NOT NULL PRIMARY KEY,
-        Valor NVARCHAR(500) NULL,
-        AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
-      );
-    END;
+  try {
+    await pool.request().query(`
+      IF OBJECT_ID('startapp_magicroute.dbo.ConfiguracoesSistema', 'U') IS NULL
+      BEGIN
+        CREATE TABLE startapp_magicroute.dbo.ConfiguracoesSistema (
+          Chave VARCHAR(60) NOT NULL PRIMARY KEY,
+          Valor NVARCHAR(500) NULL,
+          AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
+        );
+      END;
 
-    IF NOT EXISTS (SELECT 1 FROM startapp_magicroute..ConfiguracoesSistema WHERE Chave = 'WHATSAPP_SUPORTE')
-      INSERT INTO startapp_magicroute..ConfiguracoesSistema (Chave, Valor) VALUES ('WHATSAPP_SUPORTE', N'');
-    IF NOT EXISTS (SELECT 1 FROM startapp_magicroute..ConfiguracoesSistema WHERE Chave = 'DIAS_AVISO_VENCIMENTO')
-      INSERT INTO startapp_magicroute..ConfiguracoesSistema (Chave, Valor) VALUES ('DIAS_AVISO_VENCIMENTO', N'7');
-    IF NOT EXISTS (SELECT 1 FROM startapp_magicroute..ConfiguracoesSistema WHERE Chave = 'DIAS_TRIAL_PADRAO')
-      INSERT INTO startapp_magicroute..ConfiguracoesSistema (Chave, Valor) VALUES ('DIAS_TRIAL_PADRAO', N'15');
-  `);
+      IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.dbo.ConfiguracoesSistema WHERE Chave = 'WHATSAPP_SUPORTE')
+        INSERT INTO startapp_magicroute.dbo.ConfiguracoesSistema (Chave, Valor) VALUES ('WHATSAPP_SUPORTE', N'');
+      IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.dbo.ConfiguracoesSistema WHERE Chave = 'DIAS_AVISO_VENCIMENTO')
+        INSERT INTO startapp_magicroute.dbo.ConfiguracoesSistema (Chave, Valor) VALUES ('DIAS_AVISO_VENCIMENTO', N'7');
+      IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.dbo.ConfiguracoesSistema WHERE Chave = 'DIAS_TRIAL_PADRAO')
+        INSERT INTO startapp_magicroute.dbo.ConfiguracoesSistema (Chave, Valor) VALUES ('DIAS_TRIAL_PADRAO', N'15');
+    `);
+  } catch (err: any) {
+    console.error('[SUBSCRIPTION SCHEMA] Erro em ConfiguracoesSistema:', err?.message);
+  }
 
   console.log('✅ Migração de banco: Tabelas de Planos, Assinaturas e Pagamentos InfinitePay verificadas/criadas.');
 }
 
 export async function getConfiguracoesSistema(): Promise<Record<string, string>> {
-  const pool = await getPool();
-  const res = await pool.request().query(`
-    SELECT Chave, Valor FROM startapp_magicroute..ConfiguracoesSistema
-  `);
-  const map: Record<string, string> = {};
-  for (const row of res.recordset) {
-    map[String(row.Chave)] = String(row.Valor ?? '');
+  const defaults: Record<string, string> = {
+    WHATSAPP_SUPORTE: String(process.env.WHATSAPP_SUPORTE || '').trim(),
+    DIAS_AVISO_VENCIMENTO: '7',
+    DIAS_TRIAL_PADRAO: '15',
+  };
+  try {
+    const pool = await getPool();
+    const res = await pool.request().query(`
+      SELECT Chave, Valor FROM startapp_magicroute.dbo.ConfiguracoesSistema
+    `);
+    const map: Record<string, string> = { ...defaults };
+    for (const row of res.recordset) {
+      map[String(row.Chave)] = String(row.Valor ?? '');
+    }
+    return map;
+  } catch (err: any) {
+    console.warn('[SUBSCRIPTION] Fallback em getConfiguracoesSistema:', err?.message);
+    return defaults;
   }
-  return map;
 }
 
 export async function setConfiguracaoSistema(chave: string, valor: string): Promise<void> {
@@ -297,11 +324,19 @@ export async function setConfiguracaoSistema(chave: string, valor: string): Prom
 export async function listarPlanos(apenasAtivos = true): Promise<PlanoAssinatura[]> {
   const pool = await getPool();
   const where = apenasAtivos ? 'WHERE Ativo = 1' : '';
-  const res = await pool.request().query(`
-    SELECT * FROM startapp_magicroute..PlanosAssinatura
+  let res = await pool.request().query(`
+    SELECT * FROM startapp_magicroute.dbo.PlanosAssinatura
     ${where}
     ORDER BY Ordem ASC, PrecoCentavos ASC
   `);
+  if (res.recordset.length === 0) {
+    await ensureSubscriptionSchema();
+    res = await pool.request().query(`
+      SELECT * FROM startapp_magicroute.dbo.PlanosAssinatura
+      ${where}
+      ORDER BY Ordem ASC, PrecoCentavos ASC
+    `);
+  }
   return res.recordset.map(mapPlanoRow);
 }
 
@@ -351,8 +386,8 @@ export async function obterUsoEmpresa(idEmpresa: number): Promise<UsoEmpresa> {
           WHERE IdEmpresa = @idEmpresa) AS Veiculos,
         (SELECT COUNT(*) FROM startapp_magicroute..Lotes
           WHERE IDEmpresa = @idEmpresa
-            AND YEAR(TRY_CAST(DataLote AS DATE)) = YEAR(GETDATE())
-            AND MONTH(TRY_CAST(DataLote AS DATE)) = MONTH(GETDATE())) AS RotasMes
+            AND YEAR(COALESCE(TRY_CONVERT(DATE, DataLote, 103), TRY_CAST(DataLote AS DATE))) = YEAR(GETDATE())
+            AND MONTH(COALESCE(TRY_CONVERT(DATE, DataLote, 103), TRY_CAST(DataLote AS DATE))) = MONTH(GETDATE())) AS RotasMes
     `);
 
   const row = res.recordset[0] || {};

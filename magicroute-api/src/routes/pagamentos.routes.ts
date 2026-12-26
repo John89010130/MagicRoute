@@ -235,8 +235,8 @@ router.get('/master/empresas', requireSuperAdmin, async (_req: Request, res: Res
         (SELECT COUNT(*) FROM startapp_magicroute..Veiculos v WHERE v.IdEmpresa = e.IDEmpresa) AS Veiculos,
         (SELECT COUNT(*) FROM startapp_magicroute..Lotes l
           WHERE l.IDEmpresa = e.IDEmpresa
-            AND YEAR(TRY_CAST(l.DataLote AS DATE)) = YEAR(GETDATE())
-            AND MONTH(TRY_CAST(l.DataLote AS DATE)) = MONTH(GETDATE())) AS RotasMes
+            AND YEAR(COALESCE(TRY_CONVERT(DATE, l.DataLote, 103), TRY_CAST(l.DataLote AS DATE))) = YEAR(GETDATE())
+            AND MONTH(COALESCE(TRY_CONVERT(DATE, l.DataLote, 103), TRY_CAST(l.DataLote AS DATE))) = MONTH(GETDATE())) AS RotasMes
       FROM startapp_magicroute..Empresas e
       LEFT JOIN startapp_magicroute..EmpresasAssinaturas ea ON ea.IDEmpresa = e.IDEmpresa
       LEFT JOIN startapp_magicroute..PlanosAssinatura p ON p.CodigoPlano = ea.CodigoPlano

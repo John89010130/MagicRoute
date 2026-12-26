@@ -64,6 +64,7 @@ interface SubscriptionContextType {
   assinatura: AssinaturaData | null;
   planos: PlanoAssinatura[];
   loading: boolean;
+  erro: string | null;
   isSuperAdmin: boolean;
   bloqueada: boolean;
   avisoVencimento: boolean;
@@ -77,24 +78,30 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
   const { isAuthenticated, user } = useAuth();
   const [assinatura, setAssinatura] = useState<AssinaturaData | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
+  const [erro, setErro] = useState<string | null>(null);
   const fetchVersionRef = useRef(0);
   const debounceRef = useRef<number | null>(null);
 
   const refreshSubscription = useCallback(async () => {
     if (!isAuthenticated || !user?.token) {
       setAssinatura(null);
+      setErro(null);
       return;
     }
 
     const version = ++fetchVersionRef.current;
     setLoading(true);
+    setErro(null);
     try {
       const data = await buscarMinhaAssinatura();
       if (version === fetchVersionRef.current && data) {
         setAssinatura(data);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.warn('[SubscriptionContext] Erro ao consultar assinatura:', err);
+      if (version === fetchVersionRef.current) {
+        setErro(err?.message || 'Não foi possível carregar os planos e a assinatura.');
+      }
     } finally {
       if (version === fetchVersionRef.current) {
         setLoading(false);
@@ -166,6 +173,7 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
         assinatura,
         planos: assinatura?.planos || [],
         loading,
+        erro,
         isSuperAdmin,
         bloqueada,
         avisoVencimento,
