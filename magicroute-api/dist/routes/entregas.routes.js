@@ -10,6 +10,7 @@ const database_1 = require("../config/database");
 const auth_1 = require("../middleware/auth");
 const google_service_1 = require("../services/google.service");
 const routing_service_1 = require("../services/routing.service");
+const subscription_service_1 = require("../services/subscription.service");
 const logs_routes_1 = require("./logs.routes");
 const router = (0, express_1.Router)();
 const DB_NAME_REGEX = /^[a-zA-Z0-9_]+$/;
@@ -298,6 +299,18 @@ router.post('/roteirizar', async (req, res) => {
             .query(`SELECT ISNULL(PermiteMotoristaRoteirizar, 0) AS Permite FROM startapp_magicroute..Empresas WHERE IDEmpresa = @idEmpresa`);
         if (!permRes.recordset[0]?.Permite) {
             return res.status(403).json({ sucesso: false, mensagem: 'A empresa não permite roteirização pelo motorista.' });
+        }
+    }
+    // Checa se o plano permite roteirização automática (quando otimizarRota !== 0)
+    if (otimizarRota !== 0 && !req.auth?.isSuperAdmin) {
+        const permPlano = await (0, subscription_service_1.verificarPermissaoRecurso)(idEmpresa, 'roteirizacao');
+        if (!permPlano.permitido) {
+            return res.status(403).json({
+                sucesso: false,
+                codigo: 'LIMITE_PLANO',
+                recurso: 'roteirizacao',
+                mensagem: permPlano.mensagem,
+            });
         }
     }
     // Helper seguro para atualizar SequenciaRoteirizada parametrizada
@@ -1221,6 +1234,28 @@ router.post('/importar-rotas-excel', auth_1.requireAdmin, async (req, res) => {
     const nomeUsu = String(req.auth?.nomeUsuario || UsuarioNome || 'Admin').slice(0, 50);
     const removerAusentes = Boolean(RemoverAusentes);
     try {
+        if (!req.auth?.isSuperAdmin) {
+            const permExcel = await (0, subscription_service_1.verificarPermissaoRecurso)(idEmp, 'importacao_excel');
+            if (!permExcel.permitido) {
+                return res.status(403).json({
+                    sucesso: false,
+                    codigo: 'LIMITE_PLANO',
+                    recurso: 'importacao_excel',
+                    erro: permExcel.mensagem,
+                    mensagem: permExcel.mensagem,
+                });
+            }
+            const limRota = await (0, subscription_service_1.verificarLimiteCadastro)(idEmp, 'rota_mes');
+            if (!limRota.permitido) {
+                return res.status(403).json({
+                    sucesso: false,
+                    codigo: 'LIMITE_PLANO',
+                    recurso: 'rota_mes',
+                    erro: limRota.mensagem,
+                    mensagem: limRota.mensagem,
+                });
+            }
+        }
         const pool = await (0, database_1.getPool)();
         const transaction = pool.transaction();
         await transaction.begin();

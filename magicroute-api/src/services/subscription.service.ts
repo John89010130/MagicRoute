@@ -1,0 +1,562 @@
+import { getPool, sql } from '../config/database';
+
+export interface PlanoAssinatura {
+  CodigoPlano: string;
+  NomeExibicao: string;
+  Descricao: string;
+  Ordem: number;
+  PrecoCentavos: number;
+  MaxMotoristas: number; // -1 = ilimitado
+  MaxAdmins: number; // -1 = ilimitado
+  MaxVeiculos: number; // -1 = ilimitado
+  MaxRotasMes: number; // -1 = ilimitado
+  PermiteRoteirizacao: boolean;
+  PermiteGpsAoVivo: boolean;
+  PermiteImportacaoExcel: boolean;
+  Destaque: boolean;
+  Ativo: boolean;
+}
+
+export interface UsoEmpresa {
+  motoristasAtivos: number;
+  adminsAtivos: number;
+  veiculos: number;
+  rotasMes: number;
+}
+
+export interface ResumoAssinatura {
+  idEmpresa: number;
+  codigoPlano: string;
+  status: string; // 'active' | 'trial' | 'expired' | 'frozen' | 'canceled'
+  statusEfetivo: string;
+  dataInicio: string;
+  dataVencimento: string;
+  cortesiaVitalicia: boolean;
+  observacoesAdmin: string;
+  ultimaRenovacaoEm: string | null;
+  diasRestantes: number;
+  avisoVencimento: boolean;
+  bloqueada: boolean;
+  motivoBloqueio: string | null;
+  diasAvisoConfig: number;
+  whatsappSuporte: string;
+  plano: PlanoAssinatura;
+  uso: UsoEmpresa;
+}
+
+export type RecursoPlano = 'roteirizacao' | 'gps_ao_vivo' | 'importacao_excel';
+export type TipoLimiteCadastro = 'motorista' | 'admin' | 'veiculo' | 'rota_mes';
+
+export function isLimitUnlimited(limit: number | null | undefined): boolean {
+  return limit === null || limit === undefined || Number(limit) < 0;
+}
+
+/**
+ * Verifica se o usuário tem privilégio de Super Admin (Painel Master).
+ * Aceita tanto a coluna Usuarios.IsSuperAdmin = 1 quanto variáveis de ambiente:
+ * - SUPER_ADMIN_USUARIOS="1:1,1:2" (formato IDEmpresa:Codigo)
+ * - SUPER_ADMIN_EMPRESA_IDS="1" (todos os Admins dessa empresa)
+ */
+export function isUserSuperAdmin(
+  idEmpresa: number,
+  codigo: number,
+  tipoPessoa?: string,
+  dbIsSuperAdmin?: boolean | number | null
+): boolean {
+  if (dbIsSuperAdmin === true || dbIsSuperAdmin === 1) {
+    return true;
+  }
+
+  const tp = String(tipoPessoa || '').toUpperCase();
+  const isAdmin = tp === 'A' || tp === 'A/M';
+  if (!isAdmin) return false;
+
+  const envPairs = String(process.env.SUPER_ADMIN_USUARIOS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (envPairs.includes(`${idEmpresa}:${codigo}`)) {
+    return true;
+  }
+
+  const envEmpresas = String(process.env.SUPER_ADMIN_EMPRESA_IDS || '')
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => !isNaN(n) && n > 0);
+  if (envEmpresas.includes(Number(idEmpresa))) {
+    return true;
+  }
+
+  return false;
+}
+
+function mapPlanoRow(r: any): PlanoAssinatura {
+  return {
+    CodigoPlano: String(r.CodigoPlano),
+    NomeExibicao: String(r.NomeExibicao || r.CodigoPlano),
+    Descricao: String(r.Descricao || ''),
+    Ordem: Number(r.Ordem || 0),
+    PrecoCentavos: Number(r.PrecoCentavos || 0),
+    MaxMotoristas: r.MaxMotoristas === null || r.MaxMotoristas === undefined ? -1 : Number(r.MaxMotoristas),
+    MaxAdmins: r.MaxAdmins === null || r.MaxAdmins === undefined ? -1 : Number(r.MaxAdmins),
+    MaxVeiculos: r.MaxVeiculos === null || r.MaxVeiculos === undefined ? -1 : Number(r.MaxVeiculos),
+    MaxRotasMes: r.MaxRotasMes === null || r.MaxRotasMes === undefined ? -1 : Number(r.MaxRotasMes),
+    PermiteRoteirizacao: Boolean(r.PermiteRoteirizacao),
+    PermiteGpsAoVivo: Boolean(r.PermiteGpsAoVivo),
+    PermiteImportacaoExcel: Boolean(r.PermiteImportacaoExcel),
+    Destaque: Boolean(r.Destaque),
+    Ativo: r.Ativo === undefined ? true : Boolean(r.Ativo),
+  };
+}
+
+/**
+ * Migração automática idempotente de tabelas de planos, assinaturas, pagamentos e configurações do sistema.
+ * Protege 100% as empresas já existentes em produção atribuindo 30 dias iniciais sem derrubar ninguém.
+ */
+export async function ensureSubscriptionSchema(): Promise<void> {
+  const pool = await getPool();
+
+  // 1. Coluna Usuarios.IsSuperAdmin
+  try {
+    await pool.request().query(`
+      IF NOT EXISTS (
+        SELECT 1 FROM sys.columns
+        WHERE object_id = OBJECT_ID('startapp_magicroute..Usuarios')
+          AND name = 'IsSuperAdmin'
+      )
+      BEGIN
+        ALTER TABLE startapp_magicroute..Usuarios
+        ADD IsSuperAdmin BIT NOT NULL DEFAULT 0;
+      END
+    `);
+  } catch (err: any) {
+    console.warn('[SUBSCRIPTION SCHEMA] Aviso coluna Usuarios.IsSuperAdmin:', err?.message);
+  }
+
+  // 2. Tabela PlanosAssinatura
+  await pool.request().query(`
+    IF OBJECT_ID('startapp_magicroute..PlanosAssinatura', 'U') IS NULL
+    BEGIN
+      CREATE TABLE startapp_magicroute..PlanosAssinatura (
+        CodigoPlano VARCHAR(30) NOT NULL PRIMARY KEY,
+        NomeExibicao NVARCHAR(80) NOT NULL,
+        Descricao NVARCHAR(300) NULL,
+        Ordem INT NOT NULL DEFAULT 0,
+        PrecoCentavos INT NOT NULL DEFAULT 0,
+        MaxMotoristas INT NOT NULL DEFAULT 2,
+        MaxAdmins INT NOT NULL DEFAULT 1,
+        MaxVeiculos INT NOT NULL DEFAULT 2,
+        MaxRotasMes INT NOT NULL DEFAULT 30,
+        PermiteRoteirizacao BIT NOT NULL DEFAULT 0,
+        PermiteGpsAoVivo BIT NOT NULL DEFAULT 0,
+        PermiteImportacaoExcel BIT NOT NULL DEFAULT 0,
+        Destaque BIT NOT NULL DEFAULT 0,
+        Ativo BIT NOT NULL DEFAULT 1,
+        AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
+      );
+    END
+  `);
+
+  // Seed inicial dos 5 planos mensais (somente se a tabela estiver vazia)
+  await pool.request().query(`
+    IF NOT EXISTS (SELECT 1 FROM startapp_magicroute..PlanosAssinatura)
+    BEGIN
+      INSERT INTO startapp_magicroute..PlanosAssinatura
+        (CodigoPlano, NomeExibicao, Descricao, Ordem, PrecoCentavos, MaxMotoristas, MaxAdmins, MaxVeiculos, MaxRotasMes, PermiteRoteirizacao, PermiteGpsAoVivo, PermiteImportacaoExcel, Destaque, Ativo)
+      VALUES
+        ('basico',   N'Essencial', N'Ideal para pequenas operações iniciando o controle de entregas.',           1,  9990,  2,  1,  2,  30, 0, 0, 0, 0, 1),
+        ('bronze',   N'Bronze',    N'Para equipes em crescimento com roteirização inteligente automática.',      2, 19990,  5,  2,  5, 100, 1, 0, 0, 0, 1),
+        ('prata',    N'Prata',     N'Roteirização + rastreamento GPS ao vivo dos motoristas em tempo real.',     3, 34990, 15,  4, 15, 300, 1, 1, 0, 1, 1),
+        ('ouro',     N'Ouro',      N'Operação completa com rotas ilimitadas e importação de cargas via Excel.',  4, 59990, 40, 10, 40,  -1, 1, 1, 1, 0, 1),
+        ('diamante', N'Diamante',  N'Sem limites de usuários, veículos ou rotas para grandes frotas.',           5, 99990, -1, -1, -1,  -1, 1, 1, 1, 0, 1);
+    END
+  `);
+
+  // 3. Tabela EmpresasAssinaturas
+  await pool.request().query(`
+    IF OBJECT_ID('startapp_magicroute..EmpresasAssinaturas', 'U') IS NULL
+    BEGIN
+      CREATE TABLE startapp_magicroute..EmpresasAssinaturas (
+        IDEmpresa INT NOT NULL PRIMARY KEY,
+        CodigoPlano VARCHAR(30) NOT NULL DEFAULT 'ouro',
+        Status VARCHAR(20) NOT NULL DEFAULT 'trial',
+        DataInicio DATETIME NOT NULL DEFAULT GETDATE(),
+        DataVencimento DATETIME NOT NULL,
+        CortesiaVitalicia BIT NOT NULL DEFAULT 0,
+        ObservacoesAdmin NVARCHAR(500) NULL,
+        UltimaRenovacaoEm DATETIME NULL,
+        AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
+      );
+    END
+  `);
+
+  // Garante que todas as empresas já existentes em produção ganhem 30 dias no plano Ouro para zero impacto no deploy
+  await pool.request().query(`
+    INSERT INTO startapp_magicroute..EmpresasAssinaturas
+      (IDEmpresa, CodigoPlano, Status, DataInicio, DataVencimento, CortesiaVitalicia, ObservacoesAdmin)
+    SELECT
+      e.IDEmpresa,
+      'ouro',
+      'trial',
+      GETDATE(),
+      DATEADD(DAY, 30, GETDATE()),
+      0,
+      N'Período inicial automático na ativação do módulo de assinaturas'
+    FROM startapp_magicroute..Empresas e
+    WHERE NOT EXISTS (
+      SELECT 1 FROM startapp_magicroute..EmpresasAssinaturas ea WHERE ea.IDEmpresa = e.IDEmpresa
+    );
+  `);
+
+  // 4. Tabela PagamentosAssinatura
+  await pool.request().query(`
+    IF OBJECT_ID('startapp_magicroute..PagamentosAssinatura', 'U') IS NULL
+    BEGIN
+      CREATE TABLE startapp_magicroute..PagamentosAssinatura (
+        ID INT IDENTITY(1,1) PRIMARY KEY,
+        OrderNSU VARCHAR(80) NOT NULL UNIQUE,
+        IDEmpresa INT NOT NULL,
+        CodigoPlano VARCHAR(30) NOT NULL,
+        ValorCentavos INT NOT NULL,
+        ValorPagoCentavos INT NULL,
+        MetodoPagamento VARCHAR(30) NULL,
+        Parcelas INT NULL,
+        Status VARCHAR(20) NOT NULL DEFAULT 'PENDENTE',
+        CheckoutUrl NVARCHAR(1000) NULL,
+        InfiniteSlug VARCHAR(120) NULL,
+        TransactionNSU VARCHAR(120) NULL,
+        ReceiptUrl NVARCHAR(1000) NULL,
+        PayloadWebhook NVARCHAR(MAX) NULL,
+        Observacoes NVARCHAR(500) NULL,
+        CriadoPorCodigo INT NULL,
+        CriadoPorNome NVARCHAR(120) NULL,
+        CriadoEm DATETIME NOT NULL DEFAULT GETDATE(),
+        PagoEm DATETIME NULL,
+        AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
+      );
+    END;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM startapp_magicroute.sys.indexes
+      WHERE name = 'IX_PagamentosAssinatura_Empresa_Data'
+        AND object_id = OBJECT_ID('startapp_magicroute..PagamentosAssinatura')
+    )
+    BEGIN
+      CREATE INDEX IX_PagamentosAssinatura_Empresa_Data
+      ON startapp_magicroute..PagamentosAssinatura (IDEmpresa, CriadoEm DESC);
+    END;
+  `);
+
+  // 5. Tabela ConfiguracoesSistema
+  await pool.request().query(`
+    IF OBJECT_ID('startapp_magicroute..ConfiguracoesSistema', 'U') IS NULL
+    BEGIN
+      CREATE TABLE startapp_magicroute..ConfiguracoesSistema (
+        Chave VARCHAR(60) NOT NULL PRIMARY KEY,
+        Valor NVARCHAR(500) NULL,
+        AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
+      );
+    END;
+
+    IF NOT EXISTS (SELECT 1 FROM startapp_magicroute..ConfiguracoesSistema WHERE Chave = 'WHATSAPP_SUPORTE')
+      INSERT INTO startapp_magicroute..ConfiguracoesSistema (Chave, Valor) VALUES ('WHATSAPP_SUPORTE', N'');
+    IF NOT EXISTS (SELECT 1 FROM startapp_magicroute..ConfiguracoesSistema WHERE Chave = 'DIAS_AVISO_VENCIMENTO')
+      INSERT INTO startapp_magicroute..ConfiguracoesSistema (Chave, Valor) VALUES ('DIAS_AVISO_VENCIMENTO', N'7');
+    IF NOT EXISTS (SELECT 1 FROM startapp_magicroute..ConfiguracoesSistema WHERE Chave = 'DIAS_TRIAL_PADRAO')
+      INSERT INTO startapp_magicroute..ConfiguracoesSistema (Chave, Valor) VALUES ('DIAS_TRIAL_PADRAO', N'15');
+  `);
+
+  console.log('✅ Migração de banco: Tabelas de Planos, Assinaturas e Pagamentos InfinitePay verificadas/criadas.');
+}
+
+export async function getConfiguracoesSistema(): Promise<Record<string, string>> {
+  const pool = await getPool();
+  const res = await pool.request().query(`
+    SELECT Chave, Valor FROM startapp_magicroute..ConfiguracoesSistema
+  `);
+  const map: Record<string, string> = {};
+  for (const row of res.recordset) {
+    map[String(row.Chave)] = String(row.Valor ?? '');
+  }
+  return map;
+}
+
+export async function setConfiguracaoSistema(chave: string, valor: string): Promise<void> {
+  const pool = await getPool();
+  await pool.request()
+    .input('chave', sql.VarChar(60), chave)
+    .input('valor', sql.NVarChar(500), valor)
+    .query(`
+      IF EXISTS (SELECT 1 FROM startapp_magicroute..ConfiguracoesSistema WHERE Chave = @chave)
+        UPDATE startapp_magicroute..ConfiguracoesSistema SET Valor = @valor, AtualizadoEm = GETDATE() WHERE Chave = @chave
+      ELSE
+        INSERT INTO startapp_magicroute..ConfiguracoesSistema (Chave, Valor) VALUES (@chave, @valor)
+    `);
+}
+
+export async function listarPlanos(apenasAtivos = true): Promise<PlanoAssinatura[]> {
+  const pool = await getPool();
+  const where = apenasAtivos ? 'WHERE Ativo = 1' : '';
+  const res = await pool.request().query(`
+    SELECT * FROM startapp_magicroute..PlanosAssinatura
+    ${where}
+    ORDER BY Ordem ASC, PrecoCentavos ASC
+  `);
+  return res.recordset.map(mapPlanoRow);
+}
+
+export async function obterPlanoPorCodigo(codigoPlano: string): Promise<PlanoAssinatura | null> {
+  const pool = await getPool();
+  const res = await pool.request()
+    .input('codigo', sql.VarChar(30), codigoPlano.trim().toLowerCase())
+    .query(`SELECT TOP 1 * FROM startapp_magicroute..PlanosAssinatura WHERE CodigoPlano = @codigo`);
+  if (res.recordset.length === 0) return null;
+  return mapPlanoRow(res.recordset[0]);
+}
+
+export async function garantirAssinaturaEmpresa(idEmpresa: number): Promise<void> {
+  const pool = await getPool();
+  const configs = await getConfiguracoesSistema();
+  const diasTrial = Math.max(1, Number(configs.DIAS_TRIAL_PADRAO || 15) || 15);
+
+  await pool.request()
+    .input('idEmpresa', sql.Int, idEmpresa)
+    .input('diasTrial', sql.Int, diasTrial)
+    .query(`
+      IF NOT EXISTS (SELECT 1 FROM startapp_magicroute..EmpresasAssinaturas WHERE IDEmpresa = @idEmpresa)
+      BEGIN
+        INSERT INTO startapp_magicroute..EmpresasAssinaturas
+          (IDEmpresa, CodigoPlano, Status, DataInicio, DataVencimento, CortesiaVitalicia, ObservacoesAdmin)
+        VALUES
+          (@idEmpresa, 'basico', 'trial', GETDATE(), DATEADD(DAY, @diasTrial, GETDATE()), 0, N'Trial automático inicial');
+      END
+    `);
+}
+
+export async function obterUsoEmpresa(idEmpresa: number): Promise<UsoEmpresa> {
+  const pool = await getPool();
+  const res = await pool.request()
+    .input('idEmpresa', sql.Int, idEmpresa)
+    .query(`
+      SELECT
+        (SELECT COUNT(*) FROM startapp_magicroute..Usuarios
+          WHERE IDEmpresa = @idEmpresa
+            AND TipoPessoa IN ('M', 'A/M')
+            AND UPPER(LTRIM(RTRIM(ISNULL(Situacao, 'Ativo')))) IN ('ATIVO', 'A', '')) AS MotoristasAtivos,
+        (SELECT COUNT(*) FROM startapp_magicroute..Usuarios
+          WHERE IDEmpresa = @idEmpresa
+            AND TipoPessoa IN ('A', 'A/M')
+            AND UPPER(LTRIM(RTRIM(ISNULL(Situacao, 'Ativo')))) IN ('ATIVO', 'A', '')) AS AdminsAtivos,
+        (SELECT COUNT(*) FROM startapp_magicroute..Veiculos
+          WHERE IdEmpresa = @idEmpresa) AS Veiculos,
+        (SELECT COUNT(*) FROM startapp_magicroute..Lotes
+          WHERE IDEmpresa = @idEmpresa
+            AND YEAR(TRY_CAST(DataLote AS DATE)) = YEAR(GETDATE())
+            AND MONTH(TRY_CAST(DataLote AS DATE)) = MONTH(GETDATE())) AS RotasMes
+    `);
+
+  const row = res.recordset[0] || {};
+  return {
+    motoristasAtivos: Number(row.MotoristasAtivos || 0),
+    adminsAtivos: Number(row.AdminsAtivos || 0),
+    veiculos: Number(row.Veiculos || 0),
+    rotasMes: Number(row.RotasMes || 0),
+  };
+}
+
+export async function obterResumoAssinaturaEmpresa(idEmpresa: number): Promise<ResumoAssinatura> {
+  await garantirAssinaturaEmpresa(idEmpresa);
+
+  const pool = await getPool();
+  const [subRes, uso, configs] = await Promise.all([
+    pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`
+        SELECT TOP 1
+          ea.IDEmpresa,
+          ea.CodigoPlano,
+          ea.Status,
+          ea.DataInicio,
+          ea.DataVencimento,
+          ea.CortesiaVitalicia,
+          ea.ObservacoesAdmin,
+          ea.UltimaRenovacaoEm,
+          DATEDIFF(DAY, CAST(GETDATE() AS DATE), CAST(ea.DataVencimento AS DATE)) AS DiasRestantes,
+          CASE WHEN ea.DataVencimento < GETDATE() THEN 1 ELSE 0 END AS ExpirouAgora,
+          p.NomeExibicao, p.Descricao, p.Ordem, p.PrecoCentavos,
+          p.MaxMotoristas, p.MaxAdmins, p.MaxVeiculos, p.MaxRotasMes,
+          p.PermiteRoteirizacao, p.PermiteGpsAoVivo, p.PermiteImportacaoExcel, p.Destaque, p.Ativo
+        FROM startapp_magicroute..EmpresasAssinaturas ea
+        LEFT JOIN startapp_magicroute..PlanosAssinatura p ON p.CodigoPlano = ea.CodigoPlano
+        WHERE ea.IDEmpresa = @idEmpresa
+      `),
+    obterUsoEmpresa(idEmpresa),
+    getConfiguracoesSistema(),
+  ]);
+
+  const row = subRes.recordset[0];
+  const cortesia = Boolean(row.CortesiaVitalicia);
+  const statusBanco = String(row.Status || 'active').toLowerCase();
+  const diasRestantes = Number(row.DiasRestantes ?? 0);
+  const expirou = Boolean(row.ExpirouAgora);
+  const diasAviso = Math.max(1, Number(configs.DIAS_AVISO_VENCIMENTO || 7) || 7);
+
+  let statusEfetivo = statusBanco;
+  let bloqueada = false;
+  let motivoBloqueio: string | null = null;
+
+  if (!cortesia) {
+    if (statusBanco === 'frozen') {
+      bloqueada = true;
+      statusEfetivo = 'frozen';
+      motivoBloqueio = 'A assinatura desta empresa está temporariamente congelada. Renove ou entre em contato com o suporte.';
+    } else if (statusBanco === 'canceled') {
+      bloqueada = true;
+      statusEfetivo = 'canceled';
+      motivoBloqueio = 'A assinatura desta empresa foi cancelada. Escolha um plano mensal para reativar o acesso.';
+    } else if (expirou || statusBanco === 'expired') {
+      bloqueada = true;
+      statusEfetivo = 'expired';
+      motivoBloqueio = 'Sua assinatura venceu. Renove agora via PIX ou Cartão (InfinitePay) para liberar o sistema imediatamente.';
+    }
+  } else {
+    statusEfetivo = 'active';
+  }
+
+  const avisoVencimento = !cortesia && !bloqueada && diasRestantes <= diasAviso;
+
+  const plano: PlanoAssinatura = row.NomeExibicao
+    ? mapPlanoRow(row)
+    : {
+        CodigoPlano: String(row.CodigoPlano || 'basico'),
+        NomeExibicao: 'Essencial',
+        Descricao: '',
+        Ordem: 1,
+        PrecoCentavos: 9990,
+        MaxMotoristas: 2,
+        MaxAdmins: 1,
+        MaxVeiculos: 2,
+        MaxRotasMes: 30,
+        PermiteRoteirizacao: false,
+        PermiteGpsAoVivo: false,
+        PermiteImportacaoExcel: false,
+        Destaque: false,
+        Ativo: true,
+      };
+
+  return {
+    idEmpresa,
+    codigoPlano: plano.CodigoPlano,
+    status: statusBanco,
+    statusEfetivo,
+    dataInicio: row.DataInicio ? new Date(row.DataInicio).toISOString() : new Date().toISOString(),
+    dataVencimento: row.DataVencimento ? new Date(row.DataVencimento).toISOString() : new Date().toISOString(),
+    cortesiaVitalicia: cortesia,
+    observacoesAdmin: String(row.ObservacoesAdmin || ''),
+    ultimaRenovacaoEm: row.UltimaRenovacaoEm ? new Date(row.UltimaRenovacaoEm).toISOString() : null,
+    diasRestantes: cortesia ? 9999 : diasRestantes,
+    avisoVencimento,
+    bloqueada,
+    motivoBloqueio,
+    diasAvisoConfig: diasAviso,
+    whatsappSuporte: String(configs.WHATSAPP_SUPORTE || process.env.WHATSAPP_SUPORTE || '').trim(),
+    plano,
+    uso,
+  };
+}
+
+export async function verificarPermissaoRecurso(
+  idEmpresa: number,
+  recurso: RecursoPlano
+): Promise<{ permitido: boolean; mensagem?: string; planoAtual: string }> {
+  const resumo = await obterResumoAssinaturaEmpresa(idEmpresa);
+  if (resumo.cortesiaVitalicia) {
+    return { permitido: true, planoAtual: resumo.plano.NomeExibicao };
+  }
+
+  if (recurso === 'roteirizacao' && !resumo.plano.PermiteRoteirizacao) {
+    return {
+      permitido: false,
+      planoAtual: resumo.plano.NomeExibicao,
+      mensagem: `A roteirização automática inteligente não está disponível no plano ${resumo.plano.NomeExibicao}. Faça upgrade para o plano Bronze ou superior.`,
+    };
+  }
+  if (recurso === 'gps_ao_vivo' && !resumo.plano.PermiteGpsAoVivo) {
+    return {
+      permitido: false,
+      planoAtual: resumo.plano.NomeExibicao,
+      mensagem: `O rastreamento GPS ao vivo não está disponível no plano ${resumo.plano.NomeExibicao}. Faça upgrade para o plano Prata ou superior.`,
+    };
+  }
+  if (recurso === 'importacao_excel' && !resumo.plano.PermiteImportacaoExcel) {
+    return {
+      permitido: false,
+      planoAtual: resumo.plano.NomeExibicao,
+      mensagem: `A importação de rotas via planilha Excel não está disponível no plano ${resumo.plano.NomeExibicao}. Faça upgrade para o plano Ouro ou Diamante.`,
+    };
+  }
+
+  return { permitido: true, planoAtual: resumo.plano.NomeExibicao };
+}
+
+export async function verificarLimiteCadastro(
+  idEmpresa: number,
+  tipo: TipoLimiteCadastro
+): Promise<{ permitido: boolean; mensagem?: string; atual: number; limite: number }> {
+  const resumo = await obterResumoAssinaturaEmpresa(idEmpresa);
+  const { plano, uso } = resumo;
+
+  if (resumo.cortesiaVitalicia) {
+    return { permitido: true, atual: 0, limite: -1 };
+  }
+
+  if (tipo === 'motorista') {
+    if (!isLimitUnlimited(plano.MaxMotoristas) && uso.motoristasAtivos >= plano.MaxMotoristas) {
+      return {
+        permitido: false,
+        atual: uso.motoristasAtivos,
+        limite: plano.MaxMotoristas,
+        mensagem: `Limite do plano ${plano.NomeExibicao} atingido: máximo de ${plano.MaxMotoristas} motorista(s) ativo(s). Faça upgrade em "Planos e Assinatura".`,
+      };
+    }
+    return { permitido: true, atual: uso.motoristasAtivos, limite: plano.MaxMotoristas };
+  }
+
+  if (tipo === 'admin') {
+    if (!isLimitUnlimited(plano.MaxAdmins) && uso.adminsAtivos >= plano.MaxAdmins) {
+      return {
+        permitido: false,
+        atual: uso.adminsAtivos,
+        limite: plano.MaxAdmins,
+        mensagem: `Limite do plano ${plano.NomeExibicao} atingido: máximo de ${plano.MaxAdmins} administrador(es) ativo(s). Faça upgrade em "Planos e Assinatura".`,
+      };
+    }
+    return { permitido: true, atual: uso.adminsAtivos, limite: plano.MaxAdmins };
+  }
+
+  if (tipo === 'veiculo') {
+    if (!isLimitUnlimited(plano.MaxVeiculos) && uso.veiculos >= plano.MaxVeiculos) {
+      return {
+        permitido: false,
+        atual: uso.veiculos,
+        limite: plano.MaxVeiculos,
+        mensagem: `Limite do plano ${plano.NomeExibicao} atingido: máximo de ${plano.MaxVeiculos} veículo(s). Faça upgrade em "Planos e Assinatura".`,
+      };
+    }
+    return { permitido: true, atual: uso.veiculos, limite: plano.MaxVeiculos };
+  }
+
+  if (tipo === 'rota_mes') {
+    if (!isLimitUnlimited(plano.MaxRotasMes) && uso.rotasMes >= plano.MaxRotasMes) {
+      return {
+        permitido: false,
+        atual: uso.rotasMes,
+        limite: plano.MaxRotasMes,
+        mensagem: `Limite do plano ${plano.NomeExibicao} atingido: máximo de ${plano.MaxRotasMes} rota(s) no mês atual. Faça upgrade em "Planos e Assinatura".`,
+      };
+    }
+    return { permitido: true, atual: uso.rotasMes, limite: plano.MaxRotasMes };
+  }
+
+  return { permitido: true, atual: 0, limite: -1 };
+}

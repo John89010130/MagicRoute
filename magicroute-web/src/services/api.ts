@@ -92,10 +92,18 @@ async function apiRequest<T = any>(endpoint: string, options: RequestOptions = {
 
   if (!response.ok) {
     let errMsg = `Erro ${response.status}`;
+    let errorData: any = null;
     try {
-      const errorData = JSON.parse(text);
+      errorData = JSON.parse(text);
       errMsg = errorData.message || errorData.mensagem || errorData.erro || errMsg;
     } catch (e) {}
+
+    // Assinatura vencida / bloqueada (HTTP 402): notifica o contexto global imediatamente
+    if (response.status === 402) {
+      try {
+        window.dispatchEvent(new CustomEvent('magicroute:subscription_blocked', { detail: errorData }));
+      } catch {}
+    }
 
     // Sessão expirada ou inválida (fora do endpoint de login): limpa estado e volta para o Login
     if (response.status === 401 && !endpoint.includes('/auth/login')) {
@@ -566,5 +574,93 @@ export async function finalizarPausaLote(idLote: string | number, idPausa?: numb
       IDLote: Number(idLote),
       ...(idPausa ? { IDPausa: idPausa } : {}),
     },
+  });
+}
+
+// ==========================================
+// Assinaturas, Planos e Pagamentos InfinitePay
+// ==========================================
+
+export async function buscarMinhaAssinatura() {
+  return apiRequest('/api/pagamentos/assinatura', { method: 'GET' });
+}
+
+export async function buscarHistoricoPagamentos() {
+  return apiRequest('/api/pagamentos/historico', { method: 'GET' });
+}
+
+export async function criarCheckoutInfinitePay(codigoPlano: string) {
+  return apiRequest('/api/pagamentos/checkout', {
+    method: 'POST',
+    json: true,
+    body: { codigoPlano },
+  });
+}
+
+export async function confirmarPagamentoInfinitePay(params: {
+  order_nsu: string;
+  transaction_nsu?: string;
+  slug?: string;
+  receipt_url?: string;
+}) {
+  return apiRequest('/api/pagamentos/confirmar', {
+    method: 'POST',
+    json: true,
+    body: params,
+  });
+}
+
+// ==========================================
+// Painel Master (Super Admin)
+// ==========================================
+
+export async function masterListarEmpresas() {
+  return apiRequest('/api/pagamentos/master/empresas', { method: 'GET' });
+}
+
+export async function masterAtualizarEmpresa(idEmpresa: number, payload: Record<string, any>) {
+  return apiRequest(`/api/pagamentos/master/empresas/${idEmpresa}`, {
+    method: 'PATCH',
+    json: true,
+    body: payload,
+  });
+}
+
+export async function masterListarPlanos() {
+  return apiRequest('/api/pagamentos/master/planos', { method: 'GET' });
+}
+
+export async function masterSalvarPlano(codigoPlano: string, payload: Record<string, any>) {
+  return apiRequest(`/api/pagamentos/master/planos/${codigoPlano}`, {
+    method: 'PUT',
+    json: true,
+    body: payload,
+  });
+}
+
+export async function masterListarPagamentos(status?: string) {
+  return apiRequest('/api/pagamentos/master/pagamentos', {
+    method: 'GET',
+    params: status && status !== 'TODOS' ? { status } : undefined,
+  });
+}
+
+export async function masterVerificarPagamento(orderNsu: string) {
+  return apiRequest(`/api/pagamentos/master/pagamentos/${encodeURIComponent(orderNsu)}/verificar`, {
+    method: 'POST',
+    json: true,
+    body: {},
+  });
+}
+
+export async function masterBuscarConfig() {
+  return apiRequest('/api/pagamentos/master/config', { method: 'GET' });
+}
+
+export async function masterSalvarConfig(payload: Record<string, any>) {
+  return apiRequest('/api/pagamentos/master/config', {
+    method: 'PATCH',
+    json: true,
+    body: payload,
   });
 }

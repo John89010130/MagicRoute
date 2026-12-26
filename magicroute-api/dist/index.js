@@ -43,12 +43,15 @@ const helmet_1 = __importDefault(require("helmet"));
 const express_rate_limit_1 = __importDefault(require("express-rate-limit"));
 const database_1 = require("./config/database");
 const auth_1 = require("./middleware/auth");
+const subscription_1 = require("./middleware/subscription");
+const subscription_service_1 = require("./services/subscription.service");
 const auth_routes_1 = __importDefault(require("./routes/auth.routes"));
 const entregas_routes_1 = __importDefault(require("./routes/entregas.routes"));
 const dashboard_routes_1 = __importDefault(require("./routes/dashboard.routes"));
 const configuracoes_routes_1 = __importDefault(require("./routes/configuracoes.routes"));
 const logs_routes_1 = __importStar(require("./routes/logs.routes"));
 const gps_routes_1 = __importDefault(require("./routes/gps.routes"));
+const pagamentos_routes_1 = __importDefault(require("./routes/pagamentos.routes"));
 const google_service_1 = require("./services/google.service");
 const app = (0, express_1.default)();
 const PORT = process.env.PORT || 3001;
@@ -129,6 +132,8 @@ const generalLimiter = (0, express_rate_limit_1.default)({
 app.use(generalLimiter);
 // Autenticação JWT + isolamento multi-tenant (enforceTenant) GLOBAL em todas as rotas
 app.use(auth_1.jwtAuthMiddleware);
+// Bloqueio automático imediato quando a assinatura da empresa estiver vencida/congelada/cancelada
+app.use(subscription_1.requireActiveSubscription);
 // ==========================================
 // Health check (com validação real do banco)
 // ==========================================
@@ -150,6 +155,7 @@ app.get('/api/health', async (_req, res) => {
 // Rotas RESTful
 // ==========================================
 app.use('/api/auth', auth_routes_1.default);
+app.use('/api/pagamentos', pagamentos_routes_1.default);
 app.use('/api/entregas', entregas_routes_1.default);
 app.use('/api/dashboard', dashboard_routes_1.default);
 app.use('/api/configuracoes', configuracoes_routes_1.default);
@@ -463,6 +469,17 @@ app.post('/RoteirizaIDLote', async (req, res) => {
     }
     if (otimizarRota === 0) {
         return res.json({ sucesso: true, mensagem: 'Ordem manual preservada.' });
+    }
+    if (!req.auth?.isSuperAdmin) {
+        const permPlano = await (0, subscription_service_1.verificarPermissaoRecurso)(idEmpresa, 'roteirizacao');
+        if (!permPlano.permitido) {
+            return res.status(403).json({
+                sucesso: false,
+                codigo: 'LIMITE_PLANO',
+                recurso: 'roteirizacao',
+                mensagem: permPlano.mensagem,
+            });
+        }
     }
     try {
         await pool.request()
@@ -831,6 +848,18 @@ app.post('/CriaLote', auth_1.requireAdmin, async (req, res) => {
     const codigoLocalSaida = parseInt(String(rawLocalSaida), 10) || 0;
     const codigoLocalChegada = parseInt(String(rawLocalChegada), 10) || 0;
     try {
+        if (!req.auth?.isSuperAdmin) {
+            const limRota = await (0, subscription_service_1.verificarLimiteCadastro)(idEmpresa, 'rota_mes');
+            if (!limRota.permitido) {
+                return res.status(403).json({
+                    sucesso: false,
+                    codigo: 'LIMITE_PLANO',
+                    recurso: 'rota_mes',
+                    erro: limRota.mensagem,
+                    mensagem: limRota.mensagem,
+                });
+            }
+        }
         const pool = await (0, database_1.getPool)();
         const maxResult = await pool.request()
             .input('idEmpresa', database_1.sql.Int, idEmpresa)
@@ -1199,6 +1228,33 @@ app.post('/AdicionarUsuario', auth_1.requireAdmin, async (req, res) => {
         return res.status(400).json({ sucesso: false, erro: 'Nome e Senha são obrigatórios.' });
     }
     try {
+        if (!req.auth?.isSuperAdmin && situacao.toUpperCase() === 'ATIVO') {
+            const tpUpper = tipoPessoa.toUpperCase();
+            if (tpUpper === 'M' || tpUpper === 'A/M') {
+                const limMot = await (0, subscription_service_1.verificarLimiteCadastro)(idEmpresa, 'motorista');
+                if (!limMot.permitido) {
+                    return res.status(403).json({
+                        sucesso: false,
+                        codigo: 'LIMITE_PLANO',
+                        recurso: 'motorista',
+                        erro: limMot.mensagem,
+                        mensagem: limMot.mensagem,
+                    });
+                }
+            }
+            if (tpUpper === 'A' || tpUpper === 'A/M') {
+                const limAdm = await (0, subscription_service_1.verificarLimiteCadastro)(idEmpresa, 'admin');
+                if (!limAdm.permitido) {
+                    return res.status(403).json({
+                        sucesso: false,
+                        codigo: 'LIMITE_PLANO',
+                        recurso: 'admin',
+                        erro: limAdm.mensagem,
+                        mensagem: limAdm.mensagem,
+                    });
+                }
+            }
+        }
         const pool = await (0, database_1.getPool)();
         let codigo = Number(req.body.Codigo);
         if (!codigo || isNaN(codigo)) {
@@ -1264,6 +1320,31 @@ app.post('/EditarUsuario', auth_1.requireAdmin, async (req, res) => {
     }
     try {
         const pool = await (0, database_1.getPool)();
+        if (!req.auth?.isSuperAdmin && situacao.toUpperCase() === 'ATIVO') {
+            const prevRes = await pool.request()
+                .input('idEmpresa', database_1.sql.Int, idEmpresa)
+                .input('codigoOriginal', database_1.sql.Int, codigoOriginal)
+                .input('tipoPessoaOriginal', database_1.sql.VarChar(10), tipoPessoaOriginal)
+                .query(`SELECT TOP 1 Situacao, TipoPessoa FROM startapp_magicroute..Usuarios WHERE IDEmpresa = @idEmpresa AND Codigo = @codigoOriginal AND TipoPessoa = @tipoPessoaOriginal`);
+            const prevRow = prevRes.recordset[0];
+            const eraAtivo = prevRow && ['ATIVO', 'A', ''].includes(String(prevRow.Situacao || 'Ativo').trim().toUpperCase());
+            const prevTp = String(prevRow?.TipoPessoa || '').toUpperCase();
+            const novoTp = tipoPessoa.toUpperCase();
+            const precisaChecarMot = (novoTp === 'M' || novoTp === 'A/M') && (!eraAtivo || !(prevTp === 'M' || prevTp === 'A/M'));
+            const precisaChecarAdm = (novoTp === 'A' || novoTp === 'A/M') && (!eraAtivo || !(prevTp === 'A' || prevTp === 'A/M'));
+            if (precisaChecarMot) {
+                const limMot = await (0, subscription_service_1.verificarLimiteCadastro)(idEmpresa, 'motorista');
+                if (!limMot.permitido) {
+                    return res.status(403).json({ sucesso: false, codigo: 'LIMITE_PLANO', recurso: 'motorista', erro: limMot.mensagem, mensagem: limMot.mensagem });
+                }
+            }
+            if (precisaChecarAdm) {
+                const limAdm = await (0, subscription_service_1.verificarLimiteCadastro)(idEmpresa, 'admin');
+                if (!limAdm.permitido) {
+                    return res.status(403).json({ sucesso: false, codigo: 'LIMITE_PLANO', recurso: 'admin', erro: limAdm.mensagem, mensagem: limAdm.mensagem });
+                }
+            }
+        }
         if (novoCodigo !== codigoOriginal || tipoPessoa !== tipoPessoaOriginal) {
             const checkResult = await pool.request()
                 .input('idEmpresa', database_1.sql.Int, idEmpresa)
@@ -1544,6 +1625,18 @@ app.post('/AdicionarVeiculo', auth_1.requireAdmin, async (req, res) => {
     const placaEntrega = String(req.body.PlacaEntrega || '').trim().slice(0, 50);
     const urlVeiculo = String(req.body.UrlVeiculo || '');
     try {
+        if (!req.auth?.isSuperAdmin) {
+            const limVei = await (0, subscription_service_1.verificarLimiteCadastro)(idEmpresa, 'veiculo');
+            if (!limVei.permitido) {
+                return res.status(403).json({
+                    sucesso: false,
+                    codigo: 'LIMITE_PLANO',
+                    recurso: 'veiculo',
+                    erro: limVei.mensagem,
+                    mensagem: limVei.mensagem,
+                });
+            }
+        }
         const pool = await (0, database_1.getPool)();
         const nextCodeResult = await pool.request()
             .input('idEmpresa', database_1.sql.Int, idEmpresa)
@@ -1639,6 +1732,13 @@ async function startServer() {
         const pool = await (0, database_1.getPool)();
         // Migração automática de segurança: ampliar Usuarios.Senha para VARCHAR(200) (hash bcrypt)
         await (0, auth_1.ensureSecuritySchema)();
+        // Migração automática de planos, assinaturas e pagamentos InfinitePay
+        try {
+            await (0, subscription_service_1.ensureSubscriptionSchema)();
+        }
+        catch (subMigErr) {
+            console.error('⚠️ Falha ao verificar/criar tabelas de assinaturas:', subMigErr);
+        }
         // Migração de banco: adicionar coluna PermiteMotoristaRoteirizar se não existir
         try {
             await pool.request().query(`

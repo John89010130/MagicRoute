@@ -138,6 +138,7 @@ export default function Login() {
           codigo: String(u.Codigo || codigo),
           nomeUsuario: u.Nome || u.NomeUsuario || 'Usuário',
           token: result.token,
+          isSuperAdmin: Boolean(u.IsSuperAdmin),
         });
         const targetPath = tipoPessoa === 'Motorista' ? '/inicio' : '/dashboard';
         navigate(targetPath);

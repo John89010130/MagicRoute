@@ -12,6 +12,7 @@ exports.signAuthToken = signAuthToken;
 exports.verifyAuthToken = verifyAuthToken;
 exports.jwtAuthMiddleware = jwtAuthMiddleware;
 exports.requireAdmin = requireAdmin;
+exports.requireSuperAdmin = requireSuperAdmin;
 const crypto_1 = __importDefault(require("crypto"));
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
@@ -108,6 +109,7 @@ const PUBLIC_PATHS = new Set([
     '/api/auth/login',
     '/api/auth/empresa',
     '/api/auth/login-motorista',
+    '/api/pagamentos/webhook/infinitepay',
 ]);
 /**
  * Middleware global de autenticação JWT + isolamento multi-tenant (enforceTenant).
@@ -164,6 +166,16 @@ function requireAdmin(req, res, next) {
         return;
     }
     res.status(403).json({ mensagem: 'Acesso restrito a administradores.' });
+}
+/**
+ * Middleware RBAC para rotas do Painel Master (Super Admin).
+ */
+function requireSuperAdmin(req, res, next) {
+    if (req.auth?.isSuperAdmin === true) {
+        next();
+        return;
+    }
+    res.status(403).json({ mensagem: 'Acesso restrito ao Painel Master (Super Admin).' });
 }
 // Mantém export legado para compatibilidade de imports
 exports.apiKeyAuth = jwtAuthMiddleware;

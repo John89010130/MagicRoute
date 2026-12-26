@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { getPool, sql } from '../config/database';
 import { signAuthToken, verifyAndUpgradePassword } from '../middleware/auth';
+import { isUserSuperAdmin } from '../services/subscription.service';
 
 const router = Router();
 
@@ -58,7 +59,7 @@ router.post('/login', async (req: Request, res: Response) => {
       .input('codigo', sql.Int, codigo)
       .input('tipoEsperado', sql.VarChar(10), tipoEsperado)
       .query(`
-        SELECT IDEmpresa, Codigo, Nome, TipoPessoa, Situacao, Senha
+        SELECT IDEmpresa, Codigo, Nome, TipoPessoa, Situacao, Senha, ISNULL(IsSuperAdmin, 0) AS IsSuperAdmin
         FROM startapp_magicroute..Usuarios
         WHERE IDEmpresa = @idEmpresa
           AND Codigo = @codigo
@@ -82,12 +83,19 @@ router.post('/login', async (req: Request, res: Response) => {
 
     const nomeUsuario = String(usuario.Nome || `Usuário #${usuario.Codigo}`);
     const tipoPessoaAtivo: 'Administrador' | 'Motorista' = isAdminLogin ? 'Administrador' : 'Motorista';
+    const isSuperAdmin = isUserSuperAdmin(
+      idEmpresa,
+      Number(usuario.Codigo),
+      String(usuario.TipoPessoa || tipoEsperado),
+      usuario.IsSuperAdmin
+    );
     const token = signAuthToken({
       idEmpresa,
       codigo: Number(usuario.Codigo),
       nomeUsuario,
       tipoPessoa: String(usuario.TipoPessoa || tipoEsperado),
       tipoPessoaAtivo,
+      isSuperAdmin,
     });
 
     res.json({
@@ -101,6 +109,7 @@ router.post('/login', async (req: Request, res: Response) => {
         TipoPessoa: usuario.TipoPessoa,
         TipoPessoaAtivo: tipoPessoaAtivo,
         Situacao: usuario.Situacao || 'Ativo',
+        IsSuperAdmin: isSuperAdmin,
       },
     });
   } catch (err: any) {

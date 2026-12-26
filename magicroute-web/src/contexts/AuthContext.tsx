@@ -11,6 +11,7 @@ export interface UserData {
   nomeUsuario: string;
   token?: string;
   bd?: string;
+  isSuperAdmin?: boolean;
 }
 
 interface AuthContextType {

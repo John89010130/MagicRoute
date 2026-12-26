@@ -10,6 +10,7 @@ export interface AuthPayload {
   nomeUsuario: string;
   tipoPessoa: string; // 'A' | 'M' | 'A/M'
   tipoPessoaAtivo: 'Administrador' | 'Motorista';
+  isSuperAdmin?: boolean;
 }
 
 declare global {
@@ -120,6 +121,7 @@ const PUBLIC_PATHS = new Set([
   '/api/auth/login',
   '/api/auth/empresa',
   '/api/auth/login-motorista',
+  '/api/pagamentos/webhook/infinitepay',
 ]);
 
 /**
@@ -178,6 +180,17 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
     return;
   }
   res.status(403).json({ mensagem: 'Acesso restrito a administradores.' });
+}
+
+/**
+ * Middleware RBAC para rotas do Painel Master (Super Admin).
+ */
+export function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (req.auth?.isSuperAdmin === true) {
+    next();
+    return;
+  }
+  res.status(403).json({ mensagem: 'Acesso restrito ao Painel Master (Super Admin).' });
 }
 
 // Mantém export legado para compatibilidade de imports

@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const database_1 = require("../config/database");
 const auth_1 = require("../middleware/auth");
+const subscription_service_1 = require("../services/subscription.service");
 const router = (0, express_1.Router)();
 const DB_NAME_REGEX = /^[a-zA-Z0-9_]+$/;
 /**
@@ -54,7 +55,7 @@ router.post('/login', async (req, res) => {
             .input('codigo', database_1.sql.Int, codigo)
             .input('tipoEsperado', database_1.sql.VarChar(10), tipoEsperado)
             .query(`
-        SELECT IDEmpresa, Codigo, Nome, TipoPessoa, Situacao, Senha
+        SELECT IDEmpresa, Codigo, Nome, TipoPessoa, Situacao, Senha, ISNULL(IsSuperAdmin, 0) AS IsSuperAdmin
         FROM startapp_magicroute..Usuarios
         WHERE IDEmpresa = @idEmpresa
           AND Codigo = @codigo
@@ -74,12 +75,14 @@ router.post('/login', async (req, res) => {
         }
         const nomeUsuario = String(usuario.Nome || `Usuário #${usuario.Codigo}`);
         const tipoPessoaAtivo = isAdminLogin ? 'Administrador' : 'Motorista';
+        const isSuperAdmin = (0, subscription_service_1.isUserSuperAdmin)(idEmpresa, Number(usuario.Codigo), String(usuario.TipoPessoa || tipoEsperado), usuario.IsSuperAdmin);
         const token = (0, auth_1.signAuthToken)({
             idEmpresa,
             codigo: Number(usuario.Codigo),
             nomeUsuario,
             tipoPessoa: String(usuario.TipoPessoa || tipoEsperado),
             tipoPessoaAtivo,
+            isSuperAdmin,
         });
         res.json({
             sucesso: true,
@@ -92,6 +95,7 @@ router.post('/login', async (req, res) => {
                 TipoPessoa: usuario.TipoPessoa,
                 TipoPessoaAtivo: tipoPessoaAtivo,
                 Situacao: usuario.Situacao || 'Ativo',
+                IsSuperAdmin: isSuperAdmin,
             },
         });
     }

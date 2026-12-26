@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { getPool, sql } from '../config/database';
+import { verificarPermissaoRecurso } from '../services/subscription.service';
 
 const router = Router();
 
@@ -13,6 +14,14 @@ router.post('/gps-point', async (req: Request, res: Response) => {
     if (!idEmpresa || isNaN(idEmpresa)) {
       res.status(401).json({ message: 'Sessão inválida para envio de GPS.' });
       return;
+    }
+
+    if (!req.auth?.isSuperAdmin) {
+      const permGps = await verificarPermissaoRecurso(idEmpresa, 'gps_ao_vivo');
+      if (!permGps.permitido) {
+        res.status(200).json({ sucesso: false, ignorado: true, codigo: 'LIMITE_PLANO', message: permGps.mensagem });
+        return;
+      }
     }
 
     const idLote = Number(req.body.IDLote || req.body.idLote);
@@ -98,6 +107,20 @@ router.get('/gps-points/:idLote', async (req: Request, res: Response) => {
     if (!idEmpresa || isNaN(idEmpresa)) {
       res.status(401).json({ message: 'Sessão inválida para consulta de GPS.' });
       return;
+    }
+
+    if (!req.auth?.isSuperAdmin) {
+      const permGps = await verificarPermissaoRecurso(idEmpresa, 'gps_ao_vivo');
+      if (!permGps.permitido) {
+        res.status(403).json({
+          sucesso: false,
+          codigo: 'LIMITE_PLANO',
+          recurso: 'gps_ao_vivo',
+          message: permGps.mensagem,
+          mensagem: permGps.mensagem,
+        });
+        return;
+      }
     }
 
     const pool = await getPool();

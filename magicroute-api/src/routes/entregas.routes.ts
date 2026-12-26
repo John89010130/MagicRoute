@@ -5,6 +5,7 @@ import { getPool } from '../config/database';
 import { hashPassword, requireAdmin } from '../middleware/auth';
 import { getDirectionsETA } from '../services/google.service';
 import { ordenarPorJanelasDeTempo, EntregaParaRoteirizar, parseHoraRaw } from '../services/routing.service';
+import { verificarLimiteCadastro, verificarPermissaoRecurso } from '../services/subscription.service';
 import { registrarLogInterno } from './logs.routes';
 
 const router = Router();
@@ -316,6 +317,19 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
       .query(`SELECT ISNULL(PermiteMotoristaRoteirizar, 0) AS Permite FROM startapp_magicroute..Empresas WHERE IDEmpresa = @idEmpresa`);
     if (!permRes.recordset[0]?.Permite) {
       return res.status(403).json({ sucesso: false, mensagem: 'A empresa não permite roteirização pelo motorista.' });
+    }
+  }
+
+  // Checa se o plano permite roteirização automática (quando otimizarRota !== 0)
+  if (otimizarRota !== 0 && !req.auth?.isSuperAdmin) {
+    const permPlano = await verificarPermissaoRecurso(idEmpresa, 'roteirizacao');
+    if (!permPlano.permitido) {
+      return res.status(403).json({
+        sucesso: false,
+        codigo: 'LIMITE_PLANO',
+        recurso: 'roteirizacao',
+        mensagem: permPlano.mensagem,
+      });
     }
   }
 
@@ -1298,6 +1312,29 @@ router.post('/importar-rotas-excel', requireAdmin, async (req: Request, res: Res
   const removerAusentes = Boolean(RemoverAusentes);
 
   try {
+    if (!req.auth?.isSuperAdmin) {
+      const permExcel = await verificarPermissaoRecurso(idEmp, 'importacao_excel');
+      if (!permExcel.permitido) {
+        return res.status(403).json({
+          sucesso: false,
+          codigo: 'LIMITE_PLANO',
+          recurso: 'importacao_excel',
+          erro: permExcel.mensagem,
+          mensagem: permExcel.mensagem,
+        });
+      }
+      const limRota = await verificarLimiteCadastro(idEmp, 'rota_mes');
+      if (!limRota.permitido) {
+        return res.status(403).json({
+          sucesso: false,
+          codigo: 'LIMITE_PLANO',
+          recurso: 'rota_mes',
+          erro: limRota.mensagem,
+          mensagem: limRota.mensagem,
+        });
+      }
+    }
+
     const pool = await getPool();
     const transaction = pool.transaction();
     await transaction.begin();

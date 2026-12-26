@@ -5,6 +5,7 @@ export interface AuthPayload {
     nomeUsuario: string;
     tipoPessoa: string;
     tipoPessoaAtivo: 'Administrador' | 'Motorista';
+    isSuperAdmin?: boolean;
 }
 declare global {
     namespace Express {
@@ -28,5 +29,9 @@ export declare function jwtAuthMiddleware(req: Request, res: Response, next: Nex
  * Middleware RBAC para rotas administrativas (aceita apenas perfil 'A' ou 'A/M').
  */
 export declare function requireAdmin(req: Request, res: Response, next: NextFunction): void;
+/**
+ * Middleware RBAC para rotas do Painel Master (Super Admin).
+ */
+export declare function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void;
 export declare const apiKeyAuth: typeof jwtAuthMiddleware;
 //# sourceMappingURL=auth.d.ts.map

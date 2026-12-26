@@ -10,12 +10,19 @@ import {
   hashPassword,
   ensureSecuritySchema,
 } from './middleware/auth';
+import { requireActiveSubscription } from './middleware/subscription';
+import {
+  ensureSubscriptionSchema,
+  verificarLimiteCadastro,
+  verificarPermissaoRecurso,
+} from './services/subscription.service';
 import authRoutes from './routes/auth.routes';
 import entregasRoutes from './routes/entregas.routes';
 import dashboardRoutes from './routes/dashboard.routes';
 import configuracoesRoutes from './routes/configuracoes.routes';
 import logsRoutes, { registrarLogInterno } from './routes/logs.routes';
 import gpsRoutes from './routes/gps.routes';
+import pagamentosRoutes from './routes/pagamentos.routes';
 import { geocodeAddress } from './services/google.service';
 
 const app = express();
@@ -111,6 +118,9 @@ app.use(generalLimiter);
 // Autenticação JWT + isolamento multi-tenant (enforceTenant) GLOBAL em todas as rotas
 app.use(jwtAuthMiddleware);
 
+// Bloqueio automático imediato quando a assinatura da empresa estiver vencida/congelada/cancelada
+app.use(requireActiveSubscription);
+
 // ==========================================
 // Health check (com validação real do banco)
 // ==========================================
@@ -133,6 +143,7 @@ app.get('/api/health', async (_req, res) => {
 // Rotas RESTful
 // ==========================================
 app.use('/api/auth', authRoutes);
+app.use('/api/pagamentos', pagamentosRoutes);
 app.use('/api/entregas', entregasRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/configuracoes', configuracoesRoutes);
@@ -472,6 +483,18 @@ app.post('/RoteirizaIDLote', async (req: Request, res: Response) => {
 
   if (otimizarRota === 0) {
     return res.json({ sucesso: true, mensagem: 'Ordem manual preservada.' });
+  }
+
+  if (!req.auth?.isSuperAdmin) {
+    const permPlano = await verificarPermissaoRecurso(idEmpresa, 'roteirizacao');
+    if (!permPlano.permitido) {
+      return res.status(403).json({
+        sucesso: false,
+        codigo: 'LIMITE_PLANO',
+        recurso: 'roteirizacao',
+        mensagem: permPlano.mensagem,
+      });
+    }
   }
 
   try {
@@ -844,6 +867,19 @@ app.post('/CriaLote', requireAdmin, async (req: Request, res: Response) => {
   const codigoLocalChegada = parseInt(String(rawLocalChegada), 10) || 0;
 
   try {
+    if (!req.auth?.isSuperAdmin) {
+      const limRota = await verificarLimiteCadastro(idEmpresa, 'rota_mes');
+      if (!limRota.permitido) {
+        return res.status(403).json({
+          sucesso: false,
+          codigo: 'LIMITE_PLANO',
+          recurso: 'rota_mes',
+          erro: limRota.mensagem,
+          mensagem: limRota.mensagem,
+        });
+      }
+    }
+
     const pool = await getPool();
     const maxResult = await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
@@ -1236,6 +1272,34 @@ app.post('/AdicionarUsuario', requireAdmin, async (req: Request, res: Response) 
   }
 
   try {
+    if (!req.auth?.isSuperAdmin && situacao.toUpperCase() === 'ATIVO') {
+      const tpUpper = tipoPessoa.toUpperCase();
+      if (tpUpper === 'M' || tpUpper === 'A/M') {
+        const limMot = await verificarLimiteCadastro(idEmpresa, 'motorista');
+        if (!limMot.permitido) {
+          return res.status(403).json({
+            sucesso: false,
+            codigo: 'LIMITE_PLANO',
+            recurso: 'motorista',
+            erro: limMot.mensagem,
+            mensagem: limMot.mensagem,
+          });
+        }
+      }
+      if (tpUpper === 'A' || tpUpper === 'A/M') {
+        const limAdm = await verificarLimiteCadastro(idEmpresa, 'admin');
+        if (!limAdm.permitido) {
+          return res.status(403).json({
+            sucesso: false,
+            codigo: 'LIMITE_PLANO',
+            recurso: 'admin',
+            erro: limAdm.mensagem,
+            mensagem: limAdm.mensagem,
+          });
+        }
+      }
+    }
+
     const pool = await getPool();
     let codigo = Number(req.body.Codigo);
     if (!codigo || isNaN(codigo)) {
@@ -1306,6 +1370,34 @@ app.post('/EditarUsuario', requireAdmin, async (req: Request, res: Response) => 
 
   try {
     const pool = await getPool();
+
+    if (!req.auth?.isSuperAdmin && situacao.toUpperCase() === 'ATIVO') {
+      const prevRes = await pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('codigoOriginal', sql.Int, codigoOriginal)
+        .input('tipoPessoaOriginal', sql.VarChar(10), tipoPessoaOriginal)
+        .query(`SELECT TOP 1 Situacao, TipoPessoa FROM startapp_magicroute..Usuarios WHERE IDEmpresa = @idEmpresa AND Codigo = @codigoOriginal AND TipoPessoa = @tipoPessoaOriginal`);
+      const prevRow = prevRes.recordset[0];
+      const eraAtivo = prevRow && ['ATIVO', 'A', ''].includes(String(prevRow.Situacao || 'Ativo').trim().toUpperCase());
+      const prevTp = String(prevRow?.TipoPessoa || '').toUpperCase();
+      const novoTp = tipoPessoa.toUpperCase();
+
+      const precisaChecarMot = (novoTp === 'M' || novoTp === 'A/M') && (!eraAtivo || !(prevTp === 'M' || prevTp === 'A/M'));
+      const precisaChecarAdm = (novoTp === 'A' || novoTp === 'A/M') && (!eraAtivo || !(prevTp === 'A' || prevTp === 'A/M'));
+
+      if (precisaChecarMot) {
+        const limMot = await verificarLimiteCadastro(idEmpresa, 'motorista');
+        if (!limMot.permitido) {
+          return res.status(403).json({ sucesso: false, codigo: 'LIMITE_PLANO', recurso: 'motorista', erro: limMot.mensagem, mensagem: limMot.mensagem });
+        }
+      }
+      if (precisaChecarAdm) {
+        const limAdm = await verificarLimiteCadastro(idEmpresa, 'admin');
+        if (!limAdm.permitido) {
+          return res.status(403).json({ sucesso: false, codigo: 'LIMITE_PLANO', recurso: 'admin', erro: limAdm.mensagem, mensagem: limAdm.mensagem });
+        }
+      }
+    }
 
     if (novoCodigo !== codigoOriginal || tipoPessoa !== tipoPessoaOriginal) {
       const checkResult = await pool.request()
@@ -1597,6 +1689,19 @@ app.post('/AdicionarVeiculo', requireAdmin, async (req: Request, res: Response) 
   const urlVeiculo = String(req.body.UrlVeiculo || '');
 
   try {
+    if (!req.auth?.isSuperAdmin) {
+      const limVei = await verificarLimiteCadastro(idEmpresa, 'veiculo');
+      if (!limVei.permitido) {
+        return res.status(403).json({
+          sucesso: false,
+          codigo: 'LIMITE_PLANO',
+          recurso: 'veiculo',
+          erro: limVei.mensagem,
+          mensagem: limVei.mensagem,
+        });
+      }
+    }
+
     const pool = await getPool();
     const nextCodeResult = await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
@@ -1698,6 +1803,13 @@ async function startServer() {
 
     // Migração automática de segurança: ampliar Usuarios.Senha para VARCHAR(200) (hash bcrypt)
     await ensureSecuritySchema();
+
+    // Migração automática de planos, assinaturas e pagamentos InfinitePay
+    try {
+      await ensureSubscriptionSchema();
+    } catch (subMigErr) {
+      console.error('⚠️ Falha ao verificar/criar tabelas de assinaturas:', subMigErr);
+    }
 
     // Migração de banco: adicionar coluna PermiteMotoristaRoteirizar se não existir
     try {

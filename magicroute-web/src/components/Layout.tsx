@@ -1,5 +1,6 @@
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { useSubscription } from '../contexts/SubscriptionContext';
 import {
   LayoutDashboard,
   Truck,
@@ -12,7 +13,10 @@ import {
   Settings,
   X,
   Check,
-  Users
+  Users,
+  CreditCard,
+  Shield,
+  Clock,
 } from 'lucide-react';
 import React, { useState, useEffect } from 'react';
 import { buscarLogs, marcarLogsLidos } from '../services/api';
@@ -22,6 +26,7 @@ import { getIniciais } from '../utils/statusEntrega';
 export default function Layout({ children }: { children?: React.ReactNode }) {
   useGpsTracker();
   const { user, logout, updateUser } = useAuth();
+  const { assinatura, isSuperAdmin, bloqueada, avisoVencimento } = useSubscription();
   const navigate = useNavigate();
   const [notifications, setNotifications] = useState<any[]>([]);
   const [showNotifications, setShowNotifications] = useState(false);
@@ -248,6 +253,27 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
             Configurações
           </NavLink>
 
+          <NavLink to="/planos" className={({ isActive }) => `nav-link-adm ${isActive ? 'active' : ''}`}>
+            <CreditCard size={18} />
+            Planos e Assinatura
+            {bloqueada ? (
+              <span style={{ marginLeft: 'auto', background: '#ef4444', color: 'white', fontSize: '0.68rem', padding: '2px 7px', borderRadius: '10px', fontWeight: 700 }}>
+                Vencida
+              </span>
+            ) : avisoVencimento && assinatura ? (
+              <span style={{ marginLeft: 'auto', background: '#f59e0b', color: 'white', fontSize: '0.68rem', padding: '2px 7px', borderRadius: '10px', fontWeight: 700 }}>
+                {assinatura.diasRestantes <= 0 ? 'Hoje' : `${assinatura.diasRestantes}d`}
+              </span>
+            ) : null}
+          </NavLink>
+
+          {isSuperAdmin && (
+            <NavLink to="/master" className={({ isActive }) => `nav-link-adm ${isActive ? 'active' : ''}`}>
+              <Shield size={18} />
+              Painel Master
+            </NavLink>
+          )}
+
           <button 
             onClick={() => setShowNotifications(true)}
             className="nav-link-adm" 
@@ -389,6 +415,49 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
             </div>
           </div>
         </header>
+
+        {/* Banner de aviso de vencimento (7 dias antes) */}
+        {avisoVencimento && assinatura && (
+          <div
+            style={{
+              marginBottom: '18px',
+              padding: '12px 16px',
+              borderRadius: '10px',
+              background: 'rgba(245,158,11,0.14)',
+              border: '1px solid #f59e0b',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              flexWrap: 'wrap',
+              color: '#92400e',
+              fontSize: '0.86rem',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <Clock size={18} style={{ flexShrink: 0 }} />
+              <span>
+                <strong>Sua assinatura ({assinatura.plano.NomeExibicao}) vence em {assinatura.diasRestantes <= 0 ? 'hoje' : `${assinatura.diasRestantes} dia(s)`}</strong>{' '}
+                ({new Date(assinatura.dataVencimento).toLocaleDateString('pt-BR')}). Renove para evitar bloqueio automático.
+              </span>
+            </div>
+            <button
+              onClick={() => navigate('/planos')}
+              style={{
+                padding: '7px 14px',
+                borderRadius: '8px',
+                border: 'none',
+                background: '#d97706',
+                color: '#ffffff',
+                fontWeight: 700,
+                fontSize: '0.8rem',
+                cursor: 'pointer',
+              }}
+            >
+              Renovar Agora
+            </button>
+          </div>
+        )}
 
         {/* Children / Outlet Render */}
         <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
