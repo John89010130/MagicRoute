@@ -84,6 +84,21 @@ export async function requireActiveSubscription(
       });
       return;
     }
+
+    // Se for sessão de Motorista e o plano da empresa não libera acesso ao App (ex.: Essencial / Bronze)
+    const isMotoristaSessao =
+      req.auth.tipoPessoaAtivo === 'Motorista' || String(req.auth.tipoPessoa || '').toUpperCase() === 'M';
+    if (isMotoristaSessao && !resumo.cortesiaVitalicia && !resumo.plano.PermiteAcessoApp) {
+      res.status(403).json({
+        sucesso: false,
+        codigo: 'LIMITE_PLANO',
+        recurso: 'acesso_app',
+        mensagem:
+          'O acesso ao aplicativo do motorista está disponível a partir do plano Prata. Solicite ao administrador da sua empresa o upgrade.',
+      });
+      return;
+    }
+
     next();
   } catch (err: any) {
     console.error('[SUBSCRIPTION MIDDLEWARE] Falha ao validar assinatura:', err?.message);

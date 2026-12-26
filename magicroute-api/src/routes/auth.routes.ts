@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { getPool, sql } from '../config/database';
 import { signAuthToken, verifyAndUpgradePassword } from '../middleware/auth';
-import { isUserSuperAdmin } from '../services/subscription.service';
+import { isUserSuperAdmin, verificarPermissaoRecurso } from '../services/subscription.service';
 
 const router = Router();
 
@@ -89,6 +89,19 @@ router.post('/login', async (req: Request, res: Response) => {
       String(usuario.TipoPessoa || tipoEsperado),
       usuario.IsSuperAdmin
     );
+
+    // Acesso ao App do Motorista liberado apenas a partir do plano Prata (PermiteAcessoApp = 1)
+    if (!isAdminLogin && !isSuperAdmin) {
+      const permApp = await verificarPermissaoRecurso(idEmpresa, 'acesso_app');
+      if (!permApp.permitido) {
+        return res.status(403).json({
+          sucesso: false,
+          codigo: 'LIMITE_PLANO',
+          recurso: 'acesso_app',
+          mensagem: permApp.mensagem,
+        });
+      }
+    }
     const token = signAuthToken({
       idEmpresa,
       codigo: Number(usuario.Codigo),

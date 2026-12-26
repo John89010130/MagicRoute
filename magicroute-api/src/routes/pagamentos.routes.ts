@@ -420,6 +420,8 @@ router.put('/master/planos/:codigoPlano', requireSuperAdmin, async (req: Request
       PermiteRoteirizacao,
       PermiteGpsAoVivo,
       PermiteImportacaoExcel,
+      PermiteAcessoApp,
+      PermiteIntegracaoApi,
       Destaque,
       Ativo,
     } = req.body;
@@ -444,6 +446,8 @@ router.put('/master/planos/:codigoPlano', requireSuperAdmin, async (req: Request
       .input('permRot', sql.Bit, PermiteRoteirizacao ? 1 : 0)
       .input('permGps', sql.Bit, PermiteGpsAoVivo ? 1 : 0)
       .input('permExc', sql.Bit, PermiteImportacaoExcel ? 1 : 0)
+      .input('permApp', sql.Bit, PermiteAcessoApp ? 1 : 0)
+      .input('permApi', sql.Bit, PermiteIntegracaoApi ? 1 : 0)
       .input('destaque', sql.Bit, Destaque ? 1 : 0)
       .input('ativo', sql.Bit, Ativo === false ? 0 : 1)
       .query(`
@@ -459,6 +463,8 @@ router.put('/master/planos/:codigoPlano', requireSuperAdmin, async (req: Request
             PermiteRoteirizacao = @permRot,
             PermiteGpsAoVivo = @permGps,
             PermiteImportacaoExcel = @permExc,
+            PermiteAcessoApp = @permApp,
+            PermiteIntegracaoApi = @permApi,
             Destaque = @destaque,
             Ativo = @ativo,
             AtualizadoEm = GETDATE()

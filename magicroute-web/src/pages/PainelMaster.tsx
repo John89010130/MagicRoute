@@ -559,8 +559,10 @@ export default function PainelMaster() {
                 <div>Veículos: <strong>{isLimitUnlimited(pl.MaxVeiculos) ? 'Ilimitado' : pl.MaxVeiculos}</strong></div>
                 <div>Rotas/mês: <strong>{isLimitUnlimited(pl.MaxRotasMes) ? 'Ilimitado' : pl.MaxRotasMes}</strong></div>
                 <div>Roteirização: <strong>{pl.PermiteRoteirizacao ? 'Sim' : 'Não'}</strong></div>
+                <div>App Motorista: <strong>{pl.PermiteAcessoApp ? 'Sim' : 'Não'}</strong></div>
                 <div>GPS ao Vivo: <strong>{pl.PermiteGpsAoVivo ? 'Sim' : 'Não'}</strong></div>
                 <div>Importação Excel: <strong>{pl.PermiteImportacaoExcel ? 'Sim' : 'Não'}</strong></div>
+                <div>Integração API: <strong>{pl.PermiteIntegracaoApi ? 'Sim' : 'Não'}</strong></div>
               </div>
               <button
                 onClick={() => abrirEdicaoPlano(pl)}
@@ -1015,6 +1017,14 @@ export default function PainelMaster() {
               <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
                 <input
                   type="checkbox"
+                  checked={editPlano.PermiteAcessoApp}
+                  onChange={(e) => setEditPlano({ ...editPlano, PermiteAcessoApp: e.target.checked })}
+                />
+                Libera Acesso ao App do Motorista
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
                   checked={editPlano.PermiteGpsAoVivo}
                   onChange={(e) => setEditPlano({ ...editPlano, PermiteGpsAoVivo: e.target.checked })}
                 />
@@ -1026,7 +1036,15 @@ export default function PainelMaster() {
                   checked={editPlano.PermiteImportacaoExcel}
                   onChange={(e) => setEditPlano({ ...editPlano, PermiteImportacaoExcel: e.target.checked })}
                 />
-                Libera Importação de Rotas via Excel / ERP
+                Libera Importação de Rotas via Excel
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={editPlano.PermiteIntegracaoApi}
+                  onChange={(e) => setEditPlano({ ...editPlano, PermiteIntegracaoApi: e.target.checked })}
+                />
+                Libera Integração via API
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
                 <input

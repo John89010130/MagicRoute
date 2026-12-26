@@ -42,7 +42,7 @@ normalizarRetornoInfinitePayNaUrl();
 
 function ProtectedLayout() {
   const { isAuthenticated, user } = useAuth();
-  const { bloqueada, assinatura } = useSubscription();
+  const { bloqueada, assinatura, podeUsar } = useSubscription();
   const location = useLocation();
 
   if (!isAuthenticated) {
@@ -105,6 +105,47 @@ function ProtectedLayout() {
     if (!rotaPermitidaQuandoBloqueado) {
       return <Navigate to="/planos" replace />;
     }
+  }
+
+  // Acesso ao App do Motorista liberado apenas a partir do plano Prata
+  if (isMotorista && assinatura && !podeUsar('acesso_app')) {
+    return (
+      <Layout>
+        <div
+          style={{
+            padding: '32px 20px',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            textAlign: 'center',
+            gap: '14px',
+            minHeight: '65vh',
+          }}
+        >
+          <div
+            style={{
+              width: '64px',
+              height: '64px',
+              borderRadius: '50%',
+              background: 'rgba(140,44,245,0.12)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <AlertTriangle size={32} color="#7c22e8" />
+          </div>
+          <h2 style={{ margin: 0, fontSize: '1.18rem', fontWeight: 800, color: '#111827' }}>
+            App do Motorista indisponível no plano atual
+          </h2>
+          <p style={{ margin: 0, fontSize: '0.9rem', color: '#4b5563', maxWidth: '340px', lineHeight: 1.5 }}>
+            O plano atual da empresa (<strong>{assinatura.plano.NomeExibicao}</strong>) não inclui o aplicativo do motorista.
+            O acesso ao App é liberado a partir do plano <strong>Prata</strong>.
+          </p>
+        </div>
+      </Layout>
+    );
   }
 
   return <Layout />;

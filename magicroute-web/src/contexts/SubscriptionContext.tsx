@@ -15,6 +15,8 @@ export interface PlanoAssinatura {
   PermiteRoteirizacao: boolean;
   PermiteGpsAoVivo: boolean;
   PermiteImportacaoExcel: boolean;
+  PermiteAcessoApp: boolean;
+  PermiteIntegracaoApi: boolean;
   Destaque: boolean;
   Ativo: boolean;
 }
@@ -49,7 +51,12 @@ export interface AssinaturaData {
   planos: PlanoAssinatura[];
 }
 
-export type RecursoPlano = 'roteirizacao' | 'gps_ao_vivo' | 'importacao_excel';
+export type RecursoPlano =
+  | 'roteirizacao'
+  | 'gps_ao_vivo'
+  | 'importacao_excel'
+  | 'acesso_app'
+  | 'integracao_api';
 
 export function isLimitUnlimited(limit: number | null | undefined): boolean {
   return limit === null || limit === undefined || Number(limit) < 0;
@@ -162,6 +169,8 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
       if (recurso === 'roteirizacao') return Boolean(assinatura.plano.PermiteRoteirizacao);
       if (recurso === 'gps_ao_vivo') return Boolean(assinatura.plano.PermiteGpsAoVivo);
       if (recurso === 'importacao_excel') return Boolean(assinatura.plano.PermiteImportacaoExcel);
+      if (recurso === 'acesso_app') return Boolean(assinatura.plano.PermiteAcessoApp);
+      if (recurso === 'integracao_api') return Boolean(assinatura.plano.PermiteIntegracaoApi);
       return true;
     },
     [assinatura, isSuperAdmin]

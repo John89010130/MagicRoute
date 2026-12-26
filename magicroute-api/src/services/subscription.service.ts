@@ -13,6 +13,8 @@ export interface PlanoAssinatura {
   PermiteRoteirizacao: boolean;
   PermiteGpsAoVivo: boolean;
   PermiteImportacaoExcel: boolean;
+  PermiteAcessoApp: boolean;
+  PermiteIntegracaoApi: boolean;
   Destaque: boolean;
   Ativo: boolean;
 }
@@ -44,7 +46,12 @@ export interface ResumoAssinatura {
   uso: UsoEmpresa;
 }
 
-export type RecursoPlano = 'roteirizacao' | 'gps_ao_vivo' | 'importacao_excel';
+export type RecursoPlano =
+  | 'roteirizacao'
+  | 'gps_ao_vivo'
+  | 'importacao_excel'
+  | 'acesso_app'
+  | 'integracao_api';
 export type TipoLimiteCadastro = 'motorista' | 'admin' | 'veiculo' | 'rota_mes';
 
 export function isLimitUnlimited(limit: number | null | undefined): boolean {
@@ -104,6 +111,8 @@ function mapPlanoRow(r: any): PlanoAssinatura {
     PermiteRoteirizacao: Boolean(r.PermiteRoteirizacao),
     PermiteGpsAoVivo: Boolean(r.PermiteGpsAoVivo),
     PermiteImportacaoExcel: Boolean(r.PermiteImportacaoExcel),
+    PermiteAcessoApp: Boolean(r.PermiteAcessoApp),
+    PermiteIntegracaoApi: Boolean(r.PermiteIntegracaoApi),
     Destaque: Boolean(r.Destaque),
     Ativo: r.Ativo === undefined ? true : Boolean(r.Ativo),
   };
@@ -133,7 +142,7 @@ export async function ensureSubscriptionSchema(): Promise<void> {
     console.warn('[SUBSCRIPTION SCHEMA] Aviso coluna Usuarios.IsSuperAdmin:', err?.message);
   }
 
-  // 2. Tabela PlanosAssinatura + Seed inicial
+  // 2. Tabela PlanosAssinatura + Seed inicial + Migração de colunas novas
   try {
     await pool.request().query(`
       IF OBJECT_ID('startapp_magicroute.dbo.PlanosAssinatura', 'U') IS NULL
@@ -151,6 +160,8 @@ export async function ensureSubscriptionSchema(): Promise<void> {
           PermiteRoteirizacao BIT NOT NULL DEFAULT 0,
           PermiteGpsAoVivo BIT NOT NULL DEFAULT 0,
           PermiteImportacaoExcel BIT NOT NULL DEFAULT 0,
+          PermiteAcessoApp BIT NOT NULL DEFAULT 0,
+          PermiteIntegracaoApi BIT NOT NULL DEFAULT 0,
           Destaque BIT NOT NULL DEFAULT 0,
           Ativo BIT NOT NULL DEFAULT 1,
           AtualizadoEm DATETIME NOT NULL DEFAULT GETDATE()
@@ -158,17 +169,62 @@ export async function ensureSubscriptionSchema(): Promise<void> {
       END
     `);
 
+    // Migração incremental caso a tabela já existisse sem PermiteAcessoApp / PermiteIntegracaoApi
+    await pool.request().query(`
+      IF NOT EXISTS (
+        SELECT 1 FROM startapp_magicroute.sys.columns
+        WHERE object_id = OBJECT_ID('startapp_magicroute.dbo.PlanosAssinatura')
+          AND name = 'PermiteAcessoApp'
+      )
+      BEGIN
+        ALTER TABLE startapp_magicroute.dbo.PlanosAssinatura
+        ADD PermiteAcessoApp BIT NOT NULL DEFAULT 0;
+
+        EXEC(N'
+          UPDATE startapp_magicroute.dbo.PlanosAssinatura
+          SET PermiteAcessoApp = CASE WHEN CodigoPlano IN (''prata'', ''ouro'', ''diamante'') THEN 1 ELSE 0 END;
+
+          UPDATE startapp_magicroute.dbo.PlanosAssinatura
+          SET MaxMotoristas = 8,
+              MaxVeiculos = 8,
+              MaxRotasMes = 200,
+              PermiteImportacaoExcel = 1,
+              Descricao = N''Roteirização + App do Motorista + GPS ao vivo + importação via Excel.''
+          WHERE CodigoPlano = ''prata'';
+        ');
+      END;
+
+      IF NOT EXISTS (
+        SELECT 1 FROM startapp_magicroute.sys.columns
+        WHERE object_id = OBJECT_ID('startapp_magicroute.dbo.PlanosAssinatura')
+          AND name = 'PermiteIntegracaoApi'
+      )
+      BEGIN
+        ALTER TABLE startapp_magicroute.dbo.PlanosAssinatura
+        ADD PermiteIntegracaoApi BIT NOT NULL DEFAULT 0;
+
+        EXEC(N'
+          UPDATE startapp_magicroute.dbo.PlanosAssinatura
+          SET PermiteIntegracaoApi = CASE WHEN CodigoPlano IN (''ouro'', ''diamante'') THEN 1 ELSE 0 END;
+
+          UPDATE startapp_magicroute.dbo.PlanosAssinatura
+          SET Descricao = N''Operação completa com rotas ilimitadas, App, Excel e integração via API.''
+          WHERE CodigoPlano = ''ouro'';
+        ');
+      END;
+    `);
+
     await pool.request().query(`
       IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.dbo.PlanosAssinatura)
       BEGIN
         INSERT INTO startapp_magicroute.dbo.PlanosAssinatura
-          (CodigoPlano, NomeExibicao, Descricao, Ordem, PrecoCentavos, MaxMotoristas, MaxAdmins, MaxVeiculos, MaxRotasMes, PermiteRoteirizacao, PermiteGpsAoVivo, PermiteImportacaoExcel, Destaque, Ativo)
+          (CodigoPlano, NomeExibicao, Descricao, Ordem, PrecoCentavos, MaxMotoristas, MaxAdmins, MaxVeiculos, MaxRotasMes, PermiteRoteirizacao, PermiteGpsAoVivo, PermiteImportacaoExcel, PermiteAcessoApp, PermiteIntegracaoApi, Destaque, Ativo)
         VALUES
-          ('basico',   N'Essencial', N'Ideal para pequenas operações iniciando o controle de entregas.',           1,  9990,  2,  1,  2,  30, 0, 0, 0, 0, 1),
-          ('bronze',   N'Bronze',    N'Para equipes em crescimento com roteirização inteligente automática.',      2, 19990,  5,  2,  5, 100, 1, 0, 0, 0, 1),
-          ('prata',    N'Prata',     N'Roteirização + rastreamento GPS ao vivo dos motoristas em tempo real.',     3, 34990, 15,  4, 15, 300, 1, 1, 0, 1, 1),
-          ('ouro',     N'Ouro',      N'Operação completa com rotas ilimitadas e importação de cargas via Excel.',  4, 59990, 40, 10, 40,  -1, 1, 1, 1, 0, 1),
-          ('diamante', N'Diamante',  N'Sem limites de usuários, veículos ou rotas para grandes frotas.',           5, 99990, -1, -1, -1,  -1, 1, 1, 1, 0, 1);
+          ('basico',   N'Essencial', N'Ideal para pequenas operações iniciando o controle de entregas na Web.',     1,  9990,  2,  1,  2,  30, 0, 0, 0, 0, 0, 0, 1),
+          ('bronze',   N'Bronze',    N'Para equipes em crescimento com roteirização inteligente automática.',        2, 19990,  5,  2,  5, 100, 1, 0, 0, 0, 0, 0, 1),
+          ('prata',    N'Prata',     N'Roteirização + App do Motorista + GPS ao vivo + importação via Excel.',       3, 34990,  8,  4,  8, 200, 1, 1, 1, 1, 0, 1, 1),
+          ('ouro',     N'Ouro',      N'Operação completa com rotas ilimitadas, App, Excel e integração via API.',    4, 59990, 40, 10, 40,  -1, 1, 1, 1, 1, 1, 0, 1),
+          ('diamante', N'Diamante',  N'Sem limites de usuários, veículos ou rotas para grandes frotas.',             5, 99990, -1, -1, -1,  -1, 1, 1, 1, 1, 1, 0, 1);
       END
     `);
   } catch (err: any) {
@@ -420,7 +476,10 @@ export async function obterResumoAssinaturaEmpresa(idEmpresa: number): Promise<R
           CASE WHEN ea.DataVencimento < GETDATE() THEN 1 ELSE 0 END AS ExpirouAgora,
           p.NomeExibicao, p.Descricao, p.Ordem, p.PrecoCentavos,
           p.MaxMotoristas, p.MaxAdmins, p.MaxVeiculos, p.MaxRotasMes,
-          p.PermiteRoteirizacao, p.PermiteGpsAoVivo, p.PermiteImportacaoExcel, p.Destaque, p.Ativo
+          p.PermiteRoteirizacao, p.PermiteGpsAoVivo, p.PermiteImportacaoExcel,
+          ISNULL(p.PermiteAcessoApp, 0) AS PermiteAcessoApp,
+          ISNULL(p.PermiteIntegracaoApi, 0) AS PermiteIntegracaoApi,
+          p.Destaque, p.Ativo
         FROM startapp_magicroute..EmpresasAssinaturas ea
         LEFT JOIN startapp_magicroute..PlanosAssinatura p ON p.CodigoPlano = ea.CodigoPlano
         WHERE ea.IDEmpresa = @idEmpresa
@@ -475,6 +534,8 @@ export async function obterResumoAssinaturaEmpresa(idEmpresa: number): Promise<R
         PermiteRoteirizacao: false,
         PermiteGpsAoVivo: false,
         PermiteImportacaoExcel: false,
+        PermiteAcessoApp: false,
+        PermiteIntegracaoApi: false,
         Destaque: false,
         Ativo: true,
       };
@@ -527,7 +588,21 @@ export async function verificarPermissaoRecurso(
     return {
       permitido: false,
       planoAtual: resumo.plano.NomeExibicao,
-      mensagem: `A importação de rotas via planilha Excel não está disponível no plano ${resumo.plano.NomeExibicao}. Faça upgrade para o plano Ouro ou Diamante.`,
+      mensagem: `A importação de rotas via planilha Excel não está disponível no plano ${resumo.plano.NomeExibicao}. Faça upgrade para o plano Prata ou superior.`,
+    };
+  }
+  if (recurso === 'acesso_app' && !resumo.plano.PermiteAcessoApp) {
+    return {
+      permitido: false,
+      planoAtual: resumo.plano.NomeExibicao,
+      mensagem: `O acesso ao aplicativo do motorista está disponível a partir do plano Prata. Peça ao administrador da sua empresa para fazer upgrade em Planos e Assinatura.`,
+    };
+  }
+  if (recurso === 'integracao_api' && !resumo.plano.PermiteIntegracaoApi) {
+    return {
+      permitido: false,
+      planoAtual: resumo.plano.NomeExibicao,
+      mensagem: `A integração via API está disponível a partir do plano Ouro. Faça upgrade em Planos e Assinatura.`,
     };
   }
 

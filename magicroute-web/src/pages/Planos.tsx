@@ -552,13 +552,21 @@ export default function Planos() {
                     {plano.PermiteRoteirizacao ? <Check size={15} color="#10b981" /> : <XIcon size={15} color="#ef4444" />}
                     <span>Roteirização inteligente Google</span>
                   </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: plano.PermiteAcessoApp ? 1 : 0.55 }}>
+                    {plano.PermiteAcessoApp ? <Check size={15} color="#10b981" /> : <XIcon size={15} color="#ef4444" />}
+                    <span>Acesso ao App do Motorista</span>
+                  </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: plano.PermiteGpsAoVivo ? 1 : 0.55 }}>
                     {plano.PermiteGpsAoVivo ? <Check size={15} color="#10b981" /> : <XIcon size={15} color="#ef4444" />}
                     <span>Rastreamento GPS ao vivo</span>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: plano.PermiteImportacaoExcel ? 1 : 0.55 }}>
                     {plano.PermiteImportacaoExcel ? <Check size={15} color="#10b981" /> : <XIcon size={15} color="#ef4444" />}
-                    <span>Importação de cargas via Excel/ERP</span>
+                    <span>Importação de cargas via Excel</span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: plano.PermiteIntegracaoApi ? 1 : 0.55 }}>
+                    {plano.PermiteIntegracaoApi ? <Check size={15} color="#10b981" /> : <XIcon size={15} color="#ef4444" />}
+                    <span>Integração via API</span>
                   </div>
                 </div>
 
