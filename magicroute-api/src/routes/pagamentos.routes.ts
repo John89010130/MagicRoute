@@ -135,19 +135,11 @@ router.post('/checkout', requireAdmin, async (req: Request, res: Response) => {
       });
     }
 
-    // Teste controlado de renovação PIX R$ 1,00 exclusivamente para o usuário Código 1 ao clicar em Renovar
-    const ehTesteRenovacaoUsuario1 =
-      Number(req.auth?.codigo) === 1 &&
-      codigoPlano === String(resumoAtual.codigoPlano || '').toLowerCase();
-
     const checkout = await criarCheckoutMensalInfinitePay({
       idEmpresa,
       codigoPlano,
       usuarioCodigo: Number(req.auth?.codigo || 0),
       usuarioNome: String(req.auth?.nomeUsuario || 'Administrador'),
-      ...(ehTesteRenovacaoUsuario1
-        ? { valorCentavosOverride: 100, descricaoSufixo: ' [Teste PIX R$ 1,00]' }
-        : {}),
     });
 
     res.json({

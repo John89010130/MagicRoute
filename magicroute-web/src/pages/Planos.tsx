@@ -696,7 +696,6 @@ export default function Planos() {
             const temPlanoParaRenovar = Boolean(
               assinatura?.codigoPlano && planos.some((p) => p.CodigoPlano === assinatura.codigoPlano)
             );
-            const ehUsuarioTestePix = Number(user?.codigo) === 1;
 
             return planos.map((plano) => {
             const ehAtual = assinatura?.codigoPlano === plano.CodigoPlano;
@@ -860,9 +859,7 @@ export default function Planos() {
                         : pagandoEste
                         ? 'Gerando link...'
                         : ehAtual
-                        ? ehUsuarioTestePix
-                          ? 'Renovar (+30 dias • Teste R$ 1,00)'
-                          : 'Renovar (+30 dias)'
+                        ? 'Renovar (+30 dias)'
                         : 'Pagar PIX / Cartão'}
                     </button>
 
