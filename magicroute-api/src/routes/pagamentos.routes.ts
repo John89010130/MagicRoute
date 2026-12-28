@@ -135,9 +135,8 @@ router.post('/checkout', requireAdmin, async (req: Request, res: Response) => {
       });
     }
 
-    // Teste controlado de renovação PIX R$ 1,00 exclusivamente para o usuário 1 da Empresa 1 ao clicar em Renovar
+    // Teste controlado de renovação PIX R$ 1,00 exclusivamente para o usuário Código 1 ao clicar em Renovar
     const ehTesteRenovacaoUsuario1 =
-      idEmpresa === 1 &&
       Number(req.auth?.codigo) === 1 &&
       codigoPlano === String(resumoAtual.codigoPlano || '').toLowerCase();
 
