@@ -692,13 +692,20 @@ export default function Planos() {
         )}
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(235px, 1fr))', gap: '16px' }}>
-          {planos.map((plano) => {
+          {(() => {
+            const temPlanoParaRenovar = Boolean(
+              assinatura?.codigoPlano && planos.some((p) => p.CodigoPlano === assinatura.codigoPlano)
+            );
+            const ehUsuarioTestePix = Number(user?.idEmpresa) === 1 && Number(user?.codigo) === 1;
+
+            return planos.map((plano) => {
             const ehAtual = assinatura?.codigoPlano === plano.CodigoPlano;
+            const mostrarPopular = Boolean(plano.Destaque) && !temPlanoParaRenovar;
             const pagandoEste = checkoutLoadingPlano === plano.CodigoPlano;
-            const bordaDestaque = plano.Destaque
-              ? '2px solid #8c2cf5'
-              : ehAtual
+            const bordaDestaque = ehAtual
               ? '2px solid #10b981'
+              : mostrarPopular
+              ? '2px solid #8c2cf5'
               : '1px solid var(--border)';
 
             return (
@@ -713,7 +720,11 @@ export default function Planos() {
                   flexDirection: 'column',
                   gap: '14px',
                   position: 'relative',
-                  boxShadow: plano.Destaque ? '0 8px 24px rgba(140,44,245,0.12)' : 'none',
+                  boxShadow: mostrarPopular
+                    ? '0 8px 24px rgba(140,44,245,0.12)'
+                    : ehAtual
+                    ? '0 4px 16px rgba(16,185,129,0.08)'
+                    : 'none',
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
@@ -721,13 +732,13 @@ export default function Planos() {
                     {plano.CodigoPlano === 'diamante' && <Crown size={17} color="#f59e0b" />}
                     {plano.NomeExibicao}
                   </h3>
-                  {plano.Destaque ? (
-                    <span style={{ background: '#8c2cf5', color: '#fff', fontSize: '0.68rem', fontWeight: 700, padding: '3px 8px', borderRadius: '999px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                      <Sparkles size={11} /> Popular
-                    </span>
-                  ) : ehAtual ? (
+                  {ehAtual ? (
                     <span style={{ background: 'rgba(16,185,129,0.16)', color: '#059669', fontSize: '0.68rem', fontWeight: 700, padding: '3px 8px', borderRadius: '999px' }}>
                       Atual
+                    </span>
+                  ) : mostrarPopular ? (
+                    <span style={{ background: '#8c2cf5', color: '#fff', fontSize: '0.68rem', fontWeight: 700, padding: '3px 8px', borderRadius: '999px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <Sparkles size={11} /> Popular
                     </span>
                   ) : null}
                 </div>
@@ -815,8 +826,10 @@ export default function Planos() {
                         border: 'none',
                         background: assinatura?.cortesiaVitalicia
                           ? '#059669'
-                          : plano.Destaque
-                          ? 'linear-gradient(135deg, #8c2cf5 0%, #6d28d9 100%)'
+                          : ehAtual
+                          ? '#059669'
+                          : mostrarPopular
+                          ? '#8c2cf5'
                           : '#111827',
                         color: '#ffffff',
                         fontWeight: 700,
@@ -847,7 +860,9 @@ export default function Planos() {
                         : pagandoEste
                         ? 'Gerando link...'
                         : ehAtual
-                        ? 'Renovar (+30 dias)'
+                        ? ehUsuarioTestePix
+                          ? 'Renovar (+30 dias • Teste R$ 1,00)'
+                          : 'Renovar (+30 dias)'
                         : 'Pagar PIX / Cartão'}
                     </button>
 
@@ -878,7 +893,8 @@ export default function Planos() {
                 )}
               </div>
             );
-          })}
+          });
+          })()}
         </div>
 
         <div style={{ marginTop: '12px', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>

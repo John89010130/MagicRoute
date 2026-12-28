@@ -57,6 +57,8 @@ export interface CriarCheckoutParams {
   codigoPlano: string;
   usuarioCodigo: number;
   usuarioNome: string;
+  valorCentavosOverride?: number;
+  descricaoSufixo?: string;
 }
 
 /**
@@ -75,7 +77,12 @@ export async function criarCheckoutMensalInfinitePay(params: CriarCheckoutParams
   if (!plano || !plano.Ativo) {
     throw new Error('Plano selecionado não encontrado ou inativo.');
   }
-  if (!plano.PrecoCentavos || plano.PrecoCentavos < 100) {
+  const valorCobradoCentavos =
+    params.valorCentavosOverride && params.valorCentavosOverride >= 100
+      ? Math.round(params.valorCentavosOverride)
+      : plano.PrecoCentavos;
+
+  if (!valorCobradoCentavos || valorCobradoCentavos < 100) {
     throw new Error('O plano selecionado possui valor inválido para cobrança (mínimo R$ 1,00).');
   }
 
@@ -94,7 +101,7 @@ export async function criarCheckoutMensalInfinitePay(params: CriarCheckoutParams
     .input('orderNsu', sql.VarChar(80), orderNsu)
     .input('idEmpresa', sql.Int, params.idEmpresa)
     .input('codigoPlano', sql.VarChar(30), plano.CodigoPlano)
-    .input('valorCentavos', sql.Int, plano.PrecoCentavos)
+    .input('valorCentavos', sql.Int, valorCobradoCentavos)
     .input('criadoPorCodigo', sql.Int, params.usuarioCodigo)
     .input('criadoPorNome', sql.NVarChar(120), params.usuarioNome)
     .query(`
@@ -109,6 +116,7 @@ export async function criarCheckoutMensalInfinitePay(params: CriarCheckoutParams
   const redirectUrl = `${cfg.appPublicUrl}/?pagamento_retorno=1&order_nsu=${encodeURIComponent(orderNsu)}`;
   const webhookUrl = `${cfg.apiPublicUrl}/api/pagamentos/webhook/infinitepay?token=${encodeURIComponent(getWebhookSecret())}`;
 
+  const sufixoDesc = params.descricaoSufixo ? String(params.descricaoSufixo) : '';
   const payload: Record<string, any> = {
     handle: cfg.handle,
     order_nsu: orderNsu,
@@ -121,8 +129,8 @@ export async function criarCheckoutMensalInfinitePay(params: CriarCheckoutParams
     items: [
       {
         quantity: 1,
-        price: plano.PrecoCentavos,
-        description: `MagicRoute Plano ${plano.NomeExibicao} (30 dias) - ${nomeEmpresa}`.slice(0, 120),
+        price: valorCobradoCentavos,
+        description: `MagicRoute Plano ${plano.NomeExibicao} (30 dias)${sufixoDesc} - ${nomeEmpresa}`.slice(0, 120),
       },
     ],
   };
@@ -209,7 +217,7 @@ export async function criarCheckoutMensalInfinitePay(params: CriarCheckoutParams
     orderNsu,
     checkoutUrl,
     slug,
-    valorCentavos: plano.PrecoCentavos,
+    valorCentavos: valorCobradoCentavos,
     plano: {
       codigoPlano: plano.CodigoPlano,
       nomeExibicao: plano.NomeExibicao,
