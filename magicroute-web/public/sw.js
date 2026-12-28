@@ -1,4 +1,4 @@
-const CACHE_NAME = 'magicroute-v1.3.11';
+const CACHE_NAME = 'magicroute-v1.4.0';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',

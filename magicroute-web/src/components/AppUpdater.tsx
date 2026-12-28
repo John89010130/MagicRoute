@@ -2,8 +2,8 @@ import { useState, useEffect } from 'react';
 import { Download, Sparkles, X, RefreshCw, CheckCircle2, ShieldCheck } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 
-export const CURRENT_APP_VERSION = '1.0.10';
-export const CURRENT_VERSION_CODE = 11;
+export const CURRENT_APP_VERSION = '1.1.0';
+export const CURRENT_VERSION_CODE = 12;
 const IS_PLAY_STORE_BUILD = import.meta.env.VITE_PLAY_STORE === 'true';
 
 interface UpdateInfo {

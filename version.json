@@ -1,8 +1,8 @@
 {
-  "version": "1.0.10",
-  "versionCode": 11,
-  "releaseDate": "2026-12-23",
-  "title": "MagicRoute v1.0.10 — Liberação de Rotas e Conformidade Google Play",
-  "notes": "• Novo controle para o Administrador liberar ou desabilitar rotas para o início do motorista.\n• Política de Privacidade integrada ao app e otimização de permissões para a Google Play Store.\n• Rastreamento GPS contínuo via Foreground Service de localização.",
+  "version": "1.1.0",
+  "versionCode": 12,
+  "releaseDate": "2026-12-28",
+  "title": "MagicRoute v1.1.0 — Controle de Jornada, Almoço e GPS Contínuo",
+  "notes": "• Novo Controle de Jornada do Motorista (horários de início, almoço e fim de expediente validados pelo servidor).\n• Sugestão de almoço integrada às pausas e opções de descanso pós-expediente (Dormir Próximo, Ir para Base e Ir para Casa com navegação).\n• GPS contínuo durante toda a jornada (inclusive nas pausas) até a finalização da rota na base.\n• Assinaturas mensais, renovação online (PIX/Cartão), Multi-CNPJ e melhorias visuais.",
   "apkUrl": "https://github.com/John89010130/MagicRoute/raw/main/app-debug.apk"
 }
