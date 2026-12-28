@@ -537,6 +537,7 @@ export interface CalcularCronogramaParams {
   dataInicialISO: string;
   gradeJornada: GradeJornadaSemanal;
   permiteEntregarPosExpediente: boolean;
+  permiteIniciarAntes?: boolean;
   tempoAtendimentoPadraoMin?: number;
   almocoOverrides?: AlmocoOverridesMap | Record<number, AlmocoOverrideItem>;
   horaSaidaManualMin?: number | null;
@@ -600,6 +601,7 @@ export function calcularCronogramaComJornada(
     destinoFinal,
     gradeJornada,
     permiteEntregarPosExpediente,
+    permiteIniciarAntes = false,
     horaSaidaManualMin = null,
   } = params;
 
@@ -630,10 +632,15 @@ export function calcularCronogramaComJornada(
     avancouDiaInicialInativo = true;
   }
 
+  const inicioJornadaDia0Min = parseHHMM(diaConfig?.inicio) ?? 480;
   const inicioDia0Min =
     !avancouDiaInicialInativo && horaSaidaManualMin !== null && !isNaN(horaSaidaManualMin)
-      ? Math.max(0, Math.min(1439, Math.round(horaSaidaManualMin)))
-      : parseHHMM(diaConfig?.inicio) ?? 480;
+      ? (() => {
+          const manualClamp = Math.max(0, Math.min(1439, Math.round(horaSaidaManualMin)));
+          // Se não permite iniciar antes do expediente, a saída nunca começa antes do início da jornada
+          return permiteIniciarAntes ? manualClamp : Math.max(manualClamp, inicioJornadaDia0Min);
+        })()
+      : inicioJornadaDia0Min;
 
   const horaSaidaInicial = formatHHMM(inicioDia0Min);
 
@@ -876,6 +883,10 @@ export function calcularCronogramaComJornada(
         dayEventos.push(eventoAlmocoAntes);
       }
 
+      const diasExtrasChegada = Math.floor(chegadaMin / 1440);
+      const dataChegadaISO =
+        diasExtrasChegada > 0 ? adicionarDiasDataISO(dataDiaISO, diasExtrasChegada) : dataDiaISO;
+
       const itemCronograma: EntregaCronogramaItem = {
         ordem,
         numeroPedido: ent.numeroPedido,
@@ -883,8 +894,8 @@ export function calcularCronogramaComJornada(
         sequenciaOriginal: ent.sequenciaOriginal ?? null,
         nomeCliente: ent.nomeCliente,
         diaIndex: diaIdx,
-        dataPrevista: dataDiaISO,
-        dataPrevistaBR: formatDataISOParaBR(dataDiaISO),
+        dataPrevista: dataChegadaISO,
+        dataPrevistaBR: formatDataISOParaBR(dataChegadaISO),
         horaSaidaTrecho: formatHHMM(horaSaidaTrechoMin),
         horaChegada: formatHHMM(chegadaMin),
         horaFim: formatHHMM(fimMin),
@@ -898,8 +909,8 @@ export function calcularCronogramaComJornada(
       dayEventos.push({
         tipo: 'ENTREGA',
         diaIndex: diaIdx,
-        dataPrevista: dataDiaISO,
-        dataPrevistaBR: formatDataISOParaBR(dataDiaISO),
+        dataPrevista: dataChegadaISO,
+        dataPrevistaBR: formatDataISOParaBR(dataChegadaISO),
         ordem,
         entrega: itemCronograma,
       });
@@ -974,15 +985,18 @@ export function calcularCronogramaComJornada(
     cursorEntrega = sim.nextIdx;
 
     if (sim.estourouExpediente && cursorEntrega < entregas.length) {
-      const prox = encontrarProximoDiaTrabalhado(gradeJornada, dataAtualISO, false);
+      const diasExtrasRelogio = Math.floor(relogioMin / 1440);
+      const dataBaseFimDia =
+        diasExtrasRelogio > 0 ? adicionarDiasDataISO(dataAtualISO, diasExtrasRelogio) : dataAtualISO;
+      const prox = encontrarProximoDiaTrabalhado(gradeJornada, dataBaseFimDia, false);
       const proxInicioMin = parseHHMM(prox.config.inicio) ?? 480;
       const retomadaMin = proxInicioMin + DESLOCAMENTO_PROXIMO_DIA_MIN;
 
       eventosLinhaDoTempo.push({
         tipo: 'FIM_EXPEDIENTE',
         diaIndex,
-        dataFim: dataAtualISO,
-        dataFimBR: formatDataISOParaBR(dataAtualISO),
+        dataFim: dataBaseFimDia,
+        dataFimBR: formatDataISOParaBR(dataBaseFimDia),
         horaFimExpediente: formatHHMM(sim.fimExpedienteMin),
         proximaData: prox.dataISO,
         proximaDataBR: prox.dataBR,
@@ -999,7 +1013,11 @@ export function calcularCronogramaComJornada(
   }
 
   const horaFimPrevista = formatHHMM(relogioMin);
-  const horaRetornoBasePrevista = formatHHMM(relogioMin + tempoRetornoBaseMin);
+  const retornoTotalMin = relogioMin + tempoRetornoBaseMin;
+  const diasExtrasFinal = Math.floor(retornoTotalMin / 1440);
+  const dataFimFinalISO =
+    diasExtrasFinal > 0 ? adicionarDiasDataISO(dataAtualISO, diasExtrasFinal) : dataAtualISO;
+  const horaRetornoBasePrevista = formatHHMM(retornoTotalMin);
 
   return {
     itens,
@@ -1012,7 +1030,7 @@ export function calcularCronogramaComJornada(
     horaFimPrevista,
     horaRetornoBasePrevista,
     dataInicial: itens[0]?.dataPrevista || dataBaseISO,
-    dataFimPrevista: dataAtualISO,
+    dataFimPrevista: dataFimFinalISO,
     totalDias: diaIndex + 1,
   };
 }

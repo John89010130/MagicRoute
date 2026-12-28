@@ -346,6 +346,7 @@ export async function carregarContextoJornadaLote(
     dataInicialISO: dataLoteISO,
     gradeJornada: grade,
     permiteEntregarPosExpediente: loteFlags.permiteEntregarPosExpediente,
+    permiteIniciarAntes: loteFlags.permiteIniciarAntes,
     tempoAtendimentoPadraoMin: tempoAtendimentoMin,
     almocoOverrides,
     horaSaidaManualMin,

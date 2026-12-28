@@ -3700,100 +3700,99 @@ export default function Entregas() {
           </div>
         </div>
 
-        {/* Card Compacto: Regras de Jornada da Carga (Admin) */}
+        {/* Barra Clean (1 linha): Regras de Jornada da Carga (Admin) */}
         <div style={{
           background: '#ffffff',
-          border: '1.5px solid #e9ecef',
-          borderRadius: '14px',
-          padding: '14px 18px',
+          border: '1px solid #eaeaea',
+          borderRadius: '10px',
+          padding: '8px 14px',
           display: 'flex',
-          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
           gap: '12px',
-          boxShadow: '0 2px 8px rgba(140, 44, 245, 0.04)',
         }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.88rem', fontWeight: 800, color: '#1e293b' }}>
-                <Clock size={16} color="#8c2cf5" />
-                Regras de Jornada da Carga
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '0.78rem', color: '#64748b' }}>
+            <Clock size={14} color="#8c2cf5" />
+            <span style={{ fontWeight: 700, color: '#334155' }}>Jornada</span>
+            {jornadaMotorista?.hoje && (
+              <span>
+                {jornadaMotorista.hoje.ativo ? `${jornadaMotorista.hoje.inicio}–${jornadaMotorista.hoje.fim}` : 'Folga hoje'}
+                {jornadaMotorista.hoje.almocoInicio && jornadaMotorista.hoje.almocoFim
+                  ? ` · Almoço ${jornadaMotorista.hoje.almocoInicio}–${jornadaMotorista.hoje.almocoFim}`
+                  : ''}
+                {jornadaMotorista.personalizada ? ' (Personalizada)' : ''}
               </span>
-              {jornadaMotorista?.hoje && (
-                <span style={{ fontSize: '0.75rem', fontWeight: 600, color: '#64748b', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '999px', padding: '2px 10px' }}>
-                  Expediente: {jornadaMotorista.hoje.ativo ? `${jornadaMotorista.hoje.inicio}–${jornadaMotorista.hoje.fim}` : 'Folga hoje'}
-                  {jornadaMotorista.hoje.almocoInicio && jornadaMotorista.hoje.almocoFim
-                    ? ` • Almoço: ${jornadaMotorista.hoje.almocoInicio}–${jornadaMotorista.hoje.almocoFim} (${jornadaMotorista.hoje.duracaoAlmocoMin} min)`
-                    : ''}
-                  {jornadaMotorista.personalizada ? ' (Personalizada)' : ' (Padrão)'}
-                </span>
-              )}
-              {cronogramaJornada && (
-                <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#7e22ce', background: '#f3e8ff', borderRadius: '999px', padding: '2px 10px' }}>
-                  {cronogramaJornada.distanciaTotalKm.toFixed(1)} km totais
-                  {cronogramaJornada.totalDias > 1 ? ` • ${cronogramaJornada.totalDias} dias` : ''}
-                </span>
-              )}
-            </div>
+            )}
             {salvandoJornadaLote && (
-              <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#8c2cf5', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                <Loader2 size={13} className="spinner" /> Salvando...
+              <span style={{ color: '#8c2cf5', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                <Loader2 size={12} className="spinner" /> Salvando
               </span>
             )}
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '10px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
             {[
               {
                 key: 'PermiteIniciarAntes' as const,
-                label: 'Permite iniciar entrega antes?',
+                label: 'Iniciar antes',
                 value: permiteIniciarAntes,
-                desc: 'Libera início antes do expediente do motorista',
+                desc: 'Libera início de entregas antes do horário de expediente do motorista',
               },
               {
                 key: 'PermiteFinalizarAlmocoAntes' as const,
-                label: 'Permite finalizar almoço antes?',
+                label: 'Encerrar almoço antes',
                 value: permiteFinalizarAlmocoAntes,
-                desc: 'Permite retomar antes de completar o tempo de almoço',
+                desc: 'Permite retomar da pausa de almoço antes de completar o tempo configurado',
               },
               {
                 key: 'PermiteEntregarPosExpediente' as const,
-                label: 'Permite entregar fora de expediente?',
+                label: 'Pós-expediente',
                 value: permiteEntregarPosExpediente,
-                desc: 'Continua entregas no mesmo dia após o fim do expediente',
+                desc: 'Permite iniciar entregas após o fim do expediente no mesmo dia',
               },
             ].map((item) => (
               <button
                 key={item.key}
                 type="button"
+                title={item.desc}
                 disabled={salvandoJornadaLote}
                 onClick={() => handleToggleJornadaFlag(item.key, !item.value)}
                 style={{
-                  display: 'flex',
+                  display: 'inline-flex',
                   alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '10px',
-                  textAlign: 'left',
-                  padding: '10px 12px',
-                  borderRadius: '10px',
-                  border: item.value ? '1.5px solid #8c2cf5' : '1.5px solid #e2e8f0',
-                  background: item.value ? '#faf5ff' : '#f8fafc',
+                  gap: '7px',
+                  background: 'transparent',
+                  border: 'none',
+                  padding: '2px 0',
                   cursor: salvandoJornadaLote ? 'wait' : 'pointer',
-                  transition: 'all 0.15s ease',
+                  fontSize: '0.78rem',
+                  fontWeight: 600,
+                  color: item.value ? '#6d28d9' : '#475569',
                 }}
               >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#1e293b' }}>{item.label}</div>
-                  <div style={{ fontSize: '0.7rem', color: '#64748b', marginTop: '2px' }}>{item.desc}</div>
-                </div>
+                <span>{item.label}</span>
                 <span style={{
-                  padding: '3px 10px',
+                  width: '30px',
+                  height: '17px',
                   borderRadius: '999px',
-                  fontSize: '0.72rem',
-                  fontWeight: 800,
+                  background: item.value ? '#8c2cf5' : '#cbd5e1',
+                  position: 'relative',
+                  display: 'inline-block',
+                  transition: 'background 0.15s ease',
                   flexShrink: 0,
-                  background: item.value ? '#8c2cf5' : '#e2e8f0',
-                  color: item.value ? '#ffffff' : '#475569',
                 }}>
-                  {item.value ? 'Sim' : 'Não'}
+                  <span style={{
+                    width: '13px',
+                    height: '13px',
+                    borderRadius: '50%',
+                    background: '#ffffff',
+                    position: 'absolute',
+                    top: '2px',
+                    left: item.value ? '15px' : '2px',
+                    transition: 'left 0.15s ease',
+                    boxShadow: '0 1px 2px rgba(0,0,0,0.18)',
+                  }} />
                 </span>
               </button>
             ))}
@@ -4154,12 +4153,7 @@ export default function Entregas() {
                             <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 600 }}>{ent.NumeroPedido || 'N/A'}</td>
                             <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.NrNotaFiscal || 'N/A'}</td>
                             <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#8c2cf5' }}>
-                              <div>{ent.NomeCliente || 'N/A'}</div>
-                              {almocoEmbutido && (
-                                <span style={{ display: 'inline-block', marginTop: '3px', fontSize: '0.7rem', fontWeight: 700, background: '#fef3c7', color: '#92400e', padding: '1px 7px', borderRadius: '999px' }}>
-                                  Saída: {cronItem.horaSaidaTrecho} • Almoço no percurso ({almocoEmbutido.subNumero})
-                                </span>
-                              )}
+                              {ent.NomeCliente || 'N/A'}
                             </td>
                             <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.EnderecoEntrega || 'N/A'}</td>
                             <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.Bairro || 'N/A'}</td>
@@ -4182,7 +4176,7 @@ export default function Entregas() {
                               })()}
                             </td>
                             <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#6c757d', fontWeight: 600 }}>{tempoViagemExibido}</td>
-                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 600, color: checkIsLate(ent, cronItem?.horaChegada) ? '#e63946' : '#2a9d8f' }}>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 600, color: checkIsLate(ent, cronItem?.horaChegada) ? '#e63946' : '#2a9d8f', whiteSpace: 'nowrap' }}>
                               <div>
                                 {horaChegadaExibida}
                                 {checkIsLate(ent, cronItem?.horaChegada) && (
@@ -4190,8 +4184,8 @@ export default function Entregas() {
                                 )}
                               </div>
                               {cronItem?.horaFim && (
-                                <div style={{ fontSize: '0.7rem', color: '#64748b', fontWeight: 500 }}>
-                                  Término: {cronItem.horaFim}
+                                <div style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 500 }}>
+                                  → {cronItem.horaFim}
                                 </div>
                               )}
                             </td>
@@ -4219,7 +4213,7 @@ export default function Entregas() {
                           </tr>
                         );
 
-                        // Sub-bloco amarelo embutido quando o almoço cai no meio da entrega N ({N}.1 Pausa Almoço + Continuação)
+                        // Sub-bloco amarelo clean (1 linha) quando o almoço cai no percurso da entrega N ({N}.1 Pausa Almoço)
                         if (almocoEmbutido) {
                           rows.push(
                             <tr
@@ -4231,54 +4225,69 @@ export default function Entregas() {
                                 setDraggedAlmocoDia(almocoEmbutido.diaIndex);
                               }}
                               onDragEnd={() => setDraggedAlmocoDia(null)}
-                              style={{ background: '#fef9c3', borderBottom: '1px solid #fde047', cursor: 'grab' }}
+                              style={{ background: '#fffdf2', borderBottom: '1px solid #f3e8c0', cursor: 'grab' }}
+                              title="Arraste ou use as setas para mover o almoço (altera apenas os horários, sem mudar trajeto/km)"
                             >
-                              <td colSpan={13} style={{ padding: '10px 14px' }}>
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#854d0e', fontWeight: 800, fontSize: '0.84rem' }}>
-                                      <span style={{ background: '#f59e0b', color: '#ffffff', padding: '2px 8px', borderRadius: '999px', fontSize: '0.72rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                        <Utensils size={11} /> {almocoEmbutido.subNumero}
-                                      </span>
-                                      <span>Pausa Almoço ({almocoEmbutido.inicio} – {almocoEmbutido.fim}) • {almocoEmbutido.duracaoMin} min</span>
-                                      <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#a16207' }}>
-                                        (no meio da entrega #{idx + 1} — não altera km nem trajeto)
-                                      </span>
-                                    </div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                                      <button
-                                        type="button"
-                                        disabled={salvandoJornadaLote}
-                                        onClick={() =>
-                                          handleMoverAlmoco(almocoEmbutido.diaIndex, {
-                                            modo: 'antes',
-                                            numeroPedido: String(ent.NumeroPedido || ''),
-                                            sequencia: idx + 1,
-                                          })
-                                        }
-                                        style={{ background: '#ffffff', border: '1px solid #f59e0b', color: '#92400e', padding: '4px 9px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                      >
-                                        <ArrowUp size={12} /> Antes da #{idx + 1}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={salvandoJornadaLote}
-                                        onClick={() =>
-                                          handleMoverAlmoco(almocoEmbutido.diaIndex, {
-                                            modo: 'depois',
-                                            numeroPedido: String(ent.NumeroPedido || ''),
-                                            sequencia: idx + 1,
-                                          })
-                                        }
-                                        style={{ background: '#ffffff', border: '1px solid #f59e0b', color: '#92400e', padding: '4px 9px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                      >
-                                        <ArrowDown size={12} /> Depois da #{idx + 1}
-                                      </button>
-                                    </div>
-                                  </div>
-                                  <div style={{ fontSize: '0.76rem', color: '#713f12', paddingLeft: '4px', fontWeight: 600 }}>
-                                    ↳ <strong>{idx + 1} — Continuação ({ent.NomeCliente || 'Entrega'})</strong>: chegada prevista às <strong>{cronItem.horaChegada}</strong> • término às <strong>{cronItem.horaFim}</strong>
-                                  </div>
+                              <td style={{ padding: '7px 8px', borderLeft: '3px solid #f59e0b' }}>
+                                <span style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  marginLeft: isAdm ? '18px' : '0px',
+                                  background: '#fef3c7',
+                                  color: '#92400e',
+                                  border: '1px solid #fcd34d',
+                                  borderRadius: '999px',
+                                  padding: '1px 7px',
+                                  fontSize: '0.72rem',
+                                  fontWeight: 700,
+                                }}>
+                                  {almocoEmbutido.subNumero}
+                                </span>
+                              </td>
+                              <td colSpan={11} style={{ padding: '7px 8px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '0.8rem', color: '#92400e' }}>
+                                  <Utensils size={13} color="#d97706" />
+                                  <strong style={{ fontWeight: 700 }}>Pausa Almoço</strong>
+                                  <span style={{ fontWeight: 600 }}>{almocoEmbutido.inicio} – {almocoEmbutido.fim}</span>
+                                  <span style={{ color: '#b45309', fontSize: '0.75rem' }}>({almocoEmbutido.duracaoMin} min)</span>
+                                  <span style={{ color: '#a16207', fontSize: '0.75rem' }}>
+                                    · durante entrega #{idx + 1} (retoma até {cronItem.horaChegada})
+                                  </span>
+                                </div>
+                              </td>
+                              <td style={{ padding: '7px 8px', textAlign: 'center' }}>
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                  <button
+                                    type="button"
+                                    disabled={salvandoJornadaLote}
+                                    title={`Mover almoço para antes da entrega #${idx + 1}`}
+                                    onClick={() =>
+                                      handleMoverAlmoco(almocoEmbutido.diaIndex, {
+                                        modo: 'antes',
+                                        numeroPedido: String(ent.NumeroPedido || ''),
+                                        sequencia: idx + 1,
+                                      })
+                                    }
+                                    style={{ background: '#ffffff', border: '1px solid #e5d599', color: '#92400e', width: '26px', height: '24px', borderRadius: '6px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+                                  >
+                                    <ArrowUp size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={salvandoJornadaLote}
+                                    title={`Mover almoço para depois da entrega #${idx + 1}`}
+                                    onClick={() =>
+                                      handleMoverAlmoco(almocoEmbutido.diaIndex, {
+                                        modo: 'depois',
+                                        numeroPedido: String(ent.NumeroPedido || ''),
+                                        sequencia: idx + 1,
+                                      })
+                                    }
+                                    style={{ background: '#ffffff', border: '1px solid #e5d599', color: '#92400e', width: '26px', height: '24px', borderRadius: '6px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+                                  >
+                                    <ArrowDown size={12} />
+                                  </button>
                                 </div>
                               </td>
                             </tr>
@@ -4357,49 +4366,66 @@ export default function Entregas() {
                                 setDraggedAlmocoDia(ev.diaIndex);
                               }}
                               onDragEnd={() => setDraggedAlmocoDia(null)}
-                              style={{ background: '#fef08a', borderTop: '1.5px solid #eab308', borderBottom: '1.5px solid #eab308', cursor: 'grab' }}
+                              style={{ background: '#fffdf2', borderTop: '1px solid #f3e8c0', borderBottom: '1px solid #f3e8c0', cursor: 'grab' }}
+                              title="Arraste ou use as setas para ajustar o horário do almoço (não altera km/trajeto)"
                             >
-                              <td colSpan={13} style={{ padding: '10px 14px' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#713f12', fontWeight: 800, fontSize: '0.84rem' }}>
-                                    <span style={{ background: '#d97706', color: '#ffffff', padding: '3px 9px', borderRadius: '999px', fontSize: '0.72rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                      <Utensils size={12} /> ALMOÇO PREVISTO
-                                    </span>
-                                    <span>{ev.inicio} – {ev.fim} ({ev.duracaoMin} min fixos)</span>
-                                    <span style={{ fontSize: '0.73rem', fontWeight: 600, color: '#92400e' }}>
-                                      • {ev.dataPrevistaBR} {ev.modo === 'auto' ? '(automático)' : '(ajustado pelo gestor)'}
-                                    </span>
-                                  </div>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <td style={{ padding: '7px 8px', borderLeft: '3px solid #f59e0b' }}>
+                                <span style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  marginLeft: isAdm ? '18px' : '0px',
+                                  width: '24px',
+                                  height: '24px',
+                                  background: '#fef3c7',
+                                  color: '#b45309',
+                                  border: '1px solid #fcd34d',
+                                  borderRadius: '50%',
+                                }}>
+                                  <Utensils size={12} />
+                                </span>
+                              </td>
+                              <td colSpan={11} style={{ padding: '7px 8px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '0.8rem', color: '#92400e' }}>
+                                  <strong style={{ fontWeight: 700 }}>Pausa Almoço</strong>
+                                  <span style={{ fontWeight: 600 }}>{ev.inicio} – {ev.fim}</span>
+                                  <span style={{ color: '#b45309', fontSize: '0.75rem' }}>({ev.duracaoMin} min)</span>
+                                  {ev.modo !== 'auto' && (
+                                    <span style={{ color: '#a16207', fontSize: '0.74rem' }}>· ajustado</span>
+                                  )}
+                                </div>
+                              </td>
+                              <td style={{ padding: '7px 8px', textAlign: 'center' }}>
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                  <button
+                                    type="button"
+                                    disabled={!podeSubir || salvandoJornadaLote}
+                                    onClick={moverParaCima}
+                                    title="Mover almoço para cima"
+                                    style={{ background: '#ffffff', border: '1px solid #e5d599', color: '#92400e', width: '26px', height: '24px', borderRadius: '6px', cursor: podeSubir ? 'pointer' : 'not-allowed', opacity: podeSubir ? 1 : 0.35, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+                                  >
+                                    <ArrowUp size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!podeDescer || salvandoJornadaLote}
+                                    onClick={moverParaBaixo}
+                                    title="Mover almoço para baixo"
+                                    style={{ background: '#ffffff', border: '1px solid #e5d599', color: '#92400e', width: '26px', height: '24px', borderRadius: '6px', cursor: podeDescer ? 'pointer' : 'not-allowed', opacity: podeDescer ? 1 : 0.35, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+                                  >
+                                    <ArrowDown size={12} />
+                                  </button>
+                                  {ev.modo !== 'auto' && (
                                     <button
                                       type="button"
-                                      disabled={!podeSubir || salvandoJornadaLote}
-                                      onClick={moverParaCima}
-                                      title="Mover almoço para cima"
-                                      style={{ background: '#ffffff', border: '1px solid #d97706', color: '#92400e', padding: '4px 8px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: podeSubir ? 'pointer' : 'not-allowed', opacity: podeSubir ? 1 : 0.4, display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                                      disabled={salvandoJornadaLote}
+                                      onClick={() => handleMoverAlmoco(ev.diaIndex, null)}
+                                      title="Restaurar posição automática do almoço"
+                                      style={{ background: '#ffffff', border: '1px solid #e5d599', color: '#92400e', padding: '0 6px', height: '24px', borderRadius: '6px', fontSize: '0.7rem', fontWeight: 700, cursor: 'pointer' }}
                                     >
-                                      <ArrowUp size={12} /> Subir
+                                      Auto
                                     </button>
-                                    <button
-                                      type="button"
-                                      disabled={!podeDescer || salvandoJornadaLote}
-                                      onClick={moverParaBaixo}
-                                      title="Mover almoço para baixo"
-                                      style={{ background: '#ffffff', border: '1px solid #d97706', color: '#92400e', padding: '4px 8px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: podeDescer ? 'pointer' : 'not-allowed', opacity: podeDescer ? 1 : 0.4, display: 'inline-flex', alignItems: 'center', gap: '3px' }}
-                                    >
-                                      <ArrowDown size={12} /> Descer
-                                    </button>
-                                    {ev.modo !== 'auto' && (
-                                      <button
-                                        type="button"
-                                        disabled={salvandoJornadaLote}
-                                        onClick={() => handleMoverAlmoco(ev.diaIndex, null)}
-                                        style={{ background: '#fffbeb', border: '1px solid #b45309', color: '#92400e', padding: '4px 8px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: 'pointer' }}
-                                      >
-                                        Auto
-                                      </button>
-                                    )}
-                                  </div>
+                                  )}
                                 </div>
                               </td>
                             </tr>,
@@ -4408,15 +4434,18 @@ export default function Entregas() {
 
                         if (ev.tipo === 'FIM_EXPEDIENTE') {
                           return [
-                            <tr key={`fim-exp-${ev.diaIndex}-${evIdx}`} style={{ background: 'linear-gradient(90deg, #ede9fe 0%, #dbeafe 100%)', borderTop: '2px solid #7c3aed', borderBottom: '2px solid #7c3aed' }}>
-                              <td colSpan={13} style={{ padding: '12px 16px' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', color: '#3b0764', fontSize: '0.84rem', fontWeight: 800 }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                    <Moon size={16} color="#6d28d9" />
-                                    <span>Fim de Expediente ({ev.dataFimBR} às {ev.horaFimExpediente}) — Pausa obrigatória para descanso</span>
+                            <tr key={`fim-exp-${ev.diaIndex}-${evIdx}`} style={{ background: '#f8fafc', borderTop: '1px solid #e2e8f0', borderBottom: '1px solid #e2e8f0' }}>
+                              <td colSpan={13} style={{ padding: '7px 14px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', fontSize: '0.78rem', color: '#475569' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 600 }}>
+                                    <Moon size={13} color="#64748b" />
+                                    <span>Fim de expediente ({ev.horaFimExpediente}) · {ev.dataFimBR}</span>
                                   </div>
-                                  <span style={{ background: '#ffffff', color: '#5b21b6', border: '1px solid #c4b5fd', padding: '3px 10px', borderRadius: '999px', fontSize: '0.75rem', fontWeight: 700 }}>
-                                    Continuação em {ev.proximaDataBR} às {ev.horaRetomadaComDeslocamento} (expediente {ev.proximoInicioExpediente} + {ev.deslocamentoInicialMin} min desloc.)
+                                  <span
+                                    title={`Início do expediente ${ev.proximoInicioExpediente} + ${ev.deslocamentoInicialMin} min de deslocamento`}
+                                    style={{ color: '#64748b', fontSize: '0.76rem', fontWeight: 600 }}
+                                  >
+                                    Retoma em {ev.proximaDataBR} às {ev.horaRetomadaComDeslocamento}
                                   </span>
                                 </div>
                               </td>

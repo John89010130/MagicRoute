@@ -972,3 +972,57 @@ test('Rodada 2: override inexistente não quebra nem altera distâncias', () => 
     comInexistente.itens.some((i) => i.diaIndex === 0 && i.pausaAlmocoEmbutida !== null);
   assert.ok(temAlmocoDia0);
 });
+
+test('Ajuste visual/dados: PermiteIniciarAntes = false respeita inicio da jornada mesmo com HoraSaidaPrevista anterior (07:00 -> 08:00)', () => {
+  const grade = getDefaultGradeJornada();
+  const entregas = makeEntregasFixas([
+    { ped: 'P1', distKm: 10, viagemMin: 30, atendMin: 15 },
+  ]);
+
+  const bloqueado = calcularCronogramaComJornada({
+    entregas,
+    origem: { lat: -22.72, lng: -47.32 },
+    dataInicialISO: '2026-04-20',
+    gradeJornada: grade,
+    permiteEntregarPosExpediente: false,
+    permiteIniciarAntes: false,
+    horaSaidaManualMin: 420, // 07:00
+  });
+  assert.equal(bloqueado.horaSaidaInicial, '08:00');
+  assert.equal(bloqueado.itens[0].horaChegada, '08:30');
+
+  const liberado = calcularCronogramaComJornada({
+    entregas,
+    origem: { lat: -22.72, lng: -47.32 },
+    dataInicialISO: '2026-04-20',
+    gradeJornada: grade,
+    permiteEntregarPosExpediente: false,
+    permiteIniciarAntes: true,
+    horaSaidaManualMin: 420, // 07:00
+  });
+  assert.equal(liberado.horaSaidaInicial, '07:00');
+  assert.equal(liberado.itens[0].horaChegada, '07:30');
+});
+
+test('Ajuste visual/dados: viagem única > 24h (ex.: 32h) avança corretamente dataPrevista e data de FIM_EXPEDIENTE', () => {
+  const grade = getDefaultGradeJornada();
+  const entregas = makeEntregasFixas([
+    { ped: 'P1', distKm: 2300, viagemMin: 1923, atendMin: 25 }, // 32h 03m
+    { ped: 'P2', distKm: 20, viagemMin: 40, atendMin: 15 },
+  ]);
+
+  const res = calcularCronogramaComJornada({
+    entregas,
+    origem: { lat: -9.45, lng: -40.49 },
+    dataInicialISO: '2026-12-28',
+    gradeJornada: grade,
+    permiteEntregarPosExpediente: false,
+    permiteIniciarAntes: false,
+  });
+
+  // 08:00 + 32h03m + 1h almoço = 41h03m -> dia seguinte (29/12/2026) às 17:03
+  assert.equal(res.itens[0].dataPrevista, '2026-12-29');
+  assert.equal(res.itens[0].horaChegada, '17:03');
+  // P2 deve ir para o próximo dia útil após 29/12 -> 30/12/2026
+  assert.equal(res.itens[1].dataPrevista, '2026-12-30');
+});
