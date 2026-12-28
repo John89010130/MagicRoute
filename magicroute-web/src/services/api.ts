@@ -106,16 +106,20 @@ async function apiRequest<T = any>(endpoint: string, options: RequestOptions = {
     }
 
     // Sessão expirada ou inválida (fora do endpoint de login): limpa estado e volta para o Login
+    // Só derruba a sessão se a requisição realmente levou o mesmo token atualmente ativo (evita race condition pós-login)
     if (response.status === 401 && !endpoint.includes('/auth/login')) {
-      try {
-        localStorage.removeItem('magicroute_user');
-        localStorage.removeItem('gps_tracking_active');
-        window.dispatchEvent(new CustomEvent('parar-gps'));
-        window.dispatchEvent(new CustomEvent('magicroute:unauthorized'));
-        if (typeof window !== 'undefined' && window.location.hash !== '#/' && window.location.hash !== '') {
-          window.location.hash = '#/';
-        }
-      } catch {}
+      const currentToken = getAuthToken();
+      if (token && (!currentToken || currentToken === token)) {
+        try {
+          localStorage.removeItem('magicroute_user');
+          localStorage.removeItem('gps_tracking_active');
+          window.dispatchEvent(new CustomEvent('parar-gps'));
+          window.dispatchEvent(new CustomEvent('magicroute:unauthorized'));
+          if (typeof window !== 'undefined' && window.location.hash !== '#/' && window.location.hash !== '') {
+            window.location.hash = '#/';
+          }
+        } catch {}
+      }
     }
 
     throw new Error(errMsg);

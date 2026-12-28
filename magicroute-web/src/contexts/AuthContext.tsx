@@ -24,6 +24,9 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | null>(null);
 
+// Cache em memória do token atual para leitura síncrona imediata antes mesmo de qualquer useEffect rodar
+let inMemoryToken = '';
+
 export function getStoredUser(): UserData | null {
   try {
     const saved = localStorage.getItem('magicroute_user');
@@ -32,47 +35,71 @@ export function getStoredUser(): UserData | null {
     if (!parsed || typeof parsed !== 'object' || !parsed.token) {
       // Sessão legada sem JWT: limpa para exigir 1 novo login seguro
       localStorage.removeItem('magicroute_user');
+      inMemoryToken = '';
       return null;
     }
+    inMemoryToken = String(parsed.token || '');
     return parsed as UserData;
   } catch {
     try {
       localStorage.removeItem('magicroute_user');
     } catch {}
+    inMemoryToken = '';
     return null;
   }
 }
 
 export function getAuthToken(): string {
+  if (inMemoryToken) return inMemoryToken;
   return getStoredUser()?.token || '';
+}
+
+function persistUserSync(data: UserData | null): void {
+  inMemoryToken = data?.token ? String(data.token) : '';
+  try {
+    if (data) {
+      localStorage.setItem('magicroute_user', JSON.stringify(data));
+    } else {
+      localStorage.removeItem('magicroute_user');
+    }
+  } catch {}
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserData | null>(() => getStoredUser());
 
   useEffect(() => {
-    try {
-      if (user) {
-        localStorage.setItem('magicroute_user', JSON.stringify(user));
-      } else {
-        localStorage.removeItem('magicroute_user');
-      }
-    } catch {}
+    persistUserSync(user);
   }, [user]);
 
   // Escuta evento global de sessão expirada (HTTP 401 vindo da API)
   useEffect(() => {
     const handleUnauthorized = () => {
+      persistUserSync(null);
       setUser(null);
     };
     window.addEventListener('magicroute:unauthorized', handleUnauthorized);
     return () => window.removeEventListener('magicroute:unauthorized', handleUnauthorized);
   }, []);
 
-  const login = (data: UserData) => setUser(data);
-  const logout = () => setUser(null);
+  // Persiste token SINCRONAMENTE antes do setUser para que effects filhos (ex: SubscriptionProvider)
+  // já encontrem o JWT no primeiro render pós-login sem disparar HTTP 401.
+  const login = (data: UserData) => {
+    persistUserSync(data);
+    setUser(data);
+  };
+
+  const logout = () => {
+    persistUserSync(null);
+    setUser(null);
+  };
+
   const updateUser = (data: Partial<UserData>) => {
-    setUser(prev => (prev ? { ...prev, ...data } : null));
+    setUser((prev) => {
+      const next = prev ? { ...prev, ...data } : null;
+      persistUserSync(next);
+      return next;
+    });
   };
 
   return (
