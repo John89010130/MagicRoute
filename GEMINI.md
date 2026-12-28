@@ -62,7 +62,7 @@ Este documento consolida todas as decisões técnicas, arquitetura, armadilhas r
 ## 4. GPS em Segundo Plano e Picture-in-Picture (PiP) no Android
 - Quando o motorista abre Waze ou Google Maps, o Android congela o `navigator.geolocation` da WebView após 3–4 envios.
 - **Solução ativa:** serviço nativo Java `MagicGpsService` (Foreground Service) + `MagicPipPlugin` (Picture-in-Picture com `FLAG_ACTIVITY_NEW_TASK`). Não gera custo extra de API (envia coordenadas GPS nativas direto para a própria API).
-- Ao pausar rota: salvar `gps_tracking_paused_context` no `localStorage` e parar GPS; ao retomar (ou iniciar entrega/retorno), restaurar automaticamente o rastreamento.
+- **GPS contínuo nas pausas (regra atual):** nenhuma pausa (Almoço, Descanso pós-expediente, Abastecimento, etc.) interrompe o envio de GPS — o rastreamento permanece ativo continuamente e só encerra ao finalizar a rota na base, cancelar/reabrir entrega ou encerrar a sessão.
 
 ---
 
@@ -97,7 +97,17 @@ Este documento consolida todas as decisões técnicas, arquitetura, armadilhas r
 ## 7. Mapas, Roteirização e Geocodificação
 - **Rotas com mais de 25 paradas:** dividir chamadas do Google Directions em blocos de até 23 waypoints (`CHUNK_SIZE = 23`), renderizar com `PolylineF` e cachear por assinatura de coordenadas (`lastRouteSigRef`) para não recalcular nem piscar no polling de 5s.
 - **Geocodificação:** sempre usar a **UF real** do endereço (evitar viés fixo de SP) e manter cache de tentativas falhas (`GEOCODE_TTL_MS = 15 min`) para não queimar cota da API do Google.
-- **Romaneio de lote:** layout A4 paisagem profissional com todos os dados do lote, veículo, motorista e paradas.
+- **Romaneio de lote:** layout A4 paisagem profissional e clean com todos os dados do lote, veículo, motorista, paradas e pausas teóricas (Almoço `{N}.1` / programado, Fim de Expediente/Retomada e Retorno ao Depósito).
+
+---
+
+## 9. Padrão Visual Clean e Controle de Jornada
+- **Padrão Visual Clean ("sem cara de IA"):** manter telas, tabelas e impressões sempre limpas, sutis e objetivas — evitar blocos gigantes com caixas dentro de caixas, gradientes berrantes, pills redundantes e textos longos repetitivos; usar barras compactas, switches discretos e divisores sutis.
+- **Controle de Jornada do Motorista (`jornada.service.ts` / `jornada.db.ts`):**
+  - Grade semanal padrão da empresa (`Empresas.JornadaPadraoJson`) + personalização opcional e endereço de residência no cadastro do motorista (`Usuarios`).
+  - 3 flags por carga (`PermiteIniciarAntes`, `PermiteFinalizarAlmocoAntes`, `PermiteEntregarPosExpediente`, todos padrão `0`/Não) e posição ajustável do almoço (`AlmocoPosicaoJson`) sem alterar trajeto/km.
+  - Horários validados pelo relógio oficial do servidor (`America/Sao_Paulo`, folga de 2 min no início, 2ª carga dentro do expediente liberada, descanso pós-expediente com opções Dormir Próximo / Ir para Base / Ir para Casa).
+  - Retorno ao Depósito exibido como `DD/MM/AAAA - HH:MM` sempre que a data de retorno diferir da data inicial (e apenas `HH:MM` no mesmo dia).
 
 ---
 

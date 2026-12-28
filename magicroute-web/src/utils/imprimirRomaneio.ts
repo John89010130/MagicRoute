@@ -1,3 +1,5 @@
+import type { ResultadoCronogramaJornada } from './jornada';
+
 export interface DadosRomaneioImpressao {
   idLote: string;
   nomeEmpresa?: string;
@@ -14,6 +16,7 @@ export interface DadosRomaneioImpressao {
   localChegada?: string;
   situacaoLote?: string;
   entregas: any[];
+  cronogramaJornada?: ResultadoCronogramaJornada | null;
 }
 
 function esc(val: any): string {
@@ -72,7 +75,18 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
   const situacao = dados.situacaoLote || primeira.SituacaoLote || 'Em Aberto';
 
   const valorTotal = entregas.reduce((acc, e) => acc + Number(e.ValorRecebido || 0), 0);
-  const kmTotal = entregas.reduce((acc, e) => acc + Number(e.DistanciaPrevista || 0), 0);
+  const cronograma = dados.cronogramaJornada || null;
+  const usarTimeline = Boolean(
+    cronograma &&
+    Array.isArray(cronograma.eventosLinhaDoTempo) &&
+    cronograma.eventosLinhaDoTempo.length > 0 &&
+    Array.isArray(cronograma.itens) &&
+    cronograma.itens.length === entregas.length
+  );
+
+  const kmTotal = usarTimeline && cronograma && cronograma.distanciaTotalKm > 0
+    ? cronograma.distanciaTotalKm
+    : entregas.reduce((acc, e) => acc + Number(e.DistanciaPrevista || 0), 0);
   const qtdEntregues = entregas.filter((e) => String(e.StatusEntrega || '').toLowerCase() === 'entregue').length;
   const qtdPendentes = entregas.length - qtdEntregues;
 
@@ -90,87 +104,184 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
   const agora = new Date();
   const emissaoStr = `${agora.toLocaleDateString('pt-BR')} às ${agora.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
 
-  const linhasEntregas = entregas
-    .map((ent, idx) => {
-      const seqRot = Number(ent.SequenciaRoteirizada) || Number(ent.SequenciaOriginal) || idx + 1;
-      const seqOrig = Number(ent.SequenciaOriginal) || seqRot;
-      const seqDiff = seqOrig !== seqRot;
+  const renderLinhaEntregaHtml = (ent: any, idx: number, cronItem?: any): string => {
+    const seqRot = Number(ent.SequenciaRoteirizada) || Number(ent.SequenciaOriginal) || idx + 1;
+    const seqOrig = Number(ent.SequenciaOriginal) || seqRot;
+    const seqDiff = seqOrig !== seqRot;
 
-      const pedido = String(ent.NumeroPedido || '—').trim();
-      const nf = String(ent.NrNotaFiscal || '').trim();
-      const mostrarNf = nf && nf !== pedido && nf !== '999999' && nf !== '0';
-      const dataPed = ent.DataPedido ? fmtDataBR(ent.DataPedido) : '';
+    const pedido = String(ent.NumeroPedido || '—').trim();
+    const nf = String(ent.NrNotaFiscal || '').trim();
+    const mostrarNf = nf && nf !== pedido && nf !== '999999' && nf !== '0';
+    const dataPed = ent.DataPedido ? fmtDataBR(ent.DataPedido) : '';
 
-      const cliente = String(ent.NomeCliente || '—').trim();
-      const receb = String(ent.NomeRecebimento || '').trim();
-      const janela = fmtJanela(ent);
+    const cliente = String(ent.NomeCliente || '—').trim();
+    const receb = String(ent.NomeRecebimento || '').trim();
+    const janela = fmtJanela(ent);
 
-      const end = String(ent.EnderecoEntrega || '').trim();
-      const bairro = String(ent.Bairro || '').trim();
-      const cidade = String(ent.Cidade || '').trim();
-      const uf = String(ent.UFEntrega || '').trim();
-      const cep = fmtCep(ent.CEP);
-      const localLinha = [bairro, cidade && uf ? `${cidade}/${uf}` : cidade || uf, cep ? `CEP ${cep}` : '']
-        .filter(Boolean)
-        .join(' • ');
+    const end = String(ent.EnderecoEntrega || '').trim();
+    const bairro = String(ent.Bairro || '').trim();
+    const cidade = String(ent.Cidade || '').trim();
+    const uf = String(ent.UFEntrega || '').trim();
+    const cep = fmtCep(ent.CEP);
+    const localLinha = [bairro, cidade && uf ? `${cidade}/${uf}` : cidade || uf, cep ? `CEP ${cep}` : '']
+      .filter(Boolean)
+      .join(' • ');
 
-      const obs = String(ent.Observacoes || '').trim();
-      const eta = String(ent.HoraEntregaPrevista || '').trim();
-      const dist = Number(ent.DistanciaPrevista || 0);
-      const pagto = String(ent.TipoPagamento || 'A Faturar').trim();
-      const valor = Number(ent.ValorRecebido || 0);
-      const status = String(ent.StatusEntrega || 'Pendente').trim();
-      const isEntregue = status.toLowerCase() === 'entregue';
-      const docRec = String(ent.DocumentoRecebedor || '').trim();
-      const horaFim = String(ent.HoraFinalEntrega || '').trim();
+    const obs = String(ent.Observacoes || '').trim();
+    const eta = String(cronItem?.horaChegada || ent.HoraEntregaPrevista || '').trim();
+    const dataPrevistaDia =
+      cronItem && cronograma && cronItem.dataPrevista && cronItem.dataPrevista !== cronograma.dataInicial
+        ? fmtDataBR(cronItem.dataPrevista).slice(0, 5)
+        : '';
+    const dist =
+      cronItem && typeof cronItem.distanciaKm === 'number'
+        ? cronItem.distanciaKm
+        : Number(ent.DistanciaPrevista || 0);
+    const pagto = String(ent.TipoPagamento || 'A Faturar').trim();
+    const valor = Number(ent.ValorRecebido || 0);
+    const status = String(ent.StatusEntrega || 'Pendente').trim();
+    const isEntregue = status.toLowerCase() === 'entregue';
+    const docRec = String(ent.DocumentoRecebedor || '').trim();
+    const horaFim = String(ent.HoraFinalEntrega || '').trim();
+    const almocoEmbutido = cronItem?.pausaAlmocoEmbutida || null;
 
-      return `
-        <tr class="${isEntregue ? 'row-entregue' : ''}">
+    let html = `
+      <tr class="${isEntregue ? 'row-entregue' : ''}">
+        <td class="col-seq">
+          <div class="seq-badge">${seqRot}</div>
+          ${seqDiff ? `<div class="seq-orig">orig. ${seqOrig}</div>` : ''}
+        </td>
+        <td class="col-ped">
+          <div class="ped-num">${esc(pedido)}</div>
+          ${mostrarNf ? `<div class="sub-line">NF: ${esc(nf)}</div>` : ''}
+          ${dataPed ? `<div class="sub-line">${esc(dataPed)}</div>` : ''}
+        </td>
+        <td class="col-cli">
+          <div class="cli-nome">${esc(cliente)}</div>
+          ${receb ? `<div class="sub-line"><b>Receb.:</b> ${esc(receb)}</div>` : ''}
+          ${janela ? `<div class="tag-janela">Janela: ${esc(janela)}</div>` : ''}
+        </td>
+        <td class="col-end">
+          <div class="end-main">${esc(end || 'Endereço não informado')}</div>
+          ${localLinha ? `<div class="end-sub">${esc(localLinha)}</div>` : ''}
+          ${obs ? `<div class="end-obs">${esc(obs)}</div>` : ''}
+        </td>
+        <td class="col-eta">
+          <div class="eta-hora">${eta ? esc(eta) : '—'}</div>
+          ${dataPrevistaDia ? `<div class="eta-dia">${esc(dataPrevistaDia)}</div>` : ''}
+          ${dist > 0 ? `<div class="sub-line">${dist.toFixed(1).replace('.', ',')} km</div>` : ''}
+        </td>
+        <td class="col-val">
+          <div class="val-num">${esc(fmtMoeda(valor))}</div>
+          <div class="val-pagto">${esc(pagto)}</div>
+        </td>
+        <td class="col-conf">
+          ${
+            isEntregue
+              ? `<div class="status-ok">ENTREGUE${horaFim ? ` (${esc(horaFim)})` : ''}</div>
+                 ${docRec ? `<div class="sub-line">Doc: ${esc(docRec)}</div>` : ''}`
+              : `<div class="checks-row">
+                   <span>&#9744; Din</span>
+                   <span>&#9744; PIX</span>
+                   <span>&#9744; Cart</span>
+                   <span>&#9744; Out</span>
+                 </div>
+                 <div class="ass-line">Recebedor / Doc: ______________________</div>`
+          }
+        </td>
+      </tr>
+    `;
+
+    if (almocoEmbutido) {
+      html += `
+        <tr class="row-parada-almoco">
           <td class="col-seq">
-            <div class="seq-badge">${seqRot}</div>
-            ${seqDiff ? `<div class="seq-orig">orig. ${seqOrig}</div>` : ''}
+            <span class="seq-almoco">${esc(almocoEmbutido.subNumero)}</span>
           </td>
-          <td class="col-ped">
-            <div class="ped-num">${esc(pedido)}</div>
-            ${mostrarNf ? `<div class="sub-line">NF: ${esc(nf)}</div>` : ''}
-            ${dataPed ? `<div class="sub-line">${esc(dataPed)}</div>` : ''}
+          <td colspan="3" class="parada-texto">
+            <strong>Pausa Almoço</strong>
+            <span class="parada-sep">&middot;</span>
+            <span>${esc(almocoEmbutido.inicio)} – ${esc(almocoEmbutido.fim)} (${esc(almocoEmbutido.duracaoMin)} min)</span>
+            <span class="parada-sub">durante entrega #${seqRot}</span>
           </td>
-          <td class="col-cli">
-            <div class="cli-nome">${esc(cliente)}</div>
-            ${receb ? `<div class="sub-line"><b>Receb.:</b> ${esc(receb)}</div>` : ''}
-            ${janela ? `<div class="tag-janela">Janela: ${esc(janela)}</div>` : ''}
-          </td>
-          <td class="col-end">
-            <div class="end-main">${esc(end || 'Endereço não informado')}</div>
-            ${localLinha ? `<div class="end-sub">${esc(localLinha)}</div>` : ''}
-            ${obs ? `<div class="end-obs">${esc(obs)}</div>` : ''}
-          </td>
-          <td class="col-eta">
-            <div class="eta-hora">${eta ? esc(eta) : '—'}</div>
-            ${dist > 0 ? `<div class="sub-line">${dist.toFixed(1).replace('.', ',')} km</div>` : ''}
-          </td>
-          <td class="col-val">
-            <div class="val-num">${esc(fmtMoeda(valor))}</div>
-            <div class="val-pagto">${esc(pagto)}</div>
-          </td>
-          <td class="col-conf">
-            ${
-              isEntregue
-                ? `<div class="status-ok">ENTREGUE${horaFim ? ` (${esc(horaFim)})` : ''}</div>
-                   ${docRec ? `<div class="sub-line">Doc: ${esc(docRec)}</div>` : ''}`
-                : `<div class="checks-row">
-                     <span>&#9744; Din</span>
-                     <span>&#9744; PIX</span>
-                     <span>&#9744; Cart</span>
-                     <span>&#9744; Out</span>
-                   </div>
-                   <div class="ass-line">Recebedor / Doc: ______________________</div>`
-            }
-          </td>
+          <td class="col-eta parada-hora">${esc(almocoEmbutido.inicio)}–${esc(almocoEmbutido.fim)}</td>
+          <td colspan="2" class="parada-reg">Início: ____:____ &nbsp;&nbsp; Retorno: ____:____</td>
         </tr>
       `;
-    })
-    .join('');
+    }
+
+    return html;
+  };
+
+  let linhasEntregas = '';
+  if (usarTimeline && cronograma) {
+    linhasEntregas = cronograma.eventosLinhaDoTempo
+      .map((ev) => {
+        if (ev.tipo === 'ENTREGA') {
+          const idx = ev.ordem - 1;
+          const ent = entregas[idx];
+          if (!ent) return '';
+          return renderLinhaEntregaHtml(ent, idx, ev.entrega);
+        }
+        if (ev.tipo === 'ALMOCO') {
+          return `
+            <tr class="row-parada-almoco">
+              <td class="col-seq">
+                <span class="seq-almoco">&mdash;</span>
+              </td>
+              <td colspan="3" class="parada-texto">
+                <strong>Pausa Almoço</strong>
+                <span class="parada-sep">&middot;</span>
+                <span>${esc(ev.inicio)} – ${esc(ev.fim)} (${esc(ev.duracaoMin)} min)</span>
+                <span class="parada-sub">parada programada</span>
+              </td>
+              <td class="col-eta parada-hora">${esc(ev.inicio)}–${esc(ev.fim)}</td>
+              <td colspan="2" class="parada-reg">Início: ____:____ &nbsp;&nbsp; Retorno: ____:____</td>
+            </tr>
+          `;
+        }
+        if (ev.tipo === 'FIM_EXPEDIENTE') {
+          return `
+            <tr class="row-parada-expediente">
+              <td class="col-seq" style="color:#64748b; font-weight:700;">&mdash;</td>
+              <td colspan="3" class="exp-texto">
+                <strong>Fim de Expediente (${esc(ev.horaFimExpediente)})</strong>
+                <span class="parada-sep">&middot;</span>
+                <span>${esc(ev.dataFimBR)}</span>
+                <span class="parada-sub">Retoma ${esc(ev.proximaDataBR)} às ${esc(ev.horaRetomadaComDeslocamento)}</span>
+              </td>
+              <td class="col-eta exp-hora">${esc(ev.horaRetomadaComDeslocamento)}</td>
+              <td colspan="2" class="parada-reg">&#9744; Dormir próx. &nbsp; &#9744; Base &nbsp; &#9744; Casa</td>
+            </tr>
+          `;
+        }
+        return '';
+      })
+      .join('');
+  } else {
+    linhasEntregas = entregas.map((ent, idx) => renderLinhaEntregaHtml(ent, idx)).join('');
+  }
+
+  if (entregas.length > 0 && horaRetorno) {
+    const tempoRetMin = cronograma?.tempoRetornoBaseMin || 0;
+    const tempoRetTxt =
+      tempoRetMin > 0
+        ? tempoRetMin >= 60
+          ? `${Math.floor(tempoRetMin / 60)}h ${tempoRetMin % 60}m`
+          : `${tempoRetMin} min`
+        : '';
+    linhasEntregas += `
+      <tr class="row-retorno-base">
+        <td class="col-seq" style="color:#64748b; font-weight:700;">&mdash;</td>
+        <td colspan="3" class="ret-texto">
+          <strong>Retorno ao Depósito (Fim da Rota)</strong>
+          ${dados.localChegada ? `<span class="parada-sub">${esc(dados.localChegada)}</span>` : ''}
+        </td>
+        <td class="col-eta ret-hora">${esc(horaRetorno)}${tempoRetTxt ? `<div class="sub-line">${esc(tempoRetTxt)}</div>` : ''}</td>
+        <td colspan="2" class="parada-reg">Chegada Base: ____:____ &nbsp;&nbsp; KM: _________</td>
+      </tr>
+    `;
+  }
 
   const linhasResumoPagto = resumoPagto
     .map(
@@ -377,6 +488,113 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
 
     table.romaneio tbody tr.row-entregue {
       background: #f0fdf4;
+    }
+
+    table.romaneio tbody tr.row-parada-almoco {
+      background: #fffdf5 !important;
+    }
+
+    table.romaneio tbody tr.row-parada-almoco td {
+      padding: 4px 6px;
+      border-top: 1px solid #ecdca6;
+      border-bottom: 1px solid #ecdca6;
+      vertical-align: middle;
+    }
+
+    table.romaneio tbody tr.row-parada-almoco td:first-child {
+      border-left: 2.5px solid #d97706;
+    }
+
+    .seq-almoco {
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: #fef3c7;
+      color: #92400e;
+      font-weight: 700;
+      font-size: 7pt;
+    }
+
+    .parada-texto {
+      color: #78350f;
+      font-size: 7.4pt;
+    }
+
+    .parada-sep {
+      margin: 0 4px;
+      color: #b45309;
+    }
+
+    .parada-sub {
+      margin-left: 6px;
+      color: #64748b;
+      font-size: 6.9pt;
+    }
+
+    .parada-hora {
+      font-weight: 700;
+      color: #92400e;
+      font-size: 7.1pt;
+      white-space: nowrap;
+    }
+
+    .parada-reg {
+      font-size: 6.9pt;
+      color: #64748b;
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    table.romaneio tbody tr.row-parada-expediente {
+      background: #f8fafc !important;
+    }
+
+    table.romaneio tbody tr.row-parada-expediente td {
+      padding: 4.5px 6px;
+      border-top: 1px solid #94a3b8;
+      border-bottom: 1px solid #94a3b8;
+      vertical-align: middle;
+    }
+
+    .exp-texto {
+      color: #334155;
+      font-size: 7.4pt;
+    }
+
+    .exp-hora {
+      font-weight: 700;
+      color: #334155;
+      font-size: 7.3pt;
+      white-space: nowrap;
+    }
+
+    table.romaneio tbody tr.row-retorno-base {
+      background: #f8fafc !important;
+    }
+
+    table.romaneio tbody tr.row-retorno-base td {
+      padding: 5px 6px;
+      border-top: 1.5px solid #cbd5e1;
+      vertical-align: middle;
+    }
+
+    .ret-texto {
+      color: #1e293b;
+      font-size: 7.5pt;
+    }
+
+    .ret-hora {
+      font-weight: 700;
+      color: #0f766e;
+      font-size: 7.4pt;
+      white-space: nowrap;
+    }
+
+    .eta-dia {
+      font-size: 6.6pt;
+      color: #6d28d9;
+      font-weight: 700;
+      margin-top: 1px;
     }
 
     .col-seq { width: 36px; text-align: center; vertical-align: middle !important; }

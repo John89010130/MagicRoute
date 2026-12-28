@@ -1180,6 +1180,7 @@ export default function Entregas() {
       localChegada: primeira.LocalChegada,
       situacaoLote: primeira.SituacaoLote,
       entregas,
+      cronogramaJornada,
     });
   };
 
