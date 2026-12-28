@@ -122,7 +122,10 @@ async function apiRequest<T = any>(endpoint: string, options: RequestOptions = {
       }
     }
 
-    throw new Error(errMsg);
+    const apiErr: any = new Error(errMsg);
+    apiErr.status = response.status;
+    apiErr.data = errorData;
+    throw apiErr;
   }
 
   try {
@@ -241,13 +244,22 @@ export async function buscarConfiguracoes(idEmpresa: string) {
   });
 }
 
-export async function salvarConfiguracoes(idEmpresa: string, tempoAtendimentoPadrao: string, permiteMotoristaRoteirizar?: boolean) {
+export async function salvarConfiguracoes(
+  idEmpresa: string,
+  tempoAtendimentoPadrao: string,
+  permiteMotoristaRoteirizar?: boolean,
+  jornadaPadrao?: any,
+  fusoHorario?: string
+) {
   return apiRequest('/api/configuracoes/empresa', {
     method: 'PATCH',
-    body: { 
-      IDEmpresa: idEmpresa, 
-      TempoAtendimentoPadrao: tempoAtendimentoPadrao, 
-      PermiteMotoristaRoteirizar: permiteMotoristaRoteirizar 
+    json: true,
+    body: {
+      IDEmpresa: idEmpresa,
+      TempoAtendimentoPadrao: tempoAtendimentoPadrao,
+      PermiteMotoristaRoteirizar: permiteMotoristaRoteirizar,
+      ...(jornadaPadrao !== undefined ? { JornadaPadrao: jornadaPadrao } : {}),
+      ...(fusoHorario !== undefined ? { FusoHorario: fusoHorario } : {}),
     },
   });
 }
@@ -373,11 +385,11 @@ export async function listarUsuarios(idEmpresa: string) {
 }
 
 export async function adicionarUsuario(body: any) {
-  return apiRequest('/AdicionarUsuario', { method: 'POST', body });
+  return apiRequest('/AdicionarUsuario', { method: 'POST', json: true, body });
 }
 
 export async function editarUsuario(body: any) {
-  return apiRequest('/EditarUsuario', { method: 'POST', body });
+  return apiRequest('/EditarUsuario', { method: 'POST', json: true, body });
 }
 
 export async function excluirUsuario(body: any) {
@@ -511,6 +523,23 @@ export async function buscarInfoLote(idLote: string | number) {
   });
 }
 
+export async function salvarConfiguracaoJornadaLote(payload: {
+  IDLote: string | number;
+  PermiteIniciarAntes?: boolean | number;
+  PermiteFinalizarAlmocoAntes?: boolean | number;
+  PermiteEntregarPosExpediente?: boolean | number;
+  AlmocoPosicaoJson?: any;
+}) {
+  return apiRequest('/api/entregas/configuracao-jornada-lote', {
+    method: 'PATCH',
+    json: true,
+    body: {
+      ...payload,
+      IDLote: Number(payload.IDLote),
+    },
+  });
+}
+
 export async function alterarLiberacaoInicioLote(
   idEmpresa: string,
   idLote: string,
@@ -564,7 +593,8 @@ export async function iniciarPausaLote(
   idLote: string | number,
   motivo: string,
   descricao?: string,
-  coords?: { latitude: number; longitude: number } | null
+  coords?: { latitude: number; longitude: number } | null,
+  destinoDescanso?: 'DORMIR_PROXIMO' | 'BASE' | 'CASA'
 ) {
   return apiRequest('/api/entregas/pausas/iniciar', {
     method: 'POST',
@@ -574,6 +604,7 @@ export async function iniciarPausaLote(
       Motivo: motivo,
       Descricao: descricao || '',
       ...(coords ? { Latitude: coords.latitude, Longitude: coords.longitude } : {}),
+      ...(destinoDescanso ? { DestinoDescanso: destinoDescanso } : {}),
     },
   });
 }

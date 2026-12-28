@@ -11,6 +11,24 @@ import {
   verificarPermissaoRecurso,
 } from '../services/subscription.service';
 import { registrarLogInterno } from './logs.routes';
+import {
+  DEFAULT_FUSO_HORARIO,
+  DiaSemanaKey,
+  calcularDuracaoAlmocoMin,
+  isMotivoAlmoco,
+  obterAgoraServidor,
+  parseAlmocoOverrides,
+  sanitizarFusoHorario,
+  validarFinalizarPausa,
+} from '../services/jornada.service';
+import {
+  calcularDataFusoPorSegundosDecorridos,
+  carregarContextoJornadaLote,
+  obterHoraInicioJornadaMotoristaNoDia,
+  obterJornadaEfetivaMotorista,
+  persistirCronogramaNoBanco,
+  validarInicioEntregaNoBanco,
+} from '../services/jornada.db';
 
 const router = Router();
 const DB_NAME_REGEX = /^[a-zA-Z0-9_]+$/;
@@ -225,16 +243,33 @@ router.patch('/alterar-motorista', requireAdmin, async (req: Request, res: Respo
 
   try {
     const pool = await getPool();
+    const loteDataRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .query(`SELECT TOP 1 DataLote FROM startapp_magicroute..Lotes WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote`);
+
+    let horaSaidaNovoMot = '08:00';
+    try {
+      horaSaidaNovoMot = await obterHoraInicioJornadaMotoristaNoDia(
+        pool,
+        idEmpresa,
+        codigoMotorista,
+        loteDataRes.recordset[0]?.DataLote || null
+      );
+    } catch {}
+
     await pool.request()
       .input('codMot', sql.Int, codigoMotorista)
+      .input('horaSaida', sql.NVarChar(10), horaSaidaNovoMot)
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('idLote', sql.Int, idLote)
       .query(`
         UPDATE startapp_magicroute..Lotes
-        SET CodigoMotorista = @codMot
+        SET CodigoMotorista = @codMot,
+            HoraSaidaPrevista = @horaSaida
         WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
       `);
-    res.json({ sucesso: true, mensagem: 'Motorista do lote alterado com sucesso.' });
+    res.json({ sucesso: true, HoraSaidaPrevista: horaSaidaNovoMot, mensagem: 'Motorista do lote alterado com sucesso.' });
   } catch (err: any) {
     console.error('[ENTREGAS alterar-motorista]', err?.message);
     res.status(500).json({ sucesso: false, mensagem: 'Erro ao alterar motorista do lote.' });
@@ -443,14 +478,27 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
           .input('idEmpresa', sql.Int, idEmpresa)
           .input('idLote', sql.Int, idLote)
           .query(`
-            SELECT l.HoraSaidaPrevista, l.TempoAtendimento, e.TempoAtendimentoPadrao
+            SELECT l.HoraSaidaPrevista, l.TempoAtendimento, l.CodigoMotorista, l.DataLote, e.TempoAtendimentoPadrao
             FROM startapp_magicroute..Lotes l
             INNER JOIN startapp_magicroute..Empresas e ON e.IDEmpresa = l.IDEmpresa
             WHERE l.IDEmpresa = @idEmpresa AND l.IDLote = @idLote
           `);
         const configResult = configRes.recordset || [];
 
-        const horaSaidaConfig = HoraSaida || (configResult.length > 0 ? configResult[0].HoraSaidaPrevista : '08:00') || '08:00';
+        let horaSaidaConfig = HoraSaida || (configResult.length > 0 ? configResult[0].HoraSaidaPrevista : '') || '';
+        if (!horaSaidaConfig && configResult.length > 0) {
+          try {
+            horaSaidaConfig = await obterHoraInicioJornadaMotoristaNoDia(
+              pool,
+              idEmpresa,
+              configResult[0].CodigoMotorista ? Number(configResult[0].CodigoMotorista) : null,
+              configResult[0].DataLote
+            );
+          } catch {
+            horaSaidaConfig = '08:00';
+          }
+        }
+        if (!horaSaidaConfig) horaSaidaConfig = '08:00';
         let tempoAtendimentoMin = 5;
         if (configResult.length > 0) {
           if (configResult[0].TempoAtendimento !== null) tempoAtendimentoMin = configResult[0].TempoAtendimento;
@@ -602,7 +650,7 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
                e.HoraRecebimentoInicio2, e.HoraRecebimentoFim2,
                loc.Latitude as LatitudeLocalSaida, loc.Longitude as LongitudeLocalSaida,
                locCheg.Latitude as LatitudeLocalChegada, locCheg.Longitude as LongitudeLocalChegada,
-               l.HoraSaidaPrevista, l.DataLote
+               l.HoraSaidaPrevista, l.DataLote, l.CodigoMotorista
         FROM startapp_magicroute..LotesEntregas e
         INNER JOIN startapp_magicroute..Lotes l ON l.IDLote = e.IDLote AND l.IDEmpresa = e.IDEmpresa
         LEFT JOIN startapp_magicroute..Locais loc ON loc.CodigoLocal = l.CodigoLocalSaida AND loc.IDEmpresa = l.IDEmpresa
@@ -708,7 +756,20 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
               dataBase = new Date(dRaw.getUTCFullYear(), dRaw.getUTCMonth(), dRaw.getUTCDate(), 0, 0, 0, 0);
             }
           }
-          const horaInicioRaw = req.body.HoraSaida || e.HoraSaidaPrevista || '08:00';
+          let horaInicioRaw = req.body.HoraSaida || e.HoraSaidaPrevista || '';
+          if (!horaInicioRaw) {
+            try {
+              horaInicioRaw = await obterHoraInicioJornadaMotoristaNoDia(
+                pool,
+                idEmpresa,
+                e.CodigoMotorista ? Number(e.CodigoMotorista) : null,
+                e.DataLote
+              );
+            } catch {
+              horaInicioRaw = '08:00';
+            }
+          }
+          if (!horaInicioRaw) horaInicioRaw = '08:00';
           if (horaInicioRaw) {
             const [h, m] = String(horaInicioRaw).split(':');
             if (h && m) {
@@ -855,7 +916,19 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
     console.error('Erro ao salvar log de roteirização:', logErr);
   }
 
-  return res.json({ sucesso: true, mensagem: mensagemSucesso });
+  let cronogramaJornada: any = null;
+  try {
+    const ctxJornada = await carregarContextoJornadaLote(pool, idEmpresa, idLote);
+    if (ctxJornada) {
+      cronogramaJornada = ctxJornada.cronogramaJornada;
+      // Persiste ETAs, datas previstas e hora de retorno considerando almoço e virada de expediente
+      await persistirCronogramaNoBanco(pool, idEmpresa, idLote, ctxJornada.cronogramaJornada);
+    }
+  } catch (jErr: any) {
+    console.warn('[ENTREGAS roteirizar] Aviso ao calcular/persistir cronogramaJornada:', jErr?.message);
+  }
+
+  return res.json({ sucesso: true, mensagem: mensagemSucesso, cronogramaJornada });
 });
 
 /**
@@ -901,6 +974,36 @@ router.post('/gravar-evento', async (req: Request, res: Response) => {
 
     if (isMotoristaSessao && Number(del.CodigoMotorista) !== Number(req.auth?.codigo)) {
       return res.status(403).json({ sucesso: false, mensagem: 'Você não tem permissão para alterar entregas deste lote.' });
+    }
+
+    // Enforcement Server-Side de Jornada (motorista):
+    // - InicioEntrega: sempre valida jornada + pausas obrigatórias
+    // - FimEntrega: se entrega JÁ ESTÁ em transporte/percurso, NUNCA bloqueia; se ainda está Pendente (nunca iniciada), exige validação de jornada!
+    // - LimpaInicioFinalEntrega: nunca bloqueia
+    if (isMotoristaSessao) {
+      const statusAtualNorm = String(del.StatusEntrega || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .trim();
+      const estaEmTransporte = ['EM TRANSPORTE', 'EM ROTA', 'EM_ROTA', 'EM ANDAMENTO', 'EM PROGRESSO'].includes(statusAtualNorm);
+      const deveValidarJornada =
+        tipoEvento === 'InicioEntrega' || (tipoEvento === 'FimEntrega' && !estaEmTransporte);
+
+      if (deveValidarJornada) {
+        const valJornada = await validarInicioEntregaNoBanco(pool, idEmpresa, Number(del.IDLote));
+        if (!valJornada.permitido) {
+          return res.status(403).json({
+            sucesso: false,
+            codigo: valJornada.codigo,
+            mensagem: valJornada.mensagem,
+            segundosRestantes: valJornada.segundosRestantes,
+            liberadoEm: valJornada.liberadoEm,
+            liberadoAPartirDe: valJornada.liberadoAPartirDe,
+            fimExpediente: valJornada.fimExpediente,
+          });
+        }
+      }
     }
 
     let procFalhou = false;
@@ -1480,9 +1583,20 @@ router.post('/importar-rotas-excel', requireAdmin, async (req: Request, res: Res
 
         const dataCargaFmt = normalizarDataFlexivel(rota.DataCarga || rota.DataLote);
         const descricaoCarga = String(rota.DescricaoCarga || rota.Observacoes || '').trim().slice(0, 255);
-        const horaSaida = String(rota.HoraSaidaPrevista || '07:00').trim().slice(0, 10) || '07:00';
-
         const codMotorista = Number(rota.CodigoMotorista) || 0;
+        let horaSaida = String(rota.HoraSaidaPrevista || '').trim().slice(0, 10);
+        if (!horaSaida) {
+          try {
+            horaSaida = await obterHoraInicioJornadaMotoristaNoDia(
+              transaction,
+              idEmp,
+              codMotorista > 0 ? codMotorista : null,
+              dataCargaFmt.iso
+            );
+          } catch {
+            horaSaida = '08:00';
+          }
+        }
         const nomeMotorista = String(rota.NomeMotorista || '').trim().slice(0, 50);
         const codVeiculo = Number(rota.CodigoVeiculo) || 0;
         const nomeVeiculo = String(rota.NomeVeiculo || '').trim().slice(0, 50);
@@ -2001,7 +2115,7 @@ router.patch('/reabrir-lote', requireAdmin, async (req: Request, res: Response) 
 
 /**
  * GET /api/entregas/lote-info/:idLote
- * Retorna metadados básicos do lote direto da tabela Lotes (inclusive quando ainda não há entregas)
+ * Retorna metadados do lote + jornada do motorista + relógio oficial do servidor + cronogramaJornada
  */
 router.get('/lote-info/:idLote', async (req: Request, res: Response) => {
   const idEmpresa = Number(req.auth?.idEmpresa);
@@ -2013,40 +2127,148 @@ router.get('/lote-info/:idLote', async (req: Request, res: Response) => {
   try {
     const isMotoristaSessao = req.auth?.tipoPessoaAtivo === 'Motorista' || String(req.auth?.tipoPessoa || '').toUpperCase() === 'M';
     const pool = await getPool();
-    const request = pool.request()
-      .input('idEmpresa', sql.Int, idEmpresa)
-      .input('idLote', sql.Int, idLote);
+    const ctx = await carregarContextoJornadaLote(pool, idEmpresa, idLote);
 
-    let extraWhere = '';
-    if (isMotoristaSessao) {
-      request.input('codMot', sql.Int, Number(req.auth?.codigo || 0));
-      extraWhere = ' AND CodigoMotorista = @codMot AND ISNULL(LiberadoInicio, 0) = 1';
-    }
-
-    const result = await request.query(`
-      SELECT
-        IDLote,
-        IDEmpresa,
-        DataLote,
-        CodigoMotorista,
-        ISNULL(Situacao, 'Em Aberto') AS SituacaoLote,
-        HoraSaidaPrevista,
-        HoraRetornoPrevista,
-        TempoAtendimento,
-        Observacoes,
-        CAST(ISNULL(LiberadoInicio, 0) AS INT) AS LiberadoInicio
-      FROM startapp_magicroute..Lotes
-      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote${extraWhere}
-    `);
-
-    if (!result.recordset || result.recordset.length === 0) {
+    if (!ctx) {
       return res.status(404).json({ sucesso: false, mensagem: 'Lote não encontrado.' });
     }
 
-    res.json(result.recordset[0]);
+    if (
+      isMotoristaSessao &&
+      (Number(ctx.lote.CodigoMotorista) !== Number(req.auth?.codigo || 0) || Number(ctx.lote.LiberadoInicio) !== 1)
+    ) {
+      return res.status(404).json({ sucesso: false, mensagem: 'Lote não encontrado.' });
+    }
+
+    res.json({
+      IDLote: ctx.lote.IDLote,
+      IDEmpresa: ctx.lote.IDEmpresa,
+      DataLote: ctx.lote.DataLote,
+      CodigoMotorista: ctx.lote.CodigoMotorista,
+      SituacaoLote: ctx.lote.SituacaoLote,
+      HoraSaidaPrevista: ctx.lote.HoraSaidaPrevista,
+      HoraRetornoPrevista: ctx.lote.HoraRetornoPrevista,
+      TempoAtendimento: ctx.lote.TempoAtendimento,
+      Observacoes: ctx.lote.Observacoes,
+      LiberadoInicio: ctx.lote.LiberadoInicio,
+      PermiteFinalizarAlmocoAntes: ctx.lote.PermiteFinalizarAlmocoAntes,
+      PermiteIniciarAntes: ctx.lote.PermiteIniciarAntes,
+      PermiteEntregarPosExpediente: ctx.lote.PermiteEntregarPosExpediente,
+      AlmocoPosicaoJson: ctx.lote.AlmocoPosicaoJson || null,
+      servidorAgora: ctx.servidorAgora,
+      jornadaMotorista: ctx.jornadaMotorista,
+      cronogramaJornada: ctx.cronogramaJornada,
+    });
   } catch (err: any) {
     console.error('[ENTREGAS lote-info]', err?.message);
     res.status(500).json({ sucesso: false, mensagem: 'Erro ao buscar informações do lote.' });
+  }
+});
+
+/**
+ * PATCH /api/entregas/configuracao-jornada-lote
+ * Atualiza flags de controle de jornada do lote e/ou posição manual do almoço (Admin)
+ */
+router.patch('/configuracao-jornada-lote', requireAdmin, async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const idLote = Number(req.body.IDLote);
+
+  if (!idEmpresa || !idLote || isNaN(idLote)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
+  }
+
+  try {
+    const pool = await getPool();
+    const request = pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote);
+    const sets: string[] = [];
+    const alteracoesDesc: string[] = [];
+
+    const parseBit = (v: any) => (v === true || v === 1 || v === '1' || v === 'true' ? 1 : 0);
+
+    if (req.body.PermiteIniciarAntes !== undefined) {
+      const bitVal = parseBit(req.body.PermiteIniciarAntes);
+      request.input('permiteAntes', sql.Bit, bitVal);
+      sets.push('PermiteIniciarAntes = @permiteAntes');
+      alteracoesDesc.push(`Iniciar antes: ${bitVal ? 'Sim' : 'Não'}`);
+    }
+
+    if (req.body.PermiteFinalizarAlmocoAntes !== undefined) {
+      const bitVal = parseBit(req.body.PermiteFinalizarAlmocoAntes);
+      request.input('permiteAlmoco', sql.Bit, bitVal);
+      sets.push('PermiteFinalizarAlmocoAntes = @permiteAlmoco');
+      alteracoesDesc.push(`Finalizar almoço antes: ${bitVal ? 'Sim' : 'Não'}`);
+    }
+
+    if (req.body.PermiteEntregarPosExpediente !== undefined) {
+      const bitVal = parseBit(req.body.PermiteEntregarPosExpediente);
+      request.input('permitePos', sql.Bit, bitVal);
+      sets.push('PermiteEntregarPosExpediente = @permitePos');
+      alteracoesDesc.push(`Entregar pós-expediente: ${bitVal ? 'Sim' : 'Não'}`);
+    }
+
+    if (req.body.AlmocoPosicaoJson !== undefined) {
+      let jsonStr: string | null = null;
+      if (req.body.AlmocoPosicaoJson !== null && req.body.AlmocoPosicaoJson !== '') {
+        const parsed = parseAlmocoOverrides(req.body.AlmocoPosicaoJson);
+        jsonStr = Object.keys(parsed).length > 0 ? JSON.stringify(parsed) : null;
+      }
+      request.input('almocoJson', sql.NVarChar(sql.MAX), jsonStr);
+      sets.push('AlmocoPosicaoJson = @almocoJson');
+      alteracoesDesc.push(jsonStr ? 'Posição do almoço ajustada manualmente' : 'Posição do almoço restaurada para automático');
+    }
+
+    if (sets.length === 0) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Nenhum parâmetro de jornada informado.' });
+    }
+
+    const upd = await request.query(`
+      UPDATE startapp_magicroute..Lotes
+      SET ${sets.join(', ')}
+      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+    `);
+
+    if (!upd.rowsAffected || upd.rowsAffected[0] === 0) {
+      return res.status(404).json({ sucesso: false, mensagem: 'Lote não encontrado.' });
+    }
+
+    try {
+      await registrarLogInterno({
+        idEmpresa,
+        idLote,
+        usuario: req.auth?.nomeUsuario || 'Admin',
+        tipoAcao: 'ALTERACAO_ADM',
+        descricao: `Atualizou regras de jornada do Lote #${idLote} (${alteracoesDesc.join(' | ')}).`,
+      });
+    } catch {}
+
+    const ctx = await carregarContextoJornadaLote(pool, idEmpresa, idLote);
+
+    if (
+      ctx &&
+      (req.body.AlmocoPosicaoJson !== undefined || req.body.PermiteEntregarPosExpediente !== undefined)
+    ) {
+      try {
+        await persistirCronogramaNoBanco(pool, idEmpresa, idLote, ctx.cronogramaJornada);
+      } catch (persistErr: any) {
+        console.warn('[ENTREGAS configuracao-jornada-lote] Aviso ao persistir ETAs recalculados:', persistErr?.message);
+      }
+    }
+
+    res.json({
+      sucesso: true,
+      PermiteFinalizarAlmocoAntes: ctx?.lote.PermiteFinalizarAlmocoAntes ?? 0,
+      PermiteIniciarAntes: ctx?.lote.PermiteIniciarAntes ?? 0,
+      PermiteEntregarPosExpediente: ctx?.lote.PermiteEntregarPosExpediente ?? 0,
+      AlmocoPosicaoJson: ctx?.lote.AlmocoPosicaoJson || null,
+      servidorAgora: ctx?.servidorAgora || null,
+      jornadaMotorista: ctx?.jornadaMotorista || null,
+      cronogramaJornada: ctx?.cronogramaJornada || null,
+    });
+  } catch (err: any) {
+    console.error('[ENTREGAS configuracao-jornada-lote]', err?.message);
+    res.status(500).json({ sucesso: false, mensagem: 'Erro ao salvar configuração de jornada do lote.' });
   }
 });
 
@@ -2377,6 +2599,11 @@ router.get('/pausas/:idLote', async (req: Request, res: Response) => {
       return res.status(check.errorStatus).json({ sucesso: false, mensagem: check.errorMsg });
     }
 
+    const empFusoRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`SELECT TOP 1 FusoHorario FROM startapp_magicroute..Empresas WHERE IDEmpresa = @idEmpresa`);
+    const fusoEmpresa = sanitizarFusoHorario(empFusoRes.recordset[0]?.FusoHorario || DEFAULT_FUSO_HORARIO);
+
     const result = await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('idLote', sql.Int, idLote)
@@ -2401,14 +2628,22 @@ router.get('/pausas/:idLote', async (req: Request, res: Response) => {
             WHEN DataHoraFim IS NULL THEN DATEDIFF(SECOND, DataHoraInicio, GETDATE())
             ELSE DATEDIFF(SECOND, DataHoraInicio, DataHoraFim)
           END AS DuracaoSegundosAtual,
+          DATEDIFF(SECOND, DataHoraInicio, GETDATE()) AS SegundosDesdeInicio,
           Latitude,
-          Longitude
+          Longitude,
+          DestinoDescanso,
+          DuracaoMinimaMinutos
         FROM startapp_magicroute..LotesPausas
         WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
         ORDER BY DataHoraInicio ASC, ID ASC
       `);
 
-    return res.json(result.recordset || []);
+    const pausasComFuso = (result.recordset || []).map((p: any) => ({
+      ...p,
+      DataInicioFusoISO: calcularDataFusoPorSegundosDecorridos(fusoEmpresa, Number(p.SegundosDesdeInicio || 0)),
+    }));
+
+    return res.json(pausasComFuso);
   } catch (err: any) {
     console.error('[ENTREGAS pausas GET]', err?.message);
     return res.status(500).json({ sucesso: false, mensagem: 'Erro ao buscar pausas do lote.' });
@@ -2417,7 +2652,7 @@ router.get('/pausas/:idLote', async (req: Request, res: Response) => {
 
 /**
  * POST /api/entregas/pausas/iniciar
- * Inicia uma pausa na rota do lote
+ * Inicia uma pausa na rota do lote (suporta DestinoDescanso e grava DuracaoMinimaMinutos para almoço)
  */
 router.post('/pausas/iniciar', async (req: Request, res: Response) => {
   const idEmpresa = Number(req.auth?.idEmpresa);
@@ -2426,6 +2661,8 @@ router.post('/pausas/iniciar', async (req: Request, res: Response) => {
   const descricao = String(req.body.Descricao || '').trim();
   const lat = parseCoordOpcional(req.body.Latitude, -90, 90);
   const lng = parseCoordOpcional(req.body.Longitude, -180, 180);
+  const destinoDescansoRaw = String(req.body.DestinoDescanso || '').trim().toUpperCase();
+  const destinosValidos = ['DORMIR_PROXIMO', 'BASE', 'CASA'];
 
   if (!idEmpresa || !idLote || isNaN(idLote)) {
     return res.status(400).json({ sucesso: false, mensagem: 'IDLote inválido.' });
@@ -2442,6 +2679,10 @@ router.post('/pausas/iniciar', async (req: Request, res: Response) => {
   if (descricao.length > 500) {
     return res.status(400).json({ sucesso: false, mensagem: 'Descrição da pausa deve ter no máximo 500 caracteres.' });
   }
+  if (destinoDescansoRaw && !destinosValidos.includes(destinoDescansoRaw)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'DestinoDescanso inválido.' });
+  }
+  const destinoDescanso = destinoDescansoRaw || null;
 
   try {
     const pool = await getPool();
@@ -2472,6 +2713,28 @@ router.post('/pausas/iniciar', async (req: Request, res: Response) => {
       : Number(check.lote?.CodigoMotorista || req.auth?.codigo || 0);
     const nomeMotorista = String(req.auth?.nomeUsuario || `Motorista #${codMotorista}`).trim().slice(0, 150);
 
+    // Validar residência cadastrada no servidor quando DestinoDescanso === 'CASA'
+    // e obter duração mínima do almoço quando motivo for Almoço/Alimentação
+    let duracaoMinimaMinutos: number | null = null;
+    if (destinoDescanso === 'CASA' || isMotivoAlmoco(motivo)) {
+      const jornadaInfo = await obterJornadaEfetivaMotorista(pool, idEmpresa, codMotorista);
+
+      if (destinoDescanso === 'CASA' && !jornadaInfo.residencia.temResidencia) {
+        return res.status(400).json({
+          sucesso: false,
+          codigo: 'RESIDENCIA_NAO_CADASTRADA',
+          mensagem: 'Endereço de residência não cadastrado para este motorista.',
+        });
+      }
+
+      if (isMotivoAlmoco(motivo)) {
+        const agora = obterAgoraServidor(jornadaInfo.fusoHorario);
+        const diaHoje = jornadaInfo.grade[String(agora.diaSemana) as DiaSemanaKey];
+        const durDia = diaHoje ? calcularDuracaoAlmocoMin(diaHoje) : 60;
+        duracaoMinimaMinutos = durDia > 0 ? durDia : 60;
+      }
+    }
+
     const insertRes = await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('idLote', sql.Int, idLote)
@@ -2481,16 +2744,20 @@ router.post('/pausas/iniciar', async (req: Request, res: Response) => {
       .input('descricao', sql.NVarChar(500), descricao || null)
       .input('lat', sql.Float, lat !== null && lng !== null && !(lat === 0 && lng === 0) ? lat : null)
       .input('lng', sql.Float, lat !== null && lng !== null && !(lat === 0 && lng === 0) ? lng : null)
+      .input('destinoDescanso', sql.NVarChar(40), destinoDescanso)
+      .input('duracaoMinima', sql.Int, duracaoMinimaMinutos)
       .query(`
         INSERT INTO startapp_magicroute..LotesPausas (
-          IDEmpresa, IDLote, CodigoMotorista, NomeMotorista, Motivo, Descricao, DataHoraInicio, Latitude, Longitude
+          IDEmpresa, IDLote, CodigoMotorista, NomeMotorista, Motivo, Descricao, DataHoraInicio, Latitude, Longitude,
+          DestinoDescanso, DuracaoMinimaMinutos
         )
         OUTPUT
           INSERTED.*,
           CONVERT(varchar(33), INSERTED.DataHoraInicio, 126) AS DataHoraInicioISO,
           0 AS DuracaoSegundosAtual
         VALUES (
-          @idEmpresa, @idLote, @codMot, @nomeMot, @motivo, @descricao, GETDATE(), @lat, @lng
+          @idEmpresa, @idLote, @codMot, @nomeMot, @motivo, @descricao, GETDATE(), @lat, @lng,
+          @destinoDescanso, @duracaoMinima
         )
       `);
 
@@ -2502,8 +2769,8 @@ router.post('/pausas/iniciar', async (req: Request, res: Response) => {
       usuario: nomeMotorista,
       tipoAcao: 'PAUSA_INICIO',
       descricao: descricao
-        ? `Iniciou pausa na rota (${motivo}): ${descricao}`
-        : `Iniciou pausa na rota (${motivo}).`,
+        ? `Iniciou pausa na rota (${motivo}${destinoDescanso ? ` - ${destinoDescanso}` : ''}): ${descricao}`
+        : `Iniciou pausa na rota (${motivo}${destinoDescanso ? ` - ${destinoDescanso}` : ''}).`,
     });
 
     return res.status(201).json({ sucesso: true, pausa });
@@ -2515,7 +2782,7 @@ router.post('/pausas/iniciar', async (req: Request, res: Response) => {
 
 /**
  * POST /api/entregas/pausas/finalizar
- * Finaliza a pausa aberta no lote
+ * Finaliza a pausa aberta no lote (valida trava de almoço e descanso pós-expediente para motorista)
  */
 router.post('/pausas/finalizar', async (req: Request, res: Response) => {
   const idEmpresa = Number(req.auth?.idEmpresa);
@@ -2535,15 +2802,70 @@ router.post('/pausas/finalizar', async (req: Request, res: Response) => {
       return res.status(check.errorStatus).json({ sucesso: false, mensagem: check.errorMsg });
     }
 
-    const rFin = pool.request()
+    // Ler pausa aberta primeiro usando DATEDIFF(SECOND, DataHoraInicio, GETDATE()) no SQL Server (imune a diferenças de fuso Node vs SQL)
+    const rFind = pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('idLote', sql.Int, idLote);
 
     let extraFilter = '';
     if (idPausaRaw !== null && !isNaN(idPausaRaw) && idPausaRaw > 0) {
-      rFin.input('idPausa', sql.Int, idPausaRaw);
+      rFind.input('idPausa', sql.Int, idPausaRaw);
       extraFilter = ' AND ID = @idPausa';
     }
+
+    const openRes = await rFind.query(`
+      SELECT TOP 1
+        ID, Motivo, DestinoDescanso, DuracaoMinimaMinutos,
+        DATEDIFF(SECOND, DataHoraInicio, GETDATE()) AS SegundosDecorridos
+      FROM startapp_magicroute..LotesPausas
+      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND DataHoraFim IS NULL${extraFilter}
+      ORDER BY ID DESC
+    `);
+
+    if (openRes.recordset.length === 0) {
+      return res.status(404).json({ sucesso: false, mensagem: 'Nenhuma pausa ativa encontrada para este lote.' });
+    }
+
+    const pausaAberta = openRes.recordset[0];
+
+    // Enforcement Server-Side para motorista
+    if (check.isMotoristaSessao) {
+      const ctx = await carregarContextoJornadaLote(pool, idEmpresa, idLote);
+      if (ctx) {
+        const segsDec = Math.max(0, Number(pausaAberta.SegundosDecorridos || 0));
+        const dataInicioFusoISO = calcularDataFusoPorSegundosDecorridos(ctx.fusoHorario, segsDec);
+        const val = validarFinalizarPausa({
+          motivo: String(pausaAberta.Motivo || ''),
+          destinoDescanso: pausaAberta.DestinoDescanso || null,
+          duracaoMinimaMinutos:
+            pausaAberta.DuracaoMinimaMinutos !== null && pausaAberta.DuracaoMinimaMinutos !== undefined
+              ? Number(pausaAberta.DuracaoMinimaMinutos)
+              : null,
+          segundosDecorridos: segsDec,
+          dataInicioISO: dataInicioFusoISO,
+          grade: ctx.grade,
+          loteConfig: ctx.loteFlags,
+          agoraServidor: ctx.servidorAgora,
+        });
+
+        if (!val.permitido) {
+          return res.status(403).json({
+            sucesso: false,
+            codigo: val.codigo,
+            mensagem: val.mensagem,
+            segundosRestantes: val.segundosRestantes,
+            duracaoMinimaMinutos: val.duracaoMinimaMinutos,
+            liberadoEm: val.liberadoEm,
+            liberadoAPartirDe: val.liberadoAPartirDe,
+          });
+        }
+      }
+    }
+
+    const rFin = pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .input('idPausaAlvo', sql.Int, Number(pausaAberta.ID));
 
     const updRes = await rFin.query(`
       UPDATE startapp_magicroute..LotesPausas
@@ -2553,7 +2875,7 @@ router.post('/pausas/finalizar', async (req: Request, res: Response) => {
         INSERTED.*,
         CONVERT(varchar(33), INSERTED.DataHoraInicio, 126) AS DataHoraInicioISO,
         CONVERT(varchar(33), INSERTED.DataHoraFim, 126) AS DataHoraFimISO
-      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND DataHoraFim IS NULL${extraFilter}
+      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ID = @idPausaAlvo AND DataHoraFim IS NULL
     `);
 
     if (updRes.recordset.length === 0) {

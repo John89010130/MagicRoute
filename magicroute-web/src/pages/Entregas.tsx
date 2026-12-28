@@ -3,12 +3,25 @@ import * as XLSX from 'xlsx';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useSubscription } from '../contexts/SubscriptionContext';
-import { buscarEntregasPorLote, buscarInfoLote, alterarLiberacaoInicioLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote, iniciarRetornoBase, motoristaFinalizarRota, buscarPausasLote, iniciarPausaLote, finalizarPausaLote } from '../services/api';
-import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, Pause, Play, Home, Clock, ArrowRight, Flag, Send, EyeOff } from 'lucide-react';
+import { buscarEntregasPorLote, buscarInfoLote, alterarLiberacaoInicioLote, salvarConfiguracaoJornadaLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote, iniciarRetornoBase, motoristaFinalizarRota, buscarPausasLote, iniciarPausaLote, finalizarPausaLote } from '../services/api';
+import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, Pause, Play, Home, Clock, ArrowRight, Flag, Send, EyeOff, Utensils, Moon, Lock, AlertTriangle } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { adicionarGpsLog, ativarModoPiP, setEntregaAtivaPiP, abrirNavegacaoNativaComPiP } from '../hooks/useGpsTracker';
 import { imprimirRomaneioLote } from '../utils/imprimirRomaneio';
 import { isStatusEntregue, isStatusNaoEntregue, isStatusEmTransporte, isStatusTratada, isLoteConcluido, parseNumeroBR } from '../utils/statusEntrega';
+import {
+  AlmocoOverrideItem,
+  AlmocoOverridesMap,
+  DiaSemanaKey,
+  JornadaMotoristaInfo,
+  ResultadoCronogramaJornada,
+  formatarDestinoDescanso,
+  formatarRegressivo,
+  isMotivoAlmoco,
+  isMotivoDescanso,
+  obterHorarioNoFuso,
+  parseHHMM,
+} from '../utils/jornada';
 
 export default function Entregas() {
   const { user } = useAuth();
@@ -106,6 +119,24 @@ export default function Entregas() {
   const [pausaElapsedSec, setPausaElapsedSec] = useState<number>(0);
   const pausaAnchorMsRef = useRef<number | null>(null);
   const pausasVersionRef = useRef<number>(0);
+
+  // Controle de Jornada do Motorista (Flags da Carga, Relógio Servidor, Cronograma e Descanso)
+  const [permiteIniciarAntes, setPermiteIniciarAntes] = useState<boolean>(false);
+  const [permiteFinalizarAlmocoAntes, setPermiteFinalizarAlmocoAntes] = useState<boolean>(false);
+  const [permiteEntregarPosExpediente, setPermiteEntregarPosExpediente] = useState<boolean>(false);
+  const [almocoOverrides, setAlmocoOverrides] = useState<AlmocoOverridesMap>({});
+  const [jornadaMotorista, setJornadaMotorista] = useState<JornadaMotoristaInfo | null>(null);
+  const [cronogramaJornada, setCronogramaJornada] = useState<ResultadoCronogramaJornada | null>(null);
+  const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
+  const [serverNowMs, setServerNowMs] = useState<number>(() => Date.now());
+  const [salvandoJornadaLote, setSalvandoJornadaLote] = useState<boolean>(false);
+  const [showDescansoModal, setShowDescansoModal] = useState<boolean>(false);
+  const [descansoLoading, setDescansoLoading] = useState<boolean>(false);
+  const [descansoNavDestino, setDescansoNavDestino] = useState<'BASE' | 'CASA' | null>(null);
+  const [pausaDestinoDescanso, setPausaDestinoDescanso] = useState<'DORMIR_PROXIMO' | 'BASE' | 'CASA'>('DORMIR_PROXIMO');
+  const [jornadaCarregada, setJornadaCarregada] = useState<boolean>(false);
+  const [draggedAlmocoDia, setDraggedAlmocoDia] = useState<number | null>(null);
+  const jornadaInfoVersionRef = useRef<number>(0);
 
   const MOTIVOS_PAUSA = ['Abastecimento', 'Alimentação', 'Descanso', 'Manutenção', 'Outro'];
 
@@ -652,6 +683,7 @@ export default function Entregas() {
         setShowImportModal(false);
         alert(res.mensagem || 'Importação realizada com sucesso!');
         await fetchEntregas(true);
+        fetchInfoJornadaLote();
         fetchLoteLogs(true);
       } else {
         alert('Erro ao importar: ' + (res.erro || 'Desconhecido'));
@@ -1014,6 +1046,7 @@ export default function Entregas() {
       });
       setShowAddModal(false);
       await fetchEntregas(true);
+      fetchInfoJornadaLote();
       fetchLoteLogs(true);
     } catch (err: any) {
       console.error(err);
@@ -1090,6 +1123,7 @@ export default function Entregas() {
       entregasRef.current = atualizadasEdit;
       setEntregas(atualizadasEdit);
       await fetchEntregas(true);
+      fetchInfoJornadaLote();
       fetchLoteLogs(true);
     } catch (err: any) {
       console.error(err);
@@ -1116,6 +1150,7 @@ export default function Entregas() {
       entregasRef.current = restantes;
       setEntregas(restantes);
       await fetchEntregas(true);
+      fetchInfoJornadaLote();
       fetchLoteLogs(true);
     } catch (err: any) {
       console.error(err);
@@ -1152,9 +1187,10 @@ export default function Entregas() {
     entregasRef.current = entregas;
   }, [entregas]);
 
-  const checkIsLate = (ent: any) => {
-    if (!ent.HoraEntregaPrevista) return false;
-    const [hp, mp] = ent.HoraEntregaPrevista.split(':').map(Number);
+  const checkIsLate = (ent: any, horaOverride?: string) => {
+    const horaPrev = horaOverride || ent.HoraEntregaPrevista;
+    if (!horaPrev) return false;
+    const [hp, mp] = String(horaPrev).split(':').map(Number);
     if (isNaN(hp) || isNaN(mp)) return false;
     const currentMin = hp * 60 + mp;
 
@@ -1365,11 +1401,331 @@ export default function Entregas() {
     }
   };
 
+  const fetchInfoJornadaLote = async () => {
+    if (!user || !idLote) return;
+    const reqVer = ++jornadaInfoVersionRef.current;
+    try {
+      const info = await buscarInfoLote(idLote);
+      if (reqVer !== jornadaInfoVersionRef.current || !info) return;
+      setPermiteIniciarAntes(Number(info.PermiteIniciarAntes) === 1);
+      setPermiteFinalizarAlmocoAntes(Number(info.PermiteFinalizarAlmocoAntes) === 1);
+      setPermiteEntregarPosExpediente(Number(info.PermiteEntregarPosExpediente) === 1);
+      if (info.AlmocoPosicaoJson) {
+        try {
+          const parsed = typeof info.AlmocoPosicaoJson === 'string' ? JSON.parse(info.AlmocoPosicaoJson) : info.AlmocoPosicaoJson;
+          setAlmocoOverrides(parsed && typeof parsed === 'object' ? parsed : {});
+        } catch {
+          setAlmocoOverrides({});
+        }
+      } else {
+        setAlmocoOverrides({});
+      }
+      if (info.jornadaMotorista) {
+        setJornadaMotorista(info.jornadaMotorista);
+      }
+      if (info.cronogramaJornada) {
+        setCronogramaJornada(info.cronogramaJornada);
+      }
+      if (info.servidorAgora?.epochMs) {
+        const offset = Number(info.servidorAgora.epochMs) - Date.now();
+        setServerOffsetMs(offset);
+        setServerNowMs(Date.now() + offset);
+      }
+    } catch (err) {
+      console.warn('Aviso ao buscar contexto de jornada do lote:', err);
+    } finally {
+      if (reqVer === jornadaInfoVersionRef.current) {
+        setJornadaCarregada(true);
+      }
+    }
+  };
+
+  // Relógio sincronizado com o servidor (1s) para travas e contadores regressivos
   useEffect(() => {
+    setServerNowMs(Date.now() + serverOffsetMs);
+    const timer = setInterval(() => {
+      setServerNowMs(Date.now() + serverOffsetMs);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [serverOffsetMs]);
+
+  // Estado computado de expediente em tempo real (Motorista)
+  const calcularEstadoExpedienteMotorista = () => {
+    if (!jornadaMotorista) {
+      return {
+        bloqueado: false,
+        codigo: null as null | 'ANTES_DO_EXPEDIENTE' | 'POS_EXPEDIENTE' | 'DIA_SEM_EXPEDIENTE',
+        segundosRestantes: 0,
+        inicioHora: '08:00',
+        fimHora: '18:00',
+        almocoInicioMin: null as number | null,
+        almocoInicioStr: '',
+        almocoFimStr: '',
+        duracaoAlmocoMin: 60,
+        diaAtivo: true,
+        agoraMin: 0,
+      };
+    }
+
+    const agoraFuso = obterHorarioNoFuso(serverNowMs, jornadaMotorista.fusoHorario);
+    const diaCfg = jornadaMotorista.grade[String(agoraFuso.diaSemana) as DiaSemanaKey];
+    const inicioMin = parseHHMM(diaCfg?.inicio) ?? 480;
+    const fimMin = parseHHMM(diaCfg?.fim) ?? 1080;
+    const inicioLiberadoMin = Math.max(0, inicioMin - 2);
+    const almIniMin = parseHHMM(diaCfg?.almocoInicio);
+    const almFimMin = parseHHMM(diaCfg?.almocoFim);
+    const durAlm = almIniMin !== null && almFimMin !== null && almFimMin > almIniMin ? almFimMin - almIniMin : 60;
+
+    let codigo: null | 'ANTES_DO_EXPEDIENTE' | 'POS_EXPEDIENTE' | 'DIA_SEM_EXPEDIENTE' = null;
+    let segundosRestantes = 0;
+
+    if (!diaCfg?.ativo) {
+      if (!permiteIniciarAntes && !permiteEntregarPosExpediente) {
+        codigo = 'DIA_SEM_EXPEDIENTE';
+      }
+    } else if (agoraFuso.horaMinutos < inicioLiberadoMin) {
+      if (!permiteIniciarAntes) {
+        codigo = 'ANTES_DO_EXPEDIENTE';
+        segundosRestantes = Math.max(0, inicioLiberadoMin * 60 - agoraFuso.segundosNoDia);
+      }
+    } else if (agoraFuso.horaMinutos >= fimMin) {
+      if (!permiteEntregarPosExpediente) {
+        codigo = 'POS_EXPEDIENTE';
+      }
+    }
+
+    return {
+      bloqueado: Boolean(codigo),
+      codigo,
+      segundosRestantes,
+      inicioHora: diaCfg?.inicio || '08:00',
+      fimHora: diaCfg?.fim || '18:00',
+      almocoInicioMin: almIniMin,
+      almocoInicioStr: diaCfg?.almocoInicio || '',
+      almocoFimStr: diaCfg?.almocoFim || '',
+      duracaoAlmocoMin: durAlm,
+      diaAtivo: Boolean(diaCfg?.ativo),
+      agoraMin: agoraFuso.horaMinutos,
+    };
+  };
+
+  const estadoExpediente = calcularEstadoExpedienteMotorista();
+
+  // Trava do botão Retomar na pausa de Almoço ou Descanso Pós-Expediente (Motorista)
+  const pausaEhAlmoco = Boolean(pausaAtiva && isMotivoAlmoco(pausaAtiva.Motivo));
+  const pausaEhDescansoPosExp = Boolean(
+    pausaAtiva &&
+    isMotivoDescanso(pausaAtiva.Motivo) &&
+    (Boolean(pausaAtiva.DestinoDescanso) || estadoExpediente.bloqueado)
+  );
+  const duracaoMinimaAlmocoAtivo = Number(
+    pausaAtiva?.DuracaoMinimaMinutos || estadoExpediente.duracaoAlmocoMin || 60
+  );
+  const segundosRestantesAlmoco =
+    pausaEhAlmoco && !permiteFinalizarAlmocoAntes
+      ? Math.max(0, duracaoMinimaAlmocoAtivo * 60 - pausaElapsedSec)
+      : 0;
+  const isAdmSession = user?.tipoPessoaAtivo === 'Administrador';
+  const retomarBloqueadoAlmoco = Boolean(!isAdmSession && pausaEhAlmoco && !permiteFinalizarAlmocoAntes && segundosRestantesAlmoco > 0);
+  const retomarBloqueadoDescanso = Boolean(!isAdmSession && pausaEhDescansoPosExp && estadoExpediente.bloqueado);
+  const retomarBloqueado = retomarBloqueadoAlmoco || retomarBloqueadoDescanso;
+
+  // Handlers de Jornada do Gestor (Admin) — Atualização Otimista Imediata
+  const handleToggleJornadaFlag = async (
+    campo: 'PermiteIniciarAntes' | 'PermiteFinalizarAlmocoAntes' | 'PermiteEntregarPosExpediente',
+    novoValor: boolean
+  ) => {
+    if (!user || !idLote || salvandoJornadaLote) return;
+    const prevAntes = permiteIniciarAntes;
+    const prevAlmoco = permiteFinalizarAlmocoAntes;
+    const prevPos = permiteEntregarPosExpediente;
+
+    // Atualização otimista imediata
+    jornadaInfoVersionRef.current++;
+    if (campo === 'PermiteIniciarAntes') setPermiteIniciarAntes(novoValor);
+    if (campo === 'PermiteFinalizarAlmocoAntes') setPermiteFinalizarAlmocoAntes(novoValor);
+    if (campo === 'PermiteEntregarPosExpediente') setPermiteEntregarPosExpediente(novoValor);
+    setSalvandoJornadaLote(true);
+
+    try {
+      const res = await salvarConfiguracaoJornadaLote({
+        IDLote: idLote,
+        [campo]: novoValor ? 1 : 0,
+      });
+      if (res?.cronogramaJornada) setCronogramaJornada(res.cronogramaJornada);
+      if (res?.jornadaMotorista) setJornadaMotorista(res.jornadaMotorista);
+      if (res?.servidorAgora?.epochMs) {
+        const offset = Number(res.servidorAgora.epochMs) - Date.now();
+        setServerOffsetMs(offset);
+        setServerNowMs(Date.now() + offset);
+      }
+      fetchLoteLogs(true);
+    } catch (err: any) {
+      // Rollback em caso de erro
+      setPermiteIniciarAntes(prevAntes);
+      setPermiteFinalizarAlmocoAntes(prevAlmoco);
+      setPermiteEntregarPosExpediente(prevPos);
+      alert('Erro ao salvar regra de jornada: ' + (err?.message || 'Erro de conexão'));
+    } finally {
+      setSalvandoJornadaLote(false);
+    }
+  };
+
+  const handleMoverAlmoco = async (diaIndex: number, novoOverride: AlmocoOverrideItem | null) => {
+    if (!user || !idLote || salvandoJornadaLote) return;
+    const prevOverrides = { ...almocoOverrides };
+    const nextOverrides: AlmocoOverridesMap = { ...almocoOverrides };
+
+    if (!novoOverride || novoOverride.modo === 'auto') {
+      delete nextOverrides[String(diaIndex)];
+    } else {
+      nextOverrides[String(diaIndex)] = novoOverride;
+    }
+
+    // Atualização otimista imediata
+    jornadaInfoVersionRef.current++;
+    setAlmocoOverrides(nextOverrides);
+    setSalvandoJornadaLote(true);
+
+    try {
+      const res = await salvarConfiguracaoJornadaLote({
+        IDLote: idLote,
+        AlmocoPosicaoJson: Object.keys(nextOverrides).length > 0 ? nextOverrides : null,
+      });
+      if (res?.cronogramaJornada) setCronogramaJornada(res.cronogramaJornada);
+      if (res?.jornadaMotorista) setJornadaMotorista(res.jornadaMotorista);
+      fetchLoteLogs(true);
+    } catch (err: any) {
+      setAlmocoOverrides(prevOverrides);
+      alert('Erro ao mover bloco de almoço: ' + (err?.message || 'Erro de conexão'));
+    } finally {
+      setSalvandoJornadaLote(false);
+    }
+  };
+
+  const handleIniciarAlmocoRapido = async () => {
+    if (!user || !idLote || pausaLoading || pausaAtiva) return;
+    setPausaLoading(true);
+    try {
+      const coords = await capturarCoordsRapidas(2000);
+      const res = await iniciarPausaLote(idLote, 'Alimentação', 'Pausa de almoço', coords);
+      const novaPausa = res?.pausa || {
+        ID: Date.now(),
+        IDEmpresa: Number(user.idEmpresa),
+        IDLote: Number(idLote),
+        CodigoMotorista: Number(user.codigo || 0),
+        NomeMotorista: user.nomeUsuario || '',
+        Motivo: 'Alimentação',
+        Descricao: 'Pausa de almoço',
+        DataHoraInicio: new Date().toISOString(),
+        DataHoraInicioISO: new Date().toISOString(),
+        DataHoraFim: null,
+        DataHoraFimISO: null,
+        DuracaoMinutos: 0,
+        DuracaoSegundosAtual: 0,
+        DuracaoMinimaMinutos: estadoExpediente.duracaoAlmocoMin || 60,
+      };
+      pausasVersionRef.current++;
+      pausaAtivaRef.current = novaPausa;
+      pausaAnchorMsRef.current = Date.now();
+      setPausaElapsedSec(0);
+      setPausas((prev) => [...prev.filter((p: any) => Number(p.ID) !== Number(novaPausa.ID)), novaPausa]);
+      // GPS CONTÍNUO: NUNCA para o GPS ao iniciar almoço!
+      await fetchPausas();
+      fetchLoteLogs(true);
+    } catch (err: any) {
+      alert('Não foi possível iniciar o almoço: ' + (err?.message || 'Erro de conexão'));
+    } finally {
+      setPausaLoading(false);
+    }
+  };
+
+  const handleConfirmarDescansoFimExpediente = async (destino: 'DORMIR_PROXIMO' | 'BASE' | 'CASA') => {
+    if (!user || !idLote || descansoLoading) return;
+    if (destino === 'CASA' && !jornadaMotorista?.residencia?.temResidencia) {
+      alert('Endereço de residência não cadastrado para este motorista.');
+      return;
+    }
+
+    setDescansoLoading(true);
+    try {
+      const descMap = {
+        DORMIR_PROXIMO: 'Fim de expediente — Dormir em lugar próximo',
+        BASE: 'Fim de expediente — Retorno para Base',
+        CASA: 'Fim de expediente — Ir para Casa',
+      };
+      const coords = await capturarCoordsRapidas(2000);
+      const res = await iniciarPausaLote(idLote, 'Descanso', descMap[destino], coords, destino);
+      const novaPausa = res?.pausa || {
+        ID: Date.now(),
+        IDEmpresa: Number(user.idEmpresa),
+        IDLote: Number(idLote),
+        CodigoMotorista: Number(user.codigo || 0),
+        NomeMotorista: user.nomeUsuario || '',
+        Motivo: 'Descanso',
+        Descricao: descMap[destino],
+        DestinoDescanso: destino,
+        DataHoraInicio: new Date().toISOString(),
+        DataHoraInicioISO: new Date().toISOString(),
+        DataHoraFim: null,
+        DataHoraFimISO: null,
+        DuracaoMinutos: 0,
+        DuracaoSegundosAtual: 0,
+      };
+      pausasVersionRef.current++;
+      pausaAtivaRef.current = novaPausa;
+      pausaAnchorMsRef.current = Date.now();
+      setPausaElapsedSec(0);
+      setPausas((prev) => [...prev.filter((p: any) => Number(p.ID) !== Number(novaPausa.ID)), novaPausa]);
+
+      // GPS CONTÍNUO: NUNCA para o GPS no descanso pós-expediente!
+      // Se o motorista escolheu ir para Base ou Casa e o GPS não estiver ativo ainda, ativa GPS contínuo
+      if ((destino === 'BASE' || destino === 'CASA') && !localStorage.getItem('gps_tracking_active')) {
+        window.dispatchEvent(new CustomEvent('iniciar-gps', {
+          detail: {
+            idEmpresa: String(user.idEmpresa),
+            idLote: String(idLote),
+            numeroPedido: destino === 'BASE' ? 'DESCANSO_BASE' : 'DESCANSO_CASA',
+            nomeCliente: destino === 'BASE' ? getDestinoBase().nome : 'Residência do Motorista',
+          },
+        }));
+      }
+
+      if (destino === 'BASE' || destino === 'CASA') {
+        setDescansoNavDestino(destino);
+      } else {
+        setDescansoNavDestino(null);
+        setShowDescansoModal(false);
+      }
+      await fetchPausas();
+      fetchLoteLogs(true);
+    } catch (err: any) {
+      alert('Não foi possível registrar pausa de descanso: ' + (err?.message || 'Erro de conexão'));
+    } finally {
+      setDescansoLoading(false);
+    }
+  };
+
+  const abrirNavegacaoDestinoDescanso = (destino: 'BASE' | 'CASA', app: 'waze' | 'maps') => {
+    if (destino === 'BASE') {
+      const base = jornadaMotorista?.base || getDestinoBase();
+      abrirNavegador(app, base.lat ?? '', base.lng ?? '', base.endereco || base.nome);
+    } else {
+      const res = jornadaMotorista?.residencia;
+      if (!res?.temResidencia) return;
+      abrirNavegador(app, res.lat ?? '', res.lng ?? '', res.endereco);
+    }
+  };
+
+  useEffect(() => {
+    setJornadaCarregada(false);
     fetchEntregas();
     if (idLote && user) {
       fetchLoteLogs();
       fetchPausas();
+      fetchInfoJornadaLote();
+    } else {
+      setJornadaCarregada(true);
     }
 
     // Restaurar estado de Retorno à Base persistido (localStorage + gps_tracking_active)
@@ -1402,6 +1758,7 @@ export default function Entregas() {
         if (idLote && user) {
           fetchPausas();
           fetchLoteLogs(true);
+          fetchInfoJornadaLote();
         }
       }, 300);
     };
@@ -1469,6 +1826,7 @@ export default function Entregas() {
         fetchEntregas(true);
         fetchPausas();
         fetchLoteLogs(true);
+        fetchInfoJornadaLote();
       }
     }, 15000);
     return () => clearInterval(timer);
@@ -1525,6 +1883,7 @@ export default function Entregas() {
       );
       alert('Motorista alterado com sucesso!');
       await fetchEntregas(true);
+      fetchInfoJornadaLote();
       fetchLoteLogs(true);
     } catch (err: any) {
       alert('Erro ao alterar motorista: ' + err.message);
@@ -1550,6 +1909,7 @@ export default function Entregas() {
         `Alterou a hora de saída do depósito para ${val}.`
       );
       await fetchEntregas(true);
+      fetchInfoJornadaLote();
     } catch (err) {
       console.error('Erro ao salvar hora de saída:', err);
     }
@@ -1573,6 +1933,7 @@ export default function Entregas() {
         val ? `Alterou o tempo de atendimento do lote para ${val} min.` : 'Restaurou o tempo de atendimento para o padrão da empresa.'
       );
       await fetchEntregas(true);
+      fetchInfoJornadaLote();
     } catch (err) {
       console.error('Erro ao salvar tempo de atendimento:', err);
     }
@@ -1590,6 +1951,7 @@ export default function Entregas() {
         `Alterou a data das entregas do lote para ${e.target.value}.`
       );
       await fetchEntregas();
+      fetchInfoJornadaLote();
     } catch (err) {
       console.error('Erro ao salvar data do lote:', err);
     }
@@ -1601,9 +1963,13 @@ export default function Entregas() {
     try {
       await salvarHoraSaidaLote(user.idEmpresa, idLote, formHoraSaida);
       await salvarTempoAtendimentoLote(user.idEmpresa, idLote, formTempoAtendimento);
-      await roteirizarLote(user.idEmpresa, idLote, '1', formHoraSaida, formTempoAtendimento, user.nomeUsuario);
+      const resRot = await roteirizarLote(user.idEmpresa, idLote, '1', formHoraSaida, formTempoAtendimento, user.nomeUsuario);
+      if (resRot?.cronogramaJornada) {
+        setCronogramaJornada(resRot.cronogramaJornada);
+      }
       setIsRouteForced(false); 
       await fetchEntregas(true);
+      fetchInfoJornadaLote();
       fetchLoteLogs(true);
     } catch (err: any) {
       console.error('Erro ao roteirizar:', err);
@@ -1694,13 +2060,13 @@ export default function Entregas() {
     }
   };
 
-  // Helpers de Pausas na Rota
+  // Helpers de Pausas na Rota (REGRA OBRIGATÓRIA: NENHUMA pausa para o GPS!)
   const encerrarPausaSilenciosa = async () => {
     const ativa = pausaAtivaRef.current;
     if (!idLote || !ativa) return;
+    if (!isAdm && retomarBloqueado) return;
     try {
       const res = await finalizarPausaLote(idLote, ativa.ID);
-      try { localStorage.removeItem('gps_tracking_paused_context'); } catch {}
       pausasVersionRef.current++;
       const nowIso = new Date().toISOString();
       const pausaFechada = res?.pausa;
@@ -1736,10 +2102,17 @@ export default function Entregas() {
       return;
     }
 
+    const isDescanso = isMotivoDescanso(motivoLimpo);
+    if (isDescanso && pausaDestinoDescanso === 'CASA' && !jornadaMotorista?.residencia?.temResidencia) {
+      alert('Endereço de residência não cadastrado para este motorista.');
+      return;
+    }
+
     setPausaLoading(true);
     try {
       const coords = await capturarCoordsRapidas(2000);
-      const res = await iniciarPausaLote(idLote, motivoLimpo, descLimpa, coords);
+      const destinoFinal = isDescanso ? pausaDestinoDescanso : undefined;
+      const res = await iniciarPausaLote(idLote, motivoLimpo, descLimpa, coords, destinoFinal);
 
       // Atualização otimista imediata usando o registro retornado pelo servidor (botão vira "Retomar" em 0ms)
       const novaPausa = res?.pausa || {
@@ -1750,12 +2123,14 @@ export default function Entregas() {
         NomeMotorista: user.nomeUsuario || '',
         Motivo: motivoLimpo,
         Descricao: descLimpa || null,
+        DestinoDescanso: destinoFinal || null,
         DataHoraInicio: new Date().toISOString(),
         DataHoraInicioISO: new Date().toISOString(),
         DataHoraFim: null,
         DataHoraFimISO: null,
         DuracaoMinutos: 0,
         DuracaoSegundosAtual: 0,
+        DuracaoMinimaMinutos: isMotivoAlmoco(motivoLimpo) ? (estadoExpediente.duracaoAlmocoMin || 60) : null,
       };
       pausasVersionRef.current++;
       pausaAtivaRef.current = novaPausa;
@@ -1763,33 +2138,24 @@ export default function Entregas() {
       setPausaElapsedSec(0);
       setPausas(prev => [...prev.filter((p: any) => Number(p.ID) !== Number(novaPausa.ID)), novaPausa]);
 
-      // Pausar GPS salvando o contexto ativo para retomar automaticamente depois
-      try {
-        const savedGps = localStorage.getItem('gps_tracking_active');
-        if (savedGps) {
-          localStorage.setItem('gps_tracking_paused_context', savedGps);
-        } else if (entregaEmTransporte) {
-          localStorage.setItem('gps_tracking_paused_context', JSON.stringify({
-            idEmpresa: String(entregaEmTransporte.IDEmpresa || user.idEmpresa),
-            idLote: String(idLote),
-            numeroPedido: String(entregaEmTransporte.NumeroPedido),
-            nomeCliente: String(entregaEmTransporte.NomeCliente || entregaEmTransporte.NOMECLIENTE || ''),
-          }));
-        } else if (retornandoBase) {
-          const base = getDestinoBase();
-          localStorage.setItem('gps_tracking_paused_context', JSON.stringify({
+      // GPS CONTÍNUO: NUNCA dispara parar-gps nas pausas (Almoço, Descanso, Abastecimento, etc.)!
+      if (isDescanso && (destinoFinal === 'BASE' || destinoFinal === 'CASA') && !localStorage.getItem('gps_tracking_active')) {
+        window.dispatchEvent(new CustomEvent('iniciar-gps', {
+          detail: {
             idEmpresa: String(user.idEmpresa),
             idLote: String(idLote),
-            numeroPedido: 'RETORNO',
-            nomeCliente: base.nome,
-          }));
-        }
-      } catch {}
-
-      window.dispatchEvent(new CustomEvent('parar-gps'));
+            numeroPedido: destinoFinal === 'BASE' ? 'DESCANSO_BASE' : 'DESCANSO_CASA',
+            nomeCliente: destinoFinal === 'BASE' ? getDestinoBase().nome : 'Residência do Motorista',
+          },
+        }));
+      }
 
       setShowPausaModal(false);
       setPausaDescricao('');
+      if (isDescanso && (destinoFinal === 'BASE' || destinoFinal === 'CASA')) {
+        setDescansoNavDestino(destinoFinal);
+        setShowDescansoModal(true);
+      }
       await fetchPausas();
       fetchLoteLogs(true);
     } catch (err: any) {
@@ -1801,6 +2167,15 @@ export default function Entregas() {
 
   const handleRetomarPausa = async () => {
     if (!user || !idLote || pausaLoading) return;
+    if (retomarBloqueado) {
+      if (retomarBloqueadoAlmoco) {
+        alert(`Pausa de almoço obrigatória em andamento. Retomada liberada em ${formatarRegressivo(segundosRestantesAlmoco)}.`);
+      } else if (retomarBloqueadoDescanso) {
+        alert('Descanso pós-expediente em andamento. Aguarde o início do próximo expediente para retomar.');
+      }
+      return;
+    }
+
     setPausaLoading(true);
     try {
       const idPausaAtual = pausaAtiva?.ID ?? pausaAtivaRef.current?.ID;
@@ -1823,54 +2198,20 @@ export default function Entregas() {
       pausaAtivaRef.current = null;
       pausaAnchorMsRef.current = null;
       setPausaElapsedSec(0);
+      setDescansoNavDestino(null);
 
-      // Reativar GPS automaticamente se havia entrega em transporte ou retorno à base ativo
-      let contextoGps: any = null;
-      try {
-        const rawCtx = localStorage.getItem('gps_tracking_paused_context');
-        localStorage.removeItem('gps_tracking_paused_context');
-        if (rawCtx) {
-          const parsed = JSON.parse(rawCtx);
-          if (String(parsed?.idLote) === String(idLote) && parsed?.numeroPedido) {
-            contextoGps = parsed;
-          }
-        }
-      } catch {}
-
-      if (!contextoGps) {
-        if (entregaEmTransporte) {
-          contextoGps = {
-            idEmpresa: String(entregaEmTransporte.IDEmpresa || user.idEmpresa),
-            idLote: String(idLote),
-            numeroPedido: String(entregaEmTransporte.NumeroPedido),
-            nomeCliente: String(entregaEmTransporte.NomeCliente || entregaEmTransporte.NOMECLIENTE || ''),
-          };
-        } else if (retornandoBase) {
-          const base = getDestinoBase();
-          contextoGps = {
-            idEmpresa: String(user.idEmpresa),
-            idLote: String(idLote),
-            numeroPedido: 'RETORNO',
-            nomeCliente: base.nome,
-          };
-        }
-      }
-
-      if (contextoGps) {
-        window.dispatchEvent(new CustomEvent('iniciar-gps', {
-          detail: {
-            idEmpresa: String(contextoGps.idEmpresa || user.idEmpresa),
-            idLote: String(idLote),
-            numeroPedido: String(contextoGps.numeroPedido),
-            nomeCliente: String(contextoGps.nomeCliente || ''),
-          }
-        }));
-      }
+      // GPS permanece ativo continuamente (nunca foi parado durante a pausa)
 
       await fetchPausas();
       fetchLoteLogs(true);
     } catch (err: any) {
-      alert('Não foi possível retomar a rota: ' + (err?.message || 'Erro de conexão'));
+      if (err?.status === 403 && err?.data?.mensagem) {
+        alert(err.data.mensagem);
+        fetchInfoJornadaLote();
+        fetchPausas();
+      } else {
+        alert('Não foi possível retomar a rota: ' + (err?.message || 'Erro de conexão'));
+      }
     } finally {
       setPausaLoading(false);
     }
@@ -1937,7 +2278,6 @@ export default function Entregas() {
       }
       try {
         localStorage.removeItem('magicroute_retorno_base');
-        localStorage.removeItem('gps_tracking_paused_context');
         localStorage.removeItem('lote_recem_finalizado');
         sessionStorage.setItem(
           'magicroute_lote_finalizado_recente',
@@ -2045,49 +2385,65 @@ export default function Entregas() {
 
     adicionarGpsLog('Iniciando processo de entrega...');
 
-    // Atualizar UI imediatamente (entregasRef + state) e invalidar fetches antigos em voo
-    fetchVersionRef.current++;
-    const atualizadas = entregasRef.current.map(ent =>
-      isSameEntrega(ent, entrega)
-        ? { ...ent, StatusEntrega: 'Em Transporte', SITUACAOENTREGA: 'Em Transporte' }
-        : ent
-    );
-    entregasRef.current = atualizadas;
-    setEntregas(atualizadas);
+    const ativarTransporteENavegacao = () => {
+      fetchVersionRef.current++;
+      const atualizadas = entregasRef.current.map(ent =>
+        isSameEntrega(ent, entrega)
+          ? { ...ent, StatusEntrega: 'Em Transporte', SITUACAOENTREGA: 'Em Transporte' }
+          : ent
+      );
+      entregasRef.current = atualizadas;
+      setEntregas(atualizadas);
 
-    // Ativar widget flutuante
-    setEntregaEmTransporte({ ...entrega, StatusEntrega: 'Em Transporte', SITUACAOENTREGA: 'Em Transporte' });
+      setEntregaEmTransporte({ ...entrega, StatusEntrega: 'Em Transporte', SITUACAOENTREGA: 'Em Transporte' });
 
-    // Enviar notificação para o Service Worker (para funcionar em segundo plano)
-    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
-      const clienteNome = entrega.NomeCliente || entrega.NOMECLIENTE || `Pedido ${entrega.NumeroPedido}`;
-      const endereco = entrega.EnderecoEntrega || entrega.ENDERECO || '';
-      navigator.serviceWorker.controller.postMessage({
-        type: 'SHOW_TRANSPORT_NOTIFICATION',
-        clienteNome,
-        endereco
-      });
-    }
-
-    // Disparar GPS
-    window.dispatchEvent(new CustomEvent('iniciar-gps', {
-      detail: {
-        idEmpresa: String(entrega.IDEmpresa || user.idEmpresa),
-        idLote: String(idLote),
-        numeroPedido: String(entrega.NumeroPedido || entrega.NrNotaFiscal || entrega.NRDOCUMENTO || ''),
-        nomeCliente: String(entrega.NomeCliente || entrega.NOMECLIENTE || ''),
-        audioElement: audio
+      if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+        const clienteNome = entrega.NomeCliente || entrega.NOMECLIENTE || `Pedido ${entrega.NumeroPedido}`;
+        const endereco = entrega.EnderecoEntrega || entrega.ENDERECO || '';
+        navigator.serviceWorker.controller.postMessage({
+          type: 'SHOW_TRANSPORT_NOTIFICATION',
+          clienteNome,
+          endereco
+        });
       }
-    }));
 
-    // Gravar evento (com fila offline se sem sinal) e abrir app de navegação
+      window.dispatchEvent(new CustomEvent('iniciar-gps', {
+        detail: {
+          idEmpresa: String(entrega.IDEmpresa || user.idEmpresa),
+          idLote: String(idLote),
+          numeroPedido: String(entrega.NumeroPedido || entrega.NrNotaFiscal || entrega.NRDOCUMENTO || ''),
+          nomeCliente: String(entrega.NomeCliente || entrega.NOMECLIENTE || ''),
+          audioElement: audio
+        }
+      }));
+
+      if (app !== 'none') {
+        const lat = entrega.LatitudeEntrega || entrega.LATITUDE;
+        const lng = entrega.LongitudeEntrega || entrega.LONGITUDE;
+        const enderecoStr = entrega.EnderecoEntrega || entrega.ENDERECO || '';
+        abrirNavegador(app, lat, lng, enderecoStr);
+      }
+    };
+
+    // Só ativa GPS, notificação SW e abre Waze/Maps após validação server-side (ou em erro de rede offline real, NUNCA em 403!)
     const chave = buildEntregaChave(entrega);
     gravarEvento(user.codigo, user.codigo, 'InicioEntrega', chave)
       .then(async () => {
+        ativarTransporteENavegacao();
         await fetchEntregas(true);
         fetchLoteLogs(true);
       })
-      .catch((err) => {
+      .catch((err: any) => {
+        if (err?.status === 403) {
+          if (audio) {
+            try { audio.pause(); } catch {}
+          }
+          alert(err?.data?.mensagem || err?.message || 'Início de entrega bloqueado pelo controle de jornada.');
+          fetchInfoJornadaLote();
+          fetchPausas();
+          return;
+        }
+        // Erro de rede/offline real: enfileira offline e prossegue com GPS + navegação
         console.error('Aviso: falha ao gravar início de entrega (salvo na fila offline):', err);
         enfileirarEventoOffline({
           codigoUsuario: user.codigo,
@@ -2095,23 +2451,40 @@ export default function Entregas() {
           tipoEvento: 'InicioEntrega',
           chave,
         });
-      })
-      .finally(() => {
-        if (app !== 'none') {
-          const lat = entrega.LatitudeEntrega || entrega.LATITUDE;
-          const lng = entrega.LongitudeEntrega || entrega.LONGITUDE;
-          const enderecoStr = entrega.EnderecoEntrega || entrega.ENDERECO || '';
-          abrirNavegador(app, lat, lng, enderecoStr);
-        }
+        ativarTransporteENavegacao();
       });
   };
 
   const handleIniciarEntrega = async (entrega: any) => {
     if (!user) return;
+
+    // Verificação imediata de bloqueio de jornada/pausa obrigatória (Motorista)
+    if (!isAdm) {
+      if (!jornadaCarregada) {
+        alert('Carregando regras de jornada do servidor. Tente novamente em instantes.');
+        return;
+      }
+      if (retomarBloqueadoAlmoco) {
+        alert(`Pausa de almoço obrigatória em andamento. Retomada liberada em ${formatarRegressivo(segundosRestantesAlmoco)}.`);
+        return;
+      }
+      if (estadoExpediente.bloqueado) {
+        if (estadoExpediente.codigo === 'ANTES_DO_EXPEDIENTE') {
+          alert(`Seu expediente inicia às ${estadoExpediente.inicioHora}. Liberação em ${formatarRegressivo(estadoExpediente.segundosRestantes)}.`);
+        } else if (estadoExpediente.codigo === 'POS_EXPEDIENTE') {
+          setDescansoNavDestino(null);
+          setShowDescansoModal(true);
+        } else {
+          alert('Hoje não há expediente liberado na sua jornada. Aguarde o próximo dia útil ou liberação do gestor.');
+        }
+        return;
+      }
+    }
+
     const keyIni = getEntregaKey(entrega);
     setIniciandoKey(keyIni);
 
-    // Se houver pausa ativa, encerrar automaticamente ao iniciar uma entrega
+    // Se houver pausa ativa (e liberada), encerrar automaticamente ao iniciar uma entrega
     if (pausaAtivaRef.current) {
       encerrarPausaSilenciosa();
     }
@@ -2219,6 +2592,33 @@ export default function Entregas() {
 
   const handleFinalizarEntrega = async (entrega: any) => {
     if (!user) return;
+
+    // Se entrega ainda NÃO foi iniciada (Pendente) e motorista está bloqueado pela jornada/almoço, bloqueia baixa direta!
+    // Se entrega JÁ ESTÁ Em Transporte, permite finalizar SEMPRE (mesmo após o fim do expediente).
+    const statusAtualItem = entrega.StatusEntrega || entrega.SITUACAOENTREGA || '';
+    const jaEstaEmTransporte = isStatusEmTransporte(statusAtualItem);
+    if (!isAdm && !jaEstaEmTransporte) {
+      if (!jornadaCarregada) {
+        alert('Carregando regras de jornada do servidor. Tente novamente em instantes.');
+        return;
+      }
+      if (retomarBloqueadoAlmoco) {
+        alert(`Pausa de almoço obrigatória em andamento. Retomada liberada em ${formatarRegressivo(segundosRestantesAlmoco)}.`);
+        return;
+      }
+      if (estadoExpediente.bloqueado) {
+        if (estadoExpediente.codigo === 'ANTES_DO_EXPEDIENTE') {
+          alert(`Seu expediente inicia às ${estadoExpediente.inicioHora}. Liberação em ${formatarRegressivo(estadoExpediente.segundosRestantes)}.`);
+        } else if (estadoExpediente.codigo === 'POS_EXPEDIENTE') {
+          setDescansoNavDestino(null);
+          setShowDescansoModal(true);
+        } else {
+          alert('Hoje não há expediente liberado na sua jornada.');
+        }
+        return;
+      }
+    }
+
     const keyEntrega = getEntregaKey(entrega);
     if (finalizandoKey === keyEntrega) return;
     setFinalizandoKey(keyEntrega);
@@ -2254,7 +2654,13 @@ export default function Entregas() {
           }
           return;
         }
-        // Restam apenas entregas "Não Entregue": oferecer "Retentar entrega" OU "Iniciar Retorno à Base"
+        // Restam apenas entregas "Não Entregue": se pós-expediente/dia sem expediente, oferecer descanso/retorno em vez de retentar
+        if (!isAdm && (estadoExpediente.codigo === 'POS_EXPEDIENTE' || estadoExpediente.codigo === 'DIA_SEM_EXPEDIENTE')) {
+          setDescansoNavDestino(null);
+          setShowDescansoModal(true);
+          return;
+        }
+        // Dentro do expediente: oferecer "Retentar entrega" OU "Iniciar Retorno à Base"
         const proxNaoEnt =
           (idxAtual >= 0
             ? listaPosBaixa.slice(idxAtual + 1).find((e: any) => isStatusNaoEntregue(e.StatusEntrega || e.SITUACAOENTREGA))
@@ -2282,6 +2688,12 @@ export default function Entregas() {
       }
 
       if (proxima) {
+        // Se o expediente já encerrou após finalizar a entrega em curso, convida a pausar para descanso
+        if (!isAdm && (estadoExpediente.codigo === 'POS_EXPEDIENTE' || estadoExpediente.codigo === 'DIA_SEM_EXPEDIENTE')) {
+          setDescansoNavDestino(null);
+          setShowDescansoModal(true);
+          return;
+        }
         setProximaEntregaModal({
           concluida: entrega,
           proxima,
@@ -2300,8 +2712,7 @@ export default function Entregas() {
       entregasRef.current = listaAtualizada;
       setEntregas(listaAtualizada);
 
-      // Parar GPS e limpar widget após confirmação
-      window.dispatchEvent(new CustomEvent('parar-gps'));
+      // GPS CONTÍNUO: mantém o GPS rodando até a finalização final da rota na base!
       setEntregaEmTransporte(null);
       if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
         navigator.serviceWorker.controller.postMessage({ type: 'CLOSE_TRANSPORT_NOTIFICATION' });
@@ -2311,7 +2722,13 @@ export default function Entregas() {
 
       await fetchEntregas(true);
       fetchLoteLogs(true);
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.status === 403) {
+        alert(err?.data?.mensagem || err?.message || 'Operação bloqueada pelo controle de jornada.');
+        fetchInfoJornadaLote();
+        fetchPausas();
+        return;
+      }
       console.error('Erro ao finalizar entrega (enfileirando offline):', err);
       enfileirarEventoOffline({
         codigoUsuario: user.codigo,
@@ -2319,7 +2736,6 @@ export default function Entregas() {
         tipoEvento: 'FimEntrega',
         chave,
       });
-      window.dispatchEvent(new CustomEvent('parar-gps'));
       setEntregaEmTransporte(null);
       fetchVersionRef.current++;
       entregasRef.current = listaAtualizada;
@@ -2479,11 +2895,15 @@ export default function Entregas() {
       // Se houve uma nova movimentação do usuário enquanto salvava, aborta
       if (saveVersionRef.current !== currentVersion) return;
 
-      await roteirizarLote(user.idEmpresa, idLote, '0', formHoraSaida, formTempoAtendimento, user.nomeUsuario);
+      const resRotManual = await roteirizarLote(user.idEmpresa, idLote, '0', formHoraSaida, formTempoAtendimento, user.nomeUsuario);
+      if (resRotManual?.cronogramaJornada) {
+        setCronogramaJornada(resRotManual.cronogramaJornada);
+      }
       
       if (saveVersionRef.current !== currentVersion) return;
 
       setIsRouteForced(true);
+      fetchInfoJornadaLote();
 
       // Em vez de refazer o fetch no banco e arriscar ler a view antes da sincronização do SQL Server,
       // buscamos os dados novos e mesclamos os ETAs mantendo a ordem exata da lista do usuário
@@ -3119,11 +3539,19 @@ export default function Entregas() {
               <div>
                 <h1 style={{ fontSize: '1.6rem', fontWeight: 700, color: '#333', margin: 0 }}>Entregas do Lote #{idLote}</h1>
                 <p style={{ fontSize: '0.85rem', color: '#868e96', margin: '4px 0 0 0' }}>Administração, edição e sequenciamento da rota</p>
-                {entregas.length > 0 && entregas[0].HoraSaidaPrevista && (
-                  <p style={{ fontSize: '0.85rem', color: '#2a9d8f', fontWeight: 700, margin: '4px 0 0 0' }}>
-                    Início Previsto: {entregas[0].HoraSaidaPrevista} • Fim Estimado: {formatarHoraFimComData(entregas[0].HoraSaidaPrevista, entregas[0].HoraRetornoPrevista || entregas[entregas.length - 1].HoraEntregaPrevista, formDataLote)} {getTempoTotalTrânsito() && `• Em Trânsito: ${getTempoTotalTrânsito()}`}
-                  </p>
-                )}
+                {entregas.length > 0 && (cronogramaJornada?.horaSaidaInicial || entregas[0].HoraSaidaPrevista) && (() => {
+                  const horaIniCab = cronogramaJornada?.horaSaidaInicial || entregas[0].HoraSaidaPrevista;
+                  const horaFimCab = cronogramaJornada?.horaRetornoBasePrevista || entregas[0].HoraRetornoPrevista || entregas[entregas.length - 1].HoraEntregaPrevista;
+                  const dataFimBadge =
+                    cronogramaJornada && cronogramaJornada.totalDias > 1 && cronogramaJornada.dataFimPrevista
+                      ? ` (${formatarDataISO(cronogramaJornada.dataFimPrevista)})`
+                      : '';
+                  return (
+                    <p style={{ fontSize: '0.85rem', color: '#2a9d8f', fontWeight: 700, margin: '4px 0 0 0' }}>
+                      Início Previsto: {horaIniCab} • Fim Estimado: {dataFimBadge ? `${horaFimCab}${dataFimBadge}` : formatarHoraFimComData(horaIniCab, horaFimCab, formDataLote)} {!dataFimBadge && getTempoTotalTrânsito() && `• Em Trânsito: ${getTempoTotalTrânsito()}`}
+                    </p>
+                  );
+                })()}
                 {pausas.length > 0 && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginTop: '6px', background: '#fef3c7', border: '1px solid #fcd34d', color: '#92400e', padding: '3px 10px', borderRadius: '999px', fontSize: '0.78rem', fontWeight: 700 }}>
                     <Pause size={12} />
@@ -3269,6 +3697,106 @@ export default function Entregas() {
                 <CheckCircle2 size={16} /> {acaoLoteLoading ? 'Finalizando...' : 'Dar Baixa no Lote'}
               </button>
             )}
+          </div>
+        </div>
+
+        {/* Card Compacto: Regras de Jornada da Carga (Admin) */}
+        <div style={{
+          background: '#ffffff',
+          border: '1.5px solid #e9ecef',
+          borderRadius: '14px',
+          padding: '14px 18px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '12px',
+          boxShadow: '0 2px 8px rgba(140, 44, 245, 0.04)',
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.88rem', fontWeight: 800, color: '#1e293b' }}>
+                <Clock size={16} color="#8c2cf5" />
+                Regras de Jornada da Carga
+              </span>
+              {jornadaMotorista?.hoje && (
+                <span style={{ fontSize: '0.75rem', fontWeight: 600, color: '#64748b', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '999px', padding: '2px 10px' }}>
+                  Expediente: {jornadaMotorista.hoje.ativo ? `${jornadaMotorista.hoje.inicio}–${jornadaMotorista.hoje.fim}` : 'Folga hoje'}
+                  {jornadaMotorista.hoje.almocoInicio && jornadaMotorista.hoje.almocoFim
+                    ? ` • Almoço: ${jornadaMotorista.hoje.almocoInicio}–${jornadaMotorista.hoje.almocoFim} (${jornadaMotorista.hoje.duracaoAlmocoMin} min)`
+                    : ''}
+                  {jornadaMotorista.personalizada ? ' (Personalizada)' : ' (Padrão)'}
+                </span>
+              )}
+              {cronogramaJornada && (
+                <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#7e22ce', background: '#f3e8ff', borderRadius: '999px', padding: '2px 10px' }}>
+                  {cronogramaJornada.distanciaTotalKm.toFixed(1)} km totais
+                  {cronogramaJornada.totalDias > 1 ? ` • ${cronogramaJornada.totalDias} dias` : ''}
+                </span>
+              )}
+            </div>
+            {salvandoJornadaLote && (
+              <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#8c2cf5', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                <Loader2 size={13} className="spinner" /> Salvando...
+              </span>
+            )}
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '10px' }}>
+            {[
+              {
+                key: 'PermiteIniciarAntes' as const,
+                label: 'Permite iniciar entrega antes?',
+                value: permiteIniciarAntes,
+                desc: 'Libera início antes do expediente do motorista',
+              },
+              {
+                key: 'PermiteFinalizarAlmocoAntes' as const,
+                label: 'Permite finalizar almoço antes?',
+                value: permiteFinalizarAlmocoAntes,
+                desc: 'Permite retomar antes de completar o tempo de almoço',
+              },
+              {
+                key: 'PermiteEntregarPosExpediente' as const,
+                label: 'Permite entregar fora de expediente?',
+                value: permiteEntregarPosExpediente,
+                desc: 'Continua entregas no mesmo dia após o fim do expediente',
+              },
+            ].map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                disabled={salvandoJornadaLote}
+                onClick={() => handleToggleJornadaFlag(item.key, !item.value)}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  textAlign: 'left',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: item.value ? '1.5px solid #8c2cf5' : '1.5px solid #e2e8f0',
+                  background: item.value ? '#faf5ff' : '#f8fafc',
+                  cursor: salvandoJornadaLote ? 'wait' : 'pointer',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#1e293b' }}>{item.label}</div>
+                  <div style={{ fontSize: '0.7rem', color: '#64748b', marginTop: '2px' }}>{item.desc}</div>
+                </div>
+                <span style={{
+                  padding: '3px 10px',
+                  borderRadius: '999px',
+                  fontSize: '0.72rem',
+                  fontWeight: 800,
+                  flexShrink: 0,
+                  background: item.value ? '#8c2cf5' : '#e2e8f0',
+                  color: item.value ? '#ffffff' : '#475569',
+                }}>
+                  {item.value ? 'Sim' : 'Não'}
+                </span>
+              </button>
+            ))}
           </div>
         </div>
 
@@ -3497,146 +4025,408 @@ export default function Entregas() {
                     </tr>
                   </thead>
                   <tbody>
-                    {entregas.map((ent, idx) => {
-                      const status = (ent.StatusEntrega || 'Pendente').toLowerCase();
-                      let badgeBg = '#f1f3f5';
-                      let badgeColor = '#495057';
-                      let statusText = 'Pendente';
+                    {(() => {
+                      const eventosTimeline = cronogramaJornada?.eventosLinhaDoTempo || [];
+                      const usarTimeline =
+                        eventosTimeline.length > 0 &&
+                        cronogramaJornada &&
+                        cronogramaJornada.itens.length === entregas.length;
 
-                      if (isStatusNaoEntregue(status)) {
-                        badgeBg = '#fee2e2';
-                        badgeColor = '#b91c1c';
-                        statusText = 'Não Entregue';
-                      } else if (isStatusEmTransporte(status)) {
-                        badgeBg = '#e3fafc';
-                        badgeColor = '#0c8599';
-                        statusText = 'Em Transporte';
-                      } else if (isStatusEntregue(status)) {
-                        badgeBg = 'rgba(42, 157, 143, 0.1)';
-                        badgeColor = '#2a9d8f';
-                        statusText = 'Entregue';
-                      }
-                      const isEntregue = statusText === 'Entregue';
+                      const renderLinhaEntregaAdmin = (ent: any, idx: number, cronItem?: any) => {
+                        const status = (ent.StatusEntrega || 'Pendente').toLowerCase();
+                        let badgeBg = '#f1f3f5';
+                        let badgeColor = '#495057';
+                        let statusText = 'Pendente';
 
-                      return (
-                        <tr 
-                          key={getEntregaKey(ent, idx)} 
-                          draggable={!isEntregue}
-                          onDragStart={(e) => handleDragStart(e, idx)}
-                          onDragOver={(e) => handleDragOver(e, idx)}
-                          onDragEnd={handleDragEnd}
-                          style={{ 
-                            borderBottom: '1px solid #f1f3f5',
-                            cursor: isEntregue ? 'default' : 'grab',
-                            opacity: isEntregue ? 0.65 : 1,
-                            background: draggedIndex === idx ? '#f8f9fe' : '#ffffff'
-                          }}
-                        >
-                          <td style={{ padding: '10px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#495057' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              {isAdm && !isEntregue && (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                                  <button
-                                    onClick={(e) => { e.stopPropagation(); handleMoveUp(idx); }}
-                                    disabled={idx === 0}
-                                    title="Mover para cima"
-                                    style={{
-                                      border: 'none',
-                                      background: 'transparent',
-                                      cursor: idx === 0 ? 'default' : 'pointer',
-                                      opacity: idx === 0 ? 0.2 : 0.7,
-                                      padding: 0,
-                                      display: 'flex'
-                                    }}
-                                  >
-                                    <ArrowUp size={12} color="#8c2cf5" />
-                                  </button>
-                                  <button
-                                    onClick={(e) => { e.stopPropagation(); handleMoveDown(idx); }}
-                                    disabled={idx === entregas.length - 1}
-                                    title="Mover para baixo"
-                                    style={{
-                                      border: 'none',
-                                      background: 'transparent',
-                                      cursor: idx === entregas.length - 1 ? 'default' : 'pointer',
-                                      opacity: idx === entregas.length - 1 ? 0.2 : 0.7,
-                                      padding: 0,
-                                      display: 'flex'
-                                    }}
-                                  >
-                                    <ArrowDown size={12} color="#8c2cf5" />
-                                  </button>
+                        if (isStatusNaoEntregue(status)) {
+                          badgeBg = '#fee2e2';
+                          badgeColor = '#b91c1c';
+                          statusText = 'Não Entregue';
+                        } else if (isStatusEmTransporte(status)) {
+                          badgeBg = '#e3fafc';
+                          badgeColor = '#0c8599';
+                          statusText = 'Em Transporte';
+                        } else if (isStatusEntregue(status)) {
+                          badgeBg = 'rgba(42, 157, 143, 0.1)';
+                          badgeColor = '#2a9d8f';
+                          statusText = 'Entregue';
+                        }
+                        const isEntregue = statusText === 'Entregue';
+                        const almocoEmbutido = cronItem?.pausaAlmocoEmbutida || null;
+                        const dataExibida = cronItem?.dataPrevistaBR || ent.DataEntrega || 'N/A';
+                        const horaChegadaExibida = cronItem?.horaChegada || ent.HoraEntregaPrevista || 'N/A';
+                        const tempoViagemExibido =
+                          cronItem && cronItem.tempoViagemMin !== undefined
+                            ? (cronItem.tempoViagemMin >= 60
+                                ? `${Math.floor(cronItem.tempoViagemMin / 60)}h ${cronItem.tempoViagemMin % 60}m`
+                                : `${cronItem.tempoViagemMin} min`)
+                            : (ent.TempoPrevistoEntrega || 'N/A');
+
+                        const rows: any[] = [];
+
+                        rows.push(
+                          <tr
+                            key={getEntregaKey(ent, idx)}
+                            draggable={!isEntregue}
+                            onDragStart={(e) => handleDragStart(e, idx)}
+                            onDragOver={(e) => {
+                              if (draggedAlmocoDia !== null) {
+                                e.preventDefault();
+                                return;
+                              }
+                              handleDragOver(e, idx);
+                            }}
+                            onDrop={(e) => {
+                              if (draggedAlmocoDia !== null) {
+                                e.preventDefault();
+                                const diaAlvo = cronItem ? cronItem.diaIndex : draggedAlmocoDia;
+                                setDraggedAlmocoDia(null);
+                                if (cronItem && cronItem.diaIndex !== draggedAlmocoDia) {
+                                  return; // Mantém drag restrito ao mesmo dia do bloco de almoço
+                                }
+                                handleMoverAlmoco(diaAlvo, {
+                                  modo: 'depois',
+                                  numeroPedido: String(ent.NumeroPedido || ''),
+                                  sequencia: idx + 1,
+                                });
+                              }
+                            }}
+                            onDragEnd={handleDragEnd}
+                            style={{
+                              borderBottom: almocoEmbutido ? 'none' : '1px solid #f1f3f5',
+                              cursor: isEntregue ? 'default' : 'grab',
+                              opacity: isEntregue ? 0.65 : 1,
+                              background: draggedIndex === idx ? '#f8f9fe' : '#ffffff',
+                            }}
+                          >
+                            <td style={{ padding: '10px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#495057' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                {isAdm && !isEntregue && (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                    <button
+                                      onClick={(e) => { e.stopPropagation(); handleMoveUp(idx); }}
+                                      disabled={idx === 0}
+                                      title="Mover para cima"
+                                      style={{
+                                        border: 'none',
+                                        background: 'transparent',
+                                        cursor: idx === 0 ? 'default' : 'pointer',
+                                        opacity: idx === 0 ? 0.2 : 0.7,
+                                        padding: 0,
+                                        display: 'flex',
+                                      }}
+                                    >
+                                      <ArrowUp size={12} color="#8c2cf5" />
+                                    </button>
+                                    <button
+                                      onClick={(e) => { e.stopPropagation(); handleMoveDown(idx); }}
+                                      disabled={idx === entregas.length - 1}
+                                      title="Mover para baixo"
+                                      style={{
+                                        border: 'none',
+                                        background: 'transparent',
+                                        cursor: idx === entregas.length - 1 ? 'default' : 'pointer',
+                                        opacity: idx === entregas.length - 1 ? 0.2 : 0.7,
+                                        padding: 0,
+                                        display: 'flex',
+                                      }}
+                                    >
+                                      <ArrowDown size={12} color="#8c2cf5" />
+                                    </button>
+                                  </div>
+                                )}
+                                <span style={{
+                                  background: '#8c2cf5',
+                                  color: '#ffffff',
+                                  borderRadius: '50%',
+                                  width: '24px',
+                                  height: '24px',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  fontSize: '0.78rem',
+                                  fontWeight: 700,
+                                }}>
+                                  {idx + 1}
+                                </span>
+                              </div>
+                            </td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 600 }}>{ent.NumeroPedido || 'N/A'}</td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.NrNotaFiscal || 'N/A'}</td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#8c2cf5' }}>
+                              <div>{ent.NomeCliente || 'N/A'}</div>
+                              {almocoEmbutido && (
+                                <span style={{ display: 'inline-block', marginTop: '3px', fontSize: '0.7rem', fontWeight: 700, background: '#fef3c7', color: '#92400e', padding: '1px 7px', borderRadius: '999px' }}>
+                                  Saída: {cronItem.horaSaidaTrecho} • Almoço no percurso ({almocoEmbutido.subNumero})
+                                </span>
+                              )}
+                            </td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.EnderecoEntrega || 'N/A'}</td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.Bairro || 'N/A'}</td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.Cidade || 'N/A'}</td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: cronItem?.diaIndex > 0 ? '#7e22ce' : '#495057', fontWeight: cronItem?.diaIndex > 0 ? 700 : 400 }}>
+                              {dataExibida}
+                            </td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.82rem', color: (ent.HoraRecebimentoInicio1 || ent.HoraRecebimentoInicio2 || ent.HoraEntregaExigida) ? '#e67700' : '#adb5bd', fontWeight: 600 }}>
+                              {(() => {
+                                const w1 = (ent.HoraRecebimentoInicio1 && ent.HoraRecebimentoFim1)
+                                  ? `${ent.HoraRecebimentoInicio1}-${ent.HoraRecebimentoFim1}`
+                                  : '';
+                                const w2 = (ent.HoraRecebimentoInicio2 && ent.HoraRecebimentoFim2)
+                                  ? `${ent.HoraRecebimentoInicio2}-${ent.HoraRecebimentoFim2}`
+                                  : '';
+                                if (w1 && w2) return `${w1} | ${w2}`;
+                                if (w1) return w1;
+                                if (w2) return w2;
+                                return ent.HoraEntregaExigida || '—';
+                              })()}
+                            </td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#6c757d', fontWeight: 600 }}>{tempoViagemExibido}</td>
+                            <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 600, color: checkIsLate(ent, cronItem?.horaChegada) ? '#e63946' : '#2a9d8f' }}>
+                              <div>
+                                {horaChegadaExibida}
+                                {checkIsLate(ent, cronItem?.horaChegada) && (
+                                  <span title="Atraso previsto" style={{ marginLeft: '4px', fontSize: '0.7rem' }}>⚠️</span>
+                                )}
+                              </div>
+                              {cronItem?.horaFim && (
+                                <div style={{ fontSize: '0.7rem', color: '#64748b', fontWeight: 500 }}>
+                                  Término: {cronItem.horaFim}
                                 </div>
                               )}
-                              <span style={{
-                                background: '#8c2cf5',
-                                color: '#ffffff',
-                                borderRadius: '50%',
-                                width: '24px',
-                                height: '24px',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                fontSize: '0.78rem',
-                                fontWeight: 700
-                              }}>
-                                {idx + 1}
+                            </td>
+                            <td style={{ padding: '14px 8px' }}>
+                              <span style={{ background: badgeBg, color: badgeColor, fontSize: '0.75rem', fontWeight: 600, padding: '4px 10px', borderRadius: '20px' }}>
+                                {statusText}
                               </span>
-                            </div>
-                          </td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 600 }}>{ent.NumeroPedido || 'N/A'}</td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.NrNotaFiscal || 'N/A'}</td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#8c2cf5' }}>{ent.NomeCliente || 'N/A'}</td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.EnderecoEntrega || 'N/A'}</td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.Bairro || 'N/A'}</td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.Cidade || 'N/A'}</td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#495057' }}>{ent.DataEntrega || 'N/A'}</td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.82rem', color: (ent.HoraRecebimentoInicio1 || ent.HoraRecebimentoInicio2 || ent.HoraEntregaExigida) ? '#e67700' : '#adb5bd', fontWeight: 600 }}>
-                            {(() => {
-                              const w1 = (ent.HoraRecebimentoInicio1 && ent.HoraRecebimentoFim1)
-                                ? `${ent.HoraRecebimentoInicio1}-${ent.HoraRecebimentoFim1}`
-                                : '';
-                              const w2 = (ent.HoraRecebimentoInicio2 && ent.HoraRecebimentoFim2)
-                                ? `${ent.HoraRecebimentoInicio2}-${ent.HoraRecebimentoFim2}`
-                                : '';
-                              
-                              if (w1 && w2) return `${w1} | ${w2}`;
-                              if (w1) return w1;
-                              if (w2) return w2;
-                              return ent.HoraEntregaExigida || '—';
-                            })()}
-                          </td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#6c757d', fontWeight: 600 }}>{ent.TempoPrevistoEntrega || 'N/A'}</td>
-                          <td style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 600, color: checkIsLate(ent) ? '#e63946' : '#2a9d8f' }}>
-                            {ent.HoraEntregaPrevista || 'N/A'}
-                            {checkIsLate(ent) && (
-                              <span title="Atraso previsto" style={{ marginLeft: '4px', fontSize: '0.7rem' }}>⚠️</span>
-                            )}
-                          </td>
-                          <td style={{ padding: '14px 8px' }}>
-                            <span style={{ background: badgeBg, color: badgeColor, fontSize: '0.75rem', fontWeight: 600, padding: '4px 10px', borderRadius: '20px' }}>
-                              {statusText}
-                            </span>
-                          </td>
-                          <td style={{ padding: '14px 8px', textAlign: 'center' }}>
-                            <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
-                              <button 
-                                onClick={() => handleOpenEdit(ent)}
-                                style={{ background: '#f1f3f5', border: 'none', color: '#495057', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
-                              >
-                                <Edit size={12} /> Editar
-                              </button>
-                              <button 
-                                onClick={() => handleDelete(ent)}
-                                style={{ background: '#fff5f5', border: 'none', color: '#e63946', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
-                              >
-                                <Trash2 size={12} /> Excluir
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
+                            </td>
+                            <td style={{ padding: '14px 8px', textAlign: 'center' }}>
+                              <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
+                                <button
+                                  onClick={() => handleOpenEdit(ent)}
+                                  style={{ background: '#f1f3f5', border: 'none', color: '#495057', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                                >
+                                  <Edit size={12} /> Editar
+                                </button>
+                                <button
+                                  onClick={() => handleDelete(ent)}
+                                  style={{ background: '#fff5f5', border: 'none', color: '#e63946', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                                >
+                                  <Trash2 size={12} /> Excluir
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+
+                        // Sub-bloco amarelo embutido quando o almoço cai no meio da entrega N ({N}.1 Pausa Almoço + Continuação)
+                        if (almocoEmbutido) {
+                          rows.push(
+                            <tr
+                              key={`almoco-emb-${getEntregaKey(ent, idx)}`}
+                              draggable
+                              onDragStart={(e) => {
+                                e.dataTransfer.setData('text/plain', String(almocoEmbutido.diaIndex));
+                                e.dataTransfer.effectAllowed = 'move';
+                                setDraggedAlmocoDia(almocoEmbutido.diaIndex);
+                              }}
+                              onDragEnd={() => setDraggedAlmocoDia(null)}
+                              style={{ background: '#fef9c3', borderBottom: '1px solid #fde047', cursor: 'grab' }}
+                            >
+                              <td colSpan={13} style={{ padding: '10px 14px' }}>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#854d0e', fontWeight: 800, fontSize: '0.84rem' }}>
+                                      <span style={{ background: '#f59e0b', color: '#ffffff', padding: '2px 8px', borderRadius: '999px', fontSize: '0.72rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                        <Utensils size={11} /> {almocoEmbutido.subNumero}
+                                      </span>
+                                      <span>Pausa Almoço ({almocoEmbutido.inicio} – {almocoEmbutido.fim}) • {almocoEmbutido.duracaoMin} min</span>
+                                      <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#a16207' }}>
+                                        (no meio da entrega #{idx + 1} — não altera km nem trajeto)
+                                      </span>
+                                    </div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                      <button
+                                        type="button"
+                                        disabled={salvandoJornadaLote}
+                                        onClick={() =>
+                                          handleMoverAlmoco(almocoEmbutido.diaIndex, {
+                                            modo: 'antes',
+                                            numeroPedido: String(ent.NumeroPedido || ''),
+                                            sequencia: idx + 1,
+                                          })
+                                        }
+                                        style={{ background: '#ffffff', border: '1px solid #f59e0b', color: '#92400e', padding: '4px 9px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                      >
+                                        <ArrowUp size={12} /> Antes da #{idx + 1}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={salvandoJornadaLote}
+                                        onClick={() =>
+                                          handleMoverAlmoco(almocoEmbutido.diaIndex, {
+                                            modo: 'depois',
+                                            numeroPedido: String(ent.NumeroPedido || ''),
+                                            sequencia: idx + 1,
+                                          })
+                                        }
+                                        style={{ background: '#ffffff', border: '1px solid #f59e0b', color: '#92400e', padding: '4px 9px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                      >
+                                        <ArrowDown size={12} /> Depois da #{idx + 1}
+                                      </button>
+                                    </div>
+                                  </div>
+                                  <div style={{ fontSize: '0.76rem', color: '#713f12', paddingLeft: '4px', fontWeight: 600 }}>
+                                    ↳ <strong>{idx + 1} — Continuação ({ent.NomeCliente || 'Entrega'})</strong>: chegada prevista às <strong>{cronItem.horaChegada}</strong> • término às <strong>{cronItem.horaFim}</strong>
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        return rows;
+                      };
+
+                      if (!usarTimeline) {
+                        return entregas.map((ent, idx) => renderLinhaEntregaAdmin(ent, idx));
+                      }
+
+                      return eventosTimeline.flatMap((ev, evIdx) => {
+                        if (ev.tipo === 'ENTREGA') {
+                          const idx = ev.ordem - 1;
+                          const ent = entregas[idx];
+                          if (!ent) return [];
+                          return renderLinhaEntregaAdmin(ent, idx, ev.entrega);
+                        }
+
+                        if (ev.tipo === 'ALMOCO') {
+                          const itensDoMesmoDia = (cronogramaJornada?.itens || []).filter(
+                            (it) => it.diaIndex === ev.diaIndex
+                          );
+                          const refSeq = ev.referenciaSequencia || itensDoMesmoDia[0]?.ordem || 1;
+                          const posNoDia = itensDoMesmoDia.findIndex((it) => it.ordem === refSeq);
+                          const idxNoDia = posNoDia >= 0 ? posNoDia : 0;
+                          const itemAtualDia = itensDoMesmoDia[idxNoDia];
+                          const itemAnteriorDia = idxNoDia > 0 ? itensDoMesmoDia[idxNoDia - 1] : null;
+                          const itemProximoDia =
+                            idxNoDia >= 0 && idxNoDia < itensDoMesmoDia.length - 1
+                              ? itensDoMesmoDia[idxNoDia + 1]
+                              : null;
+
+                          const moverParaCima = () => {
+                            if (ev.modo === 'depois' && itemAtualDia) {
+                              handleMoverAlmoco(ev.diaIndex, {
+                                modo: 'antes',
+                                numeroPedido: String(itemAtualDia.numeroPedido || ''),
+                                sequencia: itemAtualDia.ordem,
+                              });
+                            } else if (itemAnteriorDia) {
+                              handleMoverAlmoco(ev.diaIndex, {
+                                modo: 'antes',
+                                numeroPedido: String(itemAnteriorDia.numeroPedido || ''),
+                                sequencia: itemAnteriorDia.ordem,
+                              });
+                            }
+                          };
+                          const moverParaBaixo = () => {
+                            if ((ev.modo === 'antes' || ev.modo === 'auto') && itemAtualDia) {
+                              handleMoverAlmoco(ev.diaIndex, {
+                                modo: 'depois',
+                                numeroPedido: String(itemAtualDia.numeroPedido || ''),
+                                sequencia: itemAtualDia.ordem,
+                              });
+                            } else if (itemProximoDia) {
+                              handleMoverAlmoco(ev.diaIndex, {
+                                modo: 'depois',
+                                numeroPedido: String(itemProximoDia.numeroPedido || ''),
+                                sequencia: itemProximoDia.ordem,
+                              });
+                            }
+                          };
+                          const podeSubir = (ev.modo === 'depois' && Boolean(itemAtualDia)) || Boolean(itemAnteriorDia);
+                          const podeDescer = (ev.modo !== 'depois' && Boolean(itemAtualDia)) || Boolean(itemProximoDia);
+
+                          return [
+                            <tr
+                              key={`almoco-bloco-${ev.diaIndex}-${evIdx}`}
+                              draggable
+                              onDragStart={(e) => {
+                                e.dataTransfer.setData('text/plain', String(ev.diaIndex));
+                                e.dataTransfer.effectAllowed = 'move';
+                                setDraggedAlmocoDia(ev.diaIndex);
+                              }}
+                              onDragEnd={() => setDraggedAlmocoDia(null)}
+                              style={{ background: '#fef08a', borderTop: '1.5px solid #eab308', borderBottom: '1.5px solid #eab308', cursor: 'grab' }}
+                            >
+                              <td colSpan={13} style={{ padding: '10px 14px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#713f12', fontWeight: 800, fontSize: '0.84rem' }}>
+                                    <span style={{ background: '#d97706', color: '#ffffff', padding: '3px 9px', borderRadius: '999px', fontSize: '0.72rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                      <Utensils size={12} /> ALMOÇO PREVISTO
+                                    </span>
+                                    <span>{ev.inicio} – {ev.fim} ({ev.duracaoMin} min fixos)</span>
+                                    <span style={{ fontSize: '0.73rem', fontWeight: 600, color: '#92400e' }}>
+                                      • {ev.dataPrevistaBR} {ev.modo === 'auto' ? '(automático)' : '(ajustado pelo gestor)'}
+                                    </span>
+                                  </div>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                    <button
+                                      type="button"
+                                      disabled={!podeSubir || salvandoJornadaLote}
+                                      onClick={moverParaCima}
+                                      title="Mover almoço para cima"
+                                      style={{ background: '#ffffff', border: '1px solid #d97706', color: '#92400e', padding: '4px 8px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: podeSubir ? 'pointer' : 'not-allowed', opacity: podeSubir ? 1 : 0.4, display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                                    >
+                                      <ArrowUp size={12} /> Subir
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={!podeDescer || salvandoJornadaLote}
+                                      onClick={moverParaBaixo}
+                                      title="Mover almoço para baixo"
+                                      style={{ background: '#ffffff', border: '1px solid #d97706', color: '#92400e', padding: '4px 8px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: podeDescer ? 'pointer' : 'not-allowed', opacity: podeDescer ? 1 : 0.4, display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                                    >
+                                      <ArrowDown size={12} /> Descer
+                                    </button>
+                                    {ev.modo !== 'auto' && (
+                                      <button
+                                        type="button"
+                                        disabled={salvandoJornadaLote}
+                                        onClick={() => handleMoverAlmoco(ev.diaIndex, null)}
+                                        style={{ background: '#fffbeb', border: '1px solid #b45309', color: '#92400e', padding: '4px 8px', borderRadius: '6px', fontSize: '0.73rem', fontWeight: 700, cursor: 'pointer' }}
+                                      >
+                                        Auto
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>,
+                          ];
+                        }
+
+                        if (ev.tipo === 'FIM_EXPEDIENTE') {
+                          return [
+                            <tr key={`fim-exp-${ev.diaIndex}-${evIdx}`} style={{ background: 'linear-gradient(90deg, #ede9fe 0%, #dbeafe 100%)', borderTop: '2px solid #7c3aed', borderBottom: '2px solid #7c3aed' }}>
+                              <td colSpan={13} style={{ padding: '12px 16px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', color: '#3b0764', fontSize: '0.84rem', fontWeight: 800 }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                    <Moon size={16} color="#6d28d9" />
+                                    <span>Fim de Expediente ({ev.dataFimBR} às {ev.horaFimExpediente}) — Pausa obrigatória para descanso</span>
+                                  </div>
+                                  <span style={{ background: '#ffffff', color: '#5b21b6', border: '1px solid #c4b5fd', padding: '3px 10px', borderRadius: '999px', fontSize: '0.75rem', fontWeight: 700 }}>
+                                    Continuação em {ev.proximaDataBR} às {ev.horaRetomadaComDeslocamento} (expediente {ev.proximoInicioExpediente} + {ev.deslocamentoInicialMin} min desloc.)
+                                  </span>
+                                </div>
+                              </td>
+                            </tr>,
+                          ];
+                        }
+
+                        return [];
+                      });
+                    })()}
                     {pausas.map((p: any) => {
                       const emAndamento = !p.DataHoraFim;
                       const horaIni = formatarHoraISO(p.DataHoraInicioISO, p.DataHoraInicio);
@@ -3677,7 +4467,14 @@ export default function Entregas() {
                           <td style={{ padding: '12px 8px', fontSize: '0.8rem', fontWeight: 800, color: '#92400e' }}>PAUSA</td>
                           <td style={{ padding: '12px 8px', fontSize: '0.82rem', color: '#b45309' }}>—</td>
                           <td style={{ padding: '12px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#78350f' }}>
-                            {p.Motivo}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <span>{p.Motivo}</span>
+                              {formatarDestinoDescanso(p.DestinoDescanso) && (
+                                <span style={{ fontSize: '0.68rem', fontWeight: 800, background: '#ede9fe', color: '#5b21b6', border: '1px solid #c4b5fd', padding: '1px 7px', borderRadius: '999px' }}>
+                                  {formatarDestinoDescanso(p.DestinoDescanso)}
+                                </span>
+                              )}
+                            </div>
                             {p.NomeMotorista ? (
                               <div style={{ fontSize: '0.72rem', fontWeight: 500, color: '#92400e' }}>{p.NomeMotorista}</div>
                             ) : null}
@@ -3839,11 +4636,19 @@ export default function Entregas() {
           <h1 style={{ fontSize: '1.25rem', fontWeight: 600, margin: 0 }}>
             Entregas Pendentes
           </h1>
-          {entregas.length > 0 && entregas[0].HoraSaidaPrevista && (
-            <p style={{ fontSize: '0.75rem', opacity: 0.9, margin: '2px 0 0 0', fontWeight: 600 }}>
-              Início: {entregas[0].HoraSaidaPrevista} • Fim: {formatarHoraFimComData(entregas[0].HoraSaidaPrevista, entregas[0].HoraRetornoPrevista || entregas[entregas.length - 1].HoraEntregaPrevista, formDataLote)} {getTempoTotalTrânsito() && `• Trânsito: ${getTempoTotalTrânsito()}`}
-            </p>
-          )}
+          {entregas.length > 0 && (cronogramaJornada?.horaSaidaInicial || entregas[0].HoraSaidaPrevista) && (() => {
+            const horaIniMob = cronogramaJornada?.horaSaidaInicial || entregas[0].HoraSaidaPrevista;
+            const horaFimMob = cronogramaJornada?.horaRetornoBasePrevista || entregas[0].HoraRetornoPrevista || entregas[entregas.length - 1].HoraEntregaPrevista;
+            const dataFimMob =
+              cronogramaJornada && cronogramaJornada.totalDias > 1 && cronogramaJornada.dataFimPrevista
+                ? ` (${formatarDataISO(cronogramaJornada.dataFimPrevista)})`
+                : '';
+            return (
+              <p style={{ fontSize: '0.75rem', opacity: 0.9, margin: '2px 0 0 0', fontWeight: 600 }}>
+                Início: {horaIniMob} • Fim: {dataFimMob ? `${horaFimMob}${dataFimMob}` : formatarHoraFimComData(horaIniMob, horaFimMob, formDataLote)} {!dataFimMob && getTempoTotalTrânsito() && `• Trânsito: ${getTempoTotalTrânsito()}`}
+              </p>
+            );
+          })()}
         </div>
 
         {/* Badge do lote */}
@@ -3883,7 +4688,7 @@ export default function Entregas() {
         </div>
       )}
 
-      {/* Banner Amarelo Sticky: Em Pausa */}
+      {/* Banner Amarelo Sticky: Em Pausa (com trava de almoço / descanso pós-expediente + atalho Waze/Maps se Base/Casa) */}
       {pausaAtiva && !loteConcluido && (
         <div style={{
           position: 'sticky',
@@ -3894,69 +4699,269 @@ export default function Entregas() {
           color: '#78350f',
           padding: '10px 14px',
           display: 'flex',
+          flexDirection: 'column',
+          gap: '8px',
+          boxShadow: '0 4px 12px rgba(245, 158, 11, 0.18)',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+              <div style={{
+                width: '32px',
+                height: '32px',
+                borderRadius: '10px',
+                background: '#f59e0b',
+                color: '#ffffff',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}>
+                {pausaEhAlmoco ? <Utensils size={16} /> : pausaEhDescansoPosExp ? <Moon size={16} /> : <Pause size={16} />}
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: '0.8rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  <span>EM PAUSA • {pausaAtiva.Motivo}</span>
+                  {formatarDestinoDescanso(pausaAtiva.DestinoDescanso) && (
+                    <span style={{
+                      background: '#ede9fe',
+                      color: '#5b21b6',
+                      border: '1px solid #c4b5fd',
+                      borderRadius: '999px',
+                      padding: '1px 7px',
+                      fontSize: '0.68rem',
+                      fontWeight: 800,
+                    }}>
+                      {formatarDestinoDescanso(pausaAtiva.DestinoDescanso)}
+                    </span>
+                  )}
+                  <span style={{
+                    background: '#ffffff',
+                    color: '#92400e',
+                    border: '1px solid #f59e0b',
+                    borderRadius: '999px',
+                    padding: '1px 8px',
+                    fontSize: '0.72rem',
+                    fontFamily: 'monospace',
+                  }}>
+                    {formatarCronometro(pausaElapsedSec)}
+                  </span>
+                </div>
+                {pausaAtiva.Descricao && (
+                  <div style={{ fontSize: '0.72rem', color: '#92400e', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: '2px' }}>
+                    {pausaAtiva.Descricao}
+                  </div>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={pausaLoading || retomarBloqueado}
+              onClick={handleRetomarPausa}
+              style={{
+                background: retomarBloqueado
+                  ? '#cbd5e1'
+                  : 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                color: retomarBloqueado ? '#475569' : '#ffffff',
+                border: 'none',
+                borderRadius: '10px',
+                padding: '8px 12px',
+                fontSize: '0.74rem',
+                fontWeight: 800,
+                cursor: (pausaLoading || retomarBloqueado) ? 'not-allowed' : 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                flexShrink: 0,
+                boxShadow: retomarBloqueado ? 'none' : '0 2px 8px rgba(16, 185, 129, 0.3)',
+              }}
+            >
+              {retomarBloqueado ? <Lock size={13} /> : <Play size={14} />}
+              {pausaLoading
+                ? '...'
+                : retomarBloqueadoAlmoco
+                  ? `Almoço • ${formatarRegressivo(segundosRestantesAlmoco)}`
+                  : retomarBloqueadoDescanso
+                    ? (estadoExpediente.codigo === 'ANTES_DO_EXPEDIENTE'
+                        ? `Libera em ${formatarRegressivo(estadoExpediente.segundosRestantes)}`
+                        : `Libera ${jornadaMotorista?.proximoDiaUtil?.dataBR || ''} ${jornadaMotorista?.proximoDiaUtil?.inicio || ''}`)
+                    : 'Retomar Rota'}
+            </button>
+          </div>
+
+          {pausaEhDescansoPosExp && (pausaAtiva.DestinoDescanso === 'BASE' || pausaAtiva.DestinoDescanso === 'CASA') && (
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', paddingTop: '4px', borderTop: '1px dashed #f59e0b' }}>
+              <button
+                type="button"
+                onClick={() => abrirNavegacaoDestinoDescanso(pausaAtiva.DestinoDescanso, 'waze')}
+                style={{ flex: 1, background: '#ffffff', color: '#78350f', border: '1px solid #d97706', borderRadius: '8px', padding: '6px 10px', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer' }}
+              >
+                🗺️ Abrir no Waze ({pausaAtiva.DestinoDescanso === 'BASE' ? 'Base' : 'Casa'})
+              </button>
+              <button
+                type="button"
+                onClick={() => abrirNavegacaoDestinoDescanso(pausaAtiva.DestinoDescanso, 'maps')}
+                style={{ flex: 1, background: '#ffffff', color: '#78350f', border: '1px solid #d97706', borderRadius: '8px', padding: '6px 10px', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer' }}
+              >
+                🌍 Google Maps ({pausaAtiva.DestinoDescanso === 'BASE' ? 'Base' : 'Casa'})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Banner de Controle de Expediente — Antes do Início ou Dia sem Expediente */}
+      {!loteConcluido && !pausaAtiva && (estadoExpediente.codigo === 'ANTES_DO_EXPEDIENTE' || estadoExpediente.codigo === 'DIA_SEM_EXPEDIENTE') && (
+        <div style={{
+          background: 'linear-gradient(135deg, #f3e8ff 0%, #ede9fe 100%)',
+          borderBottom: '1.5px solid #8c2cf5',
+          color: '#4c1d95',
+          padding: '12px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '10px',
+        }}>
+          <div style={{ width: '34px', height: '34px', borderRadius: '10px', background: '#8c2cf5', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+            <Lock size={17} />
+          </div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            {estadoExpediente.codigo === 'ANTES_DO_EXPEDIENTE' ? (
+              <>
+                <div style={{ fontSize: '0.82rem', fontWeight: 800 }}>
+                  Expediente inicia às {estadoExpediente.inicioHora} — liberação em {formatarRegressivo(estadoExpediente.segundosRestantes)}
+                </div>
+                <div style={{ fontSize: '0.72rem', color: '#6b21a8', marginTop: '2px' }}>
+                  Novas entregas ficam liberadas 2 min antes do início do expediente (salvo liberação do gestor).
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={{ fontSize: '0.82rem', fontWeight: 800 }}>
+                  Hoje não há expediente cadastrado na sua jornada
+                </div>
+                <div style={{ fontSize: '0.72rem', color: '#6b21a8', marginTop: '2px' }}>
+                  Próximo expediente: {jornadaMotorista?.proximoDiaUtil?.dataBR} às {jornadaMotorista?.proximoDiaUtil?.inicio}.
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Banner de Fim de Expediente — Pós-Expediente */}
+      {!loteConcluido && !pausaAtiva && estadoExpediente.codigo === 'POS_EXPEDIENTE' && !todasTratadas && (
+        <div style={{
+          background: 'linear-gradient(135deg, #fff1f2 0%, #ffe4e6 100%)',
+          borderBottom: '1.5px solid #f43f5e',
+          color: '#881337',
+          padding: '12px 14px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '10px',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div style={{ width: '34px', height: '34px', borderRadius: '10px', background: '#e11d48', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+              <Moon size={17} />
+            </div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: '0.84rem', fontWeight: 800 }}>
+                Fim de Expediente ({estadoExpediente.fimHora})
+              </div>
+              <div style={{ fontSize: '0.73rem', color: '#9f1239', marginTop: '2px', lineHeight: 1.35 }}>
+                {entregaEmTransporte
+                  ? 'Seu expediente encerrou. Conclua a entrega em andamento normalmente — novas entregas estão bloqueadas.'
+                  : 'Expediente encerrado com entregas pendentes. Pause para descanso escolhendo seu destino abaixo.'}
+              </div>
+            </div>
+          </div>
+
+          {!entregaEmTransporte && (
+            <button
+              type="button"
+              onClick={() => {
+                setDescansoNavDestino(null);
+                setShowDescansoModal(true);
+              }}
+              style={{
+                width: '100%',
+                background: 'linear-gradient(135deg, #e11d48 0%, #be123c 100%)',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '10px',
+                padding: '10px 14px',
+                fontSize: '0.82rem',
+                fontWeight: 800,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '6px',
+                boxShadow: '0 3px 10px rgba(225, 29, 72, 0.25)',
+              }}
+            >
+              <Moon size={15} />
+              Pausar para Descanso (Dormir / Base / Casa)
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Sugestão de Almoço (NÃO bloqueante, 1 clique — filtrada pela data atual no fuso da empresa) */}
+      {(() => {
+        const hojeFusoISO = obterHorarioNoFuso(serverNowMs, jornadaMotorista?.fusoHorario).dataISO;
+        const jaFezAlmocoHoje = pausas.some((p: any) => {
+          if (!isMotivoAlmoco(p.Motivo)) return false;
+          const dataPausa =
+            p.DataInicioFusoISO ||
+            (p.SegundosDesdeInicio !== undefined && p.SegundosDesdeInicio !== null
+              ? obterHorarioNoFuso(serverNowMs - Number(p.SegundosDesdeInicio) * 1000, jornadaMotorista?.fusoHorario).dataISO
+              : String(p.DataHoraInicioISO || '').slice(0, 10));
+          return dataPausa === hojeFusoISO;
+        });
+        return (
+          !loteConcluido &&
+          !pausaAtiva &&
+          !todasTratadas &&
+          !estadoExpediente.bloqueado &&
+          estadoExpediente.diaAtivo &&
+          estadoExpediente.almocoInicioMin !== null &&
+          estadoExpediente.agoraMin >= estadoExpediente.almocoInicioMin &&
+          !jaFezAlmocoHoje
+        );
+      })() && (
+        <div style={{
+          background: '#fffbeb',
+          borderBottom: '1.5px solid #fcd34d',
+          color: '#78350f',
+          padding: '10px 14px',
+          display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: '10px',
-          boxShadow: '0 4px 12px rgba(245, 158, 11, 0.18)',
         }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
-            <div style={{
-              width: '32px',
-              height: '32px',
-              borderRadius: '10px',
-              background: '#f59e0b',
-              color: '#ffffff',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              flexShrink: 0,
-            }}>
-              <Pause size={16} />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: '0.8rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                <span>EM PAUSA • {pausaAtiva.Motivo}</span>
-                <span style={{
-                  background: '#ffffff',
-                  color: '#92400e',
-                  border: '1px solid #f59e0b',
-                  borderRadius: '999px',
-                  padding: '1px 8px',
-                  fontSize: '0.72rem',
-                  fontFamily: 'monospace',
-                }}>
-                  {formatarCronometro(pausaElapsedSec)}
-                </span>
-              </div>
-              {pausaAtiva.Descricao && (
-                <div style={{ fontSize: '0.72rem', color: '#92400e', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: '2px' }}>
-                  {pausaAtiva.Descricao}
-                </div>
-              )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+            <Utensils size={16} color="#d97706" style={{ flexShrink: 0 }} />
+            <div style={{ fontSize: '0.76rem', fontWeight: 700, lineHeight: 1.3 }}>
+              Horário de almoço ({estadoExpediente.almocoInicioStr} – {estadoExpediente.almocoFimStr}) — Deseja iniciar a pausa de Alimentação?
             </div>
           </div>
           <button
             type="button"
             disabled={pausaLoading}
-            onClick={handleRetomarPausa}
+            onClick={handleIniciarAlmocoRapido}
             style={{
-              background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+              background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
               color: '#ffffff',
               border: 'none',
-              borderRadius: '10px',
-              padding: '8px 12px',
-              fontSize: '0.76rem',
+              borderRadius: '9px',
+              padding: '7px 11px',
+              fontSize: '0.74rem',
               fontWeight: 800,
               cursor: pausaLoading ? 'not-allowed' : 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '5px',
+              whiteSpace: 'nowrap',
               flexShrink: 0,
-              boxShadow: '0 2px 8px rgba(16, 185, 129, 0.3)',
             }}
           >
-            <Play size={14} />
-            {pausaLoading ? '...' : 'Retomar Rota'}
+            Iniciar Almoço
           </button>
         </div>
       )}
@@ -4061,225 +5066,343 @@ export default function Entregas() {
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            {entregas.map((entrega, index) => {
-              const rawStatusMob = entrega.StatusEntrega || entrega.SITUACAOENTREGA || '';
-              const isNaoEntregue = isStatusNaoEntregue(rawStatusMob);
-              const isEntregue = isStatusEntregue(rawStatusMob);
-              const isEmTransporte = isStatusEmTransporte(rawStatusMob);
-              const cardKey = getEntregaKey(entrega, index);
-              const isFinalizandoEste = finalizandoKey === cardKey;
+            {(() => {
+              const eventosMob = cronogramaJornada?.eventosLinhaDoTempo || [];
+              const usarCronoMob =
+                eventosMob.length > 0 &&
+                cronogramaJornada &&
+                cronogramaJornada.itens.length === entregas.length;
 
-              return (
-                <div
-                  key={cardKey}
-                  draggable={!isEntregue && (isAdm || permiteRoteirizar)}
-                  onDragStart={(e) => { if (isAdm || permiteRoteirizar) handleDragStart(e, index); }}
-                  onDragOver={(e) => { if (isAdm || permiteRoteirizar) handleDragOver(e, index); }}
-                  onDragEnd={(e) => { if (isAdm || permiteRoteirizar) handleDragEnd(e); }}
-                  style={{
-                    background: isEntregue ? '#f8f9fa' : '#ffffff',
-                    opacity: isEntregue ? 0.65 : 1,
-                    borderRadius: '16px',
-                    padding: '12px',
-                    boxShadow: '0 4px 12px rgba(0,0,0,0.04)',
-                    border: '1.5px solid #eaeaea',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    cursor: !isEntregue && (isAdm || permiteRoteirizar) ? 'grab' : 'default',
-                    userSelect: 'none',
-                    transition: 'all 0.2s ease',
-                  }}
-                >
-                  {/* Detalhes da Entrega */}
-                  <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
-                    {/* Linha 1: Pedido, NF e Badge de Sequência */}
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
-                      <h3 style={{ fontSize: '0.92rem', fontWeight: 700, color: '#1e293b', margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
-                        Pedido: {entrega.NumeroPedido || 'N/A'} • NF: {entrega.NrNotaFiscal || entrega.NRDOCUMENTO || 'N/A'}
-                      </h3>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        {isNaoEntregue && (
-                          <span style={{ fontSize: '0.7rem', background: '#fee2e2', color: '#b91c1c', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
-                            Não Entregue
-                          </span>
-                        )}
-                        {isEmTransporte && (
-                          <span style={{ fontSize: '0.7rem', background: '#e0f2fe', color: '#0369a1', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
-                            Em Transporte
-                          </span>
-                        )}
-                        <span style={{ fontSize: '0.7rem', background: '#f3e8ff', color: '#8c2cf5', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
-                          Seq: {entrega.SequenciaRoteirizada || entrega.SEQUENCIA || index + 1}
-                        </span>
-                      </div>
-                    </div>
-                    
-                    {/* Linha 2: Cliente */}
-                    <p style={{ fontSize: '0.85rem', color: '#8c2cf5', fontWeight: 800, margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
-                      {entrega.NomeCliente || entrega.NOMECLIENTE || 'Cliente'}
-                    </p>
-                    
-                    {/* Linha 3: Endereço completo (Endereço, Bairro, Cidade/UF) */}
-                    <p style={{ fontSize: '0.8rem', color: '#334155', fontWeight: 600, margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
-                      {entrega.EnderecoEntrega || entrega.ENDERECO || 'Não informado'}, {entrega.Bairro || entrega.BAIRRO || ''} - {entrega.Cidade || entrega.CIDADE || ''}/{entrega.UFEntrega || entrega.UF || ''}
-                    </p>
-                    
-                    {/* Linha 4: Data e Chegada */}
-                    <p style={{ fontSize: '0.76rem', color: '#64748b', margin: 0 }}>
-                      {(() => {
-                        const raw = entrega.DataEntrega || entrega.DATAENTREGA || '';
-                        if (!raw) return '';
-                        try {
-                          const parts = raw.split('T')[0].split('-');
-                          if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]} • `;
-                        } catch (e) {}
-                        return raw ? `${raw} • ` : '';
-                      })()}Chegada: {entrega.HoraEntregaPrevista || '--:--'} {entrega.TempoPrevistoEntrega ? (() => {
-                        const t = String(entrega.TempoPrevistoEntrega).trim();
-                        return `(Viagem: ${/(min|h)/i.test(t) ? t : `${t} min`})`;
-                      })() : ''}
-                    </p>
+              const renderCardEntregaMob = (entrega: any, index: number, cronItem?: any) => {
+                const rawStatusMob = entrega.StatusEntrega || entrega.SITUACAOENTREGA || '';
+                const isNaoEntregue = isStatusNaoEntregue(rawStatusMob);
+                const isEntregue = isStatusEntregue(rawStatusMob);
+                const isEmTransporte = isStatusEmTransporte(rawStatusMob);
+                const cardKey = getEntregaKey(entrega, index);
+                const isFinalizandoEste = finalizandoKey === cardKey;
+                const bloqueadoIniciarEste = Boolean(!isAdm && (!jornadaCarregada || estadoExpediente.bloqueado || retomarBloqueadoAlmoco));
+                const bloqueadoFinalizarEste = Boolean(!isEmTransporte && bloqueadoIniciarEste);
+                const almocoEmb = cronItem?.pausaAlmocoEmbutida || null;
 
-                    {isEntregue && (
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '8px', borderTop: '1px dashed #eaeaea', paddingTop: '6px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#2a9d8f', fontWeight: 600, fontSize: '0.85rem' }}>
-                          <CheckCircle2 size={16} /> Entrega Realizada
-                        </div>
-                        {!loteConcluido && (
-                          <button
-                            onClick={() => handleReabrirEntrega(entrega)}
-                            style={{
-                              background: 'none',
-                              border: 'none',
-                              color: '#e63946',
-                              fontSize: '0.8rem',
-                              fontWeight: 700,
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              cursor: 'pointer',
-                              padding: '4px 8px',
-                              borderRadius: '6px',
-                              transition: 'all 0.15s ease',
-                            }}
-                            title="Reabrir Entrega"
-                          >
-                            <RotateCcw size={12} />
-                            Reabrir
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* 3 Botões Empilhados à Direita ou Apenas o de Visualizar se já Realizada */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '12px' }}>
-                    {!isEntregue ? (
-                      <>
-                        {isEmTransporte ? (
-                          /* Botão Vermelho Cancelar Início de Entrega */
-                          <button 
-                            onClick={() => handleCancelarInicio(entrega)}
-                            disabled={isFinalizandoEste}
-                            style={{
-                              background: '#e63946',
-                              color: 'white',
-                              border: 'none',
-                              width: '36px',
-                              height: '36px',
-                              borderRadius: '8px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              cursor: isFinalizandoEste ? 'not-allowed' : 'pointer',
-                              opacity: isFinalizandoEste ? 0.6 : 1,
-                              boxShadow: '0 2px 5px rgba(230, 57, 70, 0.2)'
-                            }}
-                            title="Cancelar início de entrega"
-                          >
-                            <XCircle size={16} />
-                          </button>
-                        ) : (
-                          /* Botão Roxo Iniciar Transporte (GPS Waze) */
-                          <button 
-                            onClick={() => handleIniciarEntrega(entrega)}
-                            disabled={isFinalizandoEste || iniciandoKey === cardKey}
-                            style={{
-                              background: 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
-                              color: 'white',
-                              border: 'none',
-                              width: '36px',
-                              height: '36px',
-                              borderRadius: '8px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              cursor: (isFinalizandoEste || iniciandoKey === cardKey) ? 'wait' : 'pointer',
-                              opacity: isFinalizandoEste ? 0.6 : 1,
-                              boxShadow: '0 2px 5px rgba(140, 44, 245, 0.25)'
-                            }}
-                            title="Iniciar transporte para esta entrega"
-                          >
-                            {iniciandoKey === cardKey ? (
-                              <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
-                            ) : (
-                              <Navigation size={18} />
+                return (
+                  <div
+                    key={cardKey}
+                    draggable={!isEntregue && (isAdm || permiteRoteirizar)}
+                    onDragStart={(e) => { if (isAdm || permiteRoteirizar) handleDragStart(e, index); }}
+                    onDragOver={(e) => { if (isAdm || permiteRoteirizar) handleDragOver(e, index); }}
+                    onDragEnd={(e) => { if (isAdm || permiteRoteirizar) handleDragEnd(e); }}
+                    style={{
+                      background: isEntregue ? '#f8f9fa' : '#ffffff',
+                      opacity: isEntregue ? 0.65 : 1,
+                      borderRadius: '16px',
+                      padding: '12px',
+                      boxShadow: '0 4px 12px rgba(0,0,0,0.04)',
+                      border: '1.5px solid #eaeaea',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '10px',
+                      cursor: !isEntregue && (isAdm || permiteRoteirizar) ? 'grab' : 'default',
+                      userSelect: 'none',
+                      transition: 'all 0.2s ease',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      {/* Detalhes da Entrega */}
+                      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
+                        {/* Linha 1: Pedido, NF e Badge de Sequência */}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
+                          <h3 style={{ fontSize: '0.92rem', fontWeight: 700, color: '#1e293b', margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+                            Pedido: {entrega.NumeroPedido || 'N/A'} • NF: {entrega.NrNotaFiscal || entrega.NRDOCUMENTO || 'N/A'}
+                          </h3>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            {isNaoEntregue && (
+                              <span style={{ fontSize: '0.7rem', background: '#fee2e2', color: '#b91c1c', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
+                                Não Entregue
+                              </span>
                             )}
-                          </button>
-                        )}
+                            {isEmTransporte && (
+                              <span style={{ fontSize: '0.7rem', background: '#e0f2fe', color: '#0369a1', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
+                                Em Transporte
+                              </span>
+                            )}
+                            <span style={{ fontSize: '0.7rem', background: '#f3e8ff', color: '#8c2cf5', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
+                              Seq: {entrega.SequenciaRoteirizada || entrega.SEQUENCIA || index + 1}
+                            </span>
+                          </div>
+                        </div>
 
-                        {/* Botão Verde Finalizar (com proteção anti-duplo-clique) */}
-                        <button 
-                          onClick={() => handleFinalizarEntrega(entrega)}
-                          disabled={isFinalizandoEste}
+                        {/* Linha 2: Cliente */}
+                        <p style={{ fontSize: '0.85rem', color: '#8c2cf5', fontWeight: 800, margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+                          {entrega.NomeCliente || entrega.NOMECLIENTE || 'Cliente'}
+                        </p>
+
+                        {/* Linha 3: Endereço completo */}
+                        <p style={{ fontSize: '0.8rem', color: '#334155', fontWeight: 600, margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+                          {entrega.EnderecoEntrega || entrega.ENDERECO || 'Não informado'}, {entrega.Bairro || entrega.BAIRRO || ''} - {entrega.Cidade || entrega.CIDADE || ''}/{entrega.UFEntrega || entrega.UF || ''}
+                        </p>
+
+                        {/* Linha 4: Data e Chegada */}
+                        <p style={{ fontSize: '0.76rem', color: '#64748b', margin: 0 }}>
+                          {cronItem?.dataPrevistaBR
+                            ? `${cronItem.dataPrevistaBR} • `
+                            : (() => {
+                                const raw = entrega.DataEntrega || entrega.DATAENTREGA || '';
+                                if (!raw) return '';
+                                try {
+                                  const parts = raw.split('T')[0].split('-');
+                                  if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]} • `;
+                                } catch (e) {}
+                                return raw ? `${raw} • ` : '';
+                              })()}
+                          Chegada: {cronItem?.horaChegada || entrega.HoraEntregaPrevista || '--:--'}{' '}
+                          {entrega.TempoPrevistoEntrega ? (() => {
+                            const t = String(entrega.TempoPrevistoEntrega).trim();
+                            return `(Viagem: ${/(min|h)/i.test(t) ? t : `${t} min`})`;
+                          })() : ''}
+                        </p>
+
+                        {isEntregue && (
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '8px', borderTop: '1px dashed #eaeaea', paddingTop: '6px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#2a9d8f', fontWeight: 600, fontSize: '0.85rem' }}>
+                              <CheckCircle2 size={16} /> Entrega Realizada
+                            </div>
+                            {!loteConcluido && (
+                              <button
+                                onClick={() => handleReabrirEntrega(entrega)}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  color: '#e63946',
+                                  fontSize: '0.8rem',
+                                  fontWeight: 700,
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  cursor: 'pointer',
+                                  padding: '4px 8px',
+                                  borderRadius: '6px',
+                                  transition: 'all 0.15s ease',
+                                }}
+                                title="Reabrir Entrega"
+                              >
+                                <RotateCcw size={12} />
+                                Reabrir
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 3 Botões Empilhados à Direita */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '12px' }}>
+                        {!isEntregue ? (
+                          <>
+                            {isEmTransporte ? (
+                              <button
+                                onClick={() => handleCancelarInicio(entrega)}
+                                disabled={isFinalizandoEste}
+                                style={{
+                                  background: '#e63946',
+                                  color: 'white',
+                                  border: 'none',
+                                  width: '36px',
+                                  height: '36px',
+                                  borderRadius: '8px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  cursor: isFinalizandoEste ? 'not-allowed' : 'pointer',
+                                  opacity: isFinalizandoEste ? 0.6 : 1,
+                                  boxShadow: '0 2px 5px rgba(230, 57, 70, 0.2)',
+                                }}
+                                title="Cancelar início de entrega"
+                              >
+                                <XCircle size={16} />
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => handleIniciarEntrega(entrega)}
+                                disabled={isFinalizandoEste || iniciandoKey === cardKey || bloqueadoIniciarEste}
+                                style={{
+                                  background: bloqueadoIniciarEste
+                                    ? '#cbd5e1'
+                                    : 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
+                                  color: bloqueadoIniciarEste ? '#475569' : 'white',
+                                  border: 'none',
+                                  width: '36px',
+                                  height: '36px',
+                                  borderRadius: '8px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  cursor: (isFinalizandoEste || iniciandoKey === cardKey || bloqueadoIniciarEste) ? 'not-allowed' : 'pointer',
+                                  opacity: isFinalizandoEste ? 0.6 : 1,
+                                  boxShadow: bloqueadoIniciarEste ? 'none' : '0 2px 5px rgba(140, 44, 245, 0.25)',
+                                }}
+                                title={
+                                  bloqueadoIniciarEste
+                                    ? (estadoExpediente.codigo === 'ANTES_DO_EXPEDIENTE'
+                                        ? `Expediente inicia às ${estadoExpediente.inicioHora}`
+                                        : estadoExpediente.codigo === 'POS_EXPEDIENTE'
+                                          ? 'Fim de expediente atingido'
+                                          : 'Aguarde liberação da jornada')
+                                    : 'Iniciar transporte para esta entrega'
+                                }
+                              >
+                                {iniciandoKey === cardKey ? (
+                                  <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
+                                ) : bloqueadoIniciarEste ? (
+                                  <Lock size={16} />
+                                ) : (
+                                  <Navigation size={18} />
+                                )}
+                              </button>
+                            )}
+
+                            {/* Botão Verde Finalizar (SEMPRE liberado quando Em Transporte; bloqueado se Pendente fora de expediente/almoço) */}
+                            <button
+                              onClick={() => handleFinalizarEntrega(entrega)}
+                              disabled={isFinalizandoEste || bloqueadoFinalizarEste}
+                              style={{
+                                background: (isFinalizandoEste || bloqueadoFinalizarEste) ? '#cbd5e1' : '#2a9d8f',
+                                color: bloqueadoFinalizarEste ? '#475569' : 'white',
+                                border: 'none',
+                                width: '36px',
+                                height: '36px',
+                                borderRadius: '8px',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                cursor: isFinalizandoEste ? 'wait' : bloqueadoFinalizarEste ? 'not-allowed' : 'pointer',
+                                boxShadow: bloqueadoFinalizarEste ? 'none' : '0 2px 5px rgba(42, 157, 143, 0.2)',
+                              }}
+                              title={bloqueadoFinalizarEste ? 'Aguarde liberação da jornada para realizar esta entrega' : 'Entrega Realizada'}
+                            >
+                              {isFinalizandoEste ? (
+                                <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
+                              ) : (
+                                <Check size={18} />
+                              )}
+                            </button>
+                          </>
+                        ) : null}
+
+                        <button
+                          onClick={() => handleAbrirMapa(entrega)}
                           style={{
-                            background: isFinalizandoEste ? '#94a3b8' : '#2a9d8f',
-                            color: 'white',
-                            border: 'none',
+                            background: '#f1f3f5',
+                            color: '#495057',
+                            border: '1.5px solid #ced4da',
                             width: '36px',
                             height: '36px',
                             borderRadius: '8px',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            cursor: isFinalizandoEste ? 'wait' : 'pointer',
-                            boxShadow: '0 2px 5px rgba(42, 157, 143, 0.2)'
+                            cursor: 'pointer',
                           }}
-                          title="Entrega Realizada"
+                          title="Visualizar Mapa"
                         >
-                          {isFinalizandoEste ? (
-                            <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
-                          ) : (
-                            <Check size={18} />
-                          )}
+                          <List size={16} />
                         </button>
-                      </>
-                    ) : null}
+                      </div>
+                    </div>
 
-                    {/* Botão Cinza Ver no Mapa/Detalhes */}
-                    <button 
-                      onClick={() => handleAbrirMapa(entrega)}
+                    {/* Sub-card amarelo embutido dentro do card da entrega N ({N}.1 Pausa Almoço) */}
+                    {almocoEmb && (
+                      <div style={{
+                        background: '#fef9c3',
+                        border: '1px solid #facc15',
+                        borderRadius: '10px',
+                        padding: '8px 10px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '3px',
+                        fontSize: '0.75rem',
+                        color: '#854d0e',
+                      }}>
+                        <div style={{ fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <Utensils size={12} color="#ca8a04" />
+                          <span>{almocoEmb.subNumero} — Pausa Almoço ({almocoEmb.inicio} – {almocoEmb.fim})</span>
+                        </div>
+                        <div style={{ fontSize: '0.72rem', fontWeight: 600 }}>
+                          Continuação da entrega #{index + 1}: chegada {cronItem.horaChegada} • término {cronItem.horaFim}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              };
+
+              if (!usarCronoMob) {
+                return entregas.map((entrega, index) => renderCardEntregaMob(entrega, index));
+              }
+
+              return eventosMob.map((ev, evIdx) => {
+                if (ev.tipo === 'ENTREGA') {
+                  const idx = ev.ordem - 1;
+                  const ent = entregas[idx];
+                  if (!ent) return null;
+                  return renderCardEntregaMob(ent, idx, ev.entrega);
+                }
+                if (ev.tipo === 'ALMOCO') {
+                  return (
+                    <div
+                      key={`mob-almoco-${ev.diaIndex}-${evIdx}`}
                       style={{
-                        background: '#f1f3f5',
-                        color: '#495057',
-                        border: '1.5px solid #ced4da',
-                        width: '36px',
-                        height: '36px',
-                        borderRadius: '8px',
+                        background: '#fef08a',
+                        border: '1.5px solid #eab308',
+                        borderRadius: '14px',
+                        padding: '10px 14px',
                         display: 'flex',
                         alignItems: 'center',
-                        justifyContent: 'center',
-                        cursor: 'pointer',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        color: '#713f12',
                       }}
-                      title="Visualizar Mapa"
                     >
-                      <List size={16} />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <Utensils size={16} color="#b45309" />
+                        <div>
+                          <div style={{ fontSize: '0.82rem', fontWeight: 800 }}>
+                            Pausa Almoço Prevista ({ev.inicio} – {ev.fim})
+                          </div>
+                          <div style={{ fontSize: '0.72rem', fontWeight: 600, color: '#92400e' }}>
+                            {ev.duracaoMin} min • {ev.dataPrevistaBR}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+                if (ev.tipo === 'FIM_EXPEDIENTE') {
+                  return (
+                    <div
+                      key={`mob-fim-exp-${ev.diaIndex}-${evIdx}`}
+                      style={{
+                        background: 'linear-gradient(135deg, #ede9fe 0%, #dbeafe 100%)',
+                        border: '1.5px solid #7c3aed',
+                        borderRadius: '14px',
+                        padding: '11px 14px',
+                        color: '#3b0764',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '3px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', fontWeight: 800 }}>
+                        <Moon size={15} color="#6d28d9" />
+                        Fim de Expediente ({ev.dataFimBR} às {ev.horaFimExpediente})
+                      </div>
+                      <div style={{ fontSize: '0.73rem', fontWeight: 600, color: '#4c1d95' }}>
+                        Continuação em {ev.proximaDataBR} às {ev.horaRetomadaComDeslocamento} (+{ev.deslocamentoInicialMin} min deslocamento)
+                      </div>
+                    </div>
+                  );
+                }
+                return null;
+              });
+            })()}
 
             {/* Cards Amarelos de Pausas Registradas na Rota (após entregas e antes da base, sem afetar drag-and-drop) */}
             {pausas.length > 0 && (
@@ -4323,6 +5446,19 @@ export default function Entregas() {
                           <span style={{ fontSize: '0.88rem', fontWeight: 800, color: '#78350f' }}>
                             {p.Motivo}
                           </span>
+                          {formatarDestinoDescanso(p.DestinoDescanso) && (
+                            <span style={{
+                              background: '#ede9fe',
+                              color: '#5b21b6',
+                              border: '1px solid #c4b5fd',
+                              fontSize: '0.66rem',
+                              fontWeight: 800,
+                              padding: '2px 7px',
+                              borderRadius: '999px',
+                            }}>
+                              {formatarDestinoDescanso(p.DestinoDescanso)}
+                            </span>
+                          )}
                         </div>
                         {p.Descricao && (
                           <p style={{ margin: 0, fontSize: '0.78rem', color: '#92400e', lineHeight: 1.35 }}>
@@ -4341,24 +5477,31 @@ export default function Entregas() {
                       {emAndamento && !loteConcluido && (
                         <button
                           type="button"
-                          disabled={pausaLoading}
+                          disabled={pausaLoading || retomarBloqueado}
                           onClick={handleRetomarPausa}
                           style={{
-                            background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
-                            color: '#ffffff',
+                            background: retomarBloqueado
+                              ? '#cbd5e1'
+                              : 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                            color: retomarBloqueado ? '#475569' : '#ffffff',
                             border: 'none',
                             borderRadius: '10px',
                             padding: '8px 12px',
-                            fontSize: '0.76rem',
+                            fontSize: '0.74rem',
                             fontWeight: 800,
-                            cursor: pausaLoading ? 'not-allowed' : 'pointer',
+                            cursor: (pausaLoading || retomarBloqueado) ? 'not-allowed' : 'pointer',
                             display: 'inline-flex',
                             alignItems: 'center',
                             gap: '5px',
                             flexShrink: 0,
                           }}
                         >
-                          <Play size={13} /> Retomar
+                          {retomarBloqueado ? <Lock size={13} /> : <Play size={13} />}
+                          {retomarBloqueadoAlmoco
+                            ? `Retomar em ${formatarRegressivo(segundosRestantesAlmoco)}`
+                            : retomarBloqueadoDescanso
+                              ? 'Aguarde expediente'
+                              : 'Retomar'}
                         </button>
                       )}
                     </div>
@@ -4552,12 +5695,12 @@ export default function Entregas() {
         )}
       </div>
 
-      {/* FAB Flutuante Amarelo "Pausar" (vira verde "Retomar • MM:SS" em pausa) — apenas quando lote não concluído */}
+      {/* FAB Flutuante Amarelo "Pausar" (vira verde "Retomar • MM:SS" ou bloqueado no almoço/descanso) */}
       {!loteConcluido && (
         <button
           id="fab-pausar-rota"
           type="button"
-          disabled={pausaLoading}
+          disabled={pausaLoading || Boolean(pausaAtiva && retomarBloqueado)}
           onClick={() => {
             if (pausaAtiva) {
               handleRetomarPausa();
@@ -4573,29 +5716,49 @@ export default function Entregas() {
             bottom: fabBottom,
             zIndex: 8100,
             background: pausaAtiva
-              ? 'linear-gradient(135deg, #10b981 0%, #059669 100%)'
+              ? (retomarBloqueado
+                  ? '#cbd5e1'
+                  : 'linear-gradient(135deg, #10b981 0%, #059669 100%)')
               : 'linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%)',
-            color: pausaAtiva ? '#ffffff' : '#1c1917',
-            border: pausaAtiva ? '1.5px solid rgba(255,255,255,0.35)' : '1.5px solid #d97706',
+            color: pausaAtiva ? (retomarBloqueado ? '#475569' : '#ffffff') : '#1c1917',
+            border: pausaAtiva
+              ? (retomarBloqueado ? '1.5px solid #94a3b8' : '1.5px solid rgba(255,255,255,0.35)')
+              : '1.5px solid #d97706',
             borderRadius: '999px',
             padding: '11px 16px',
-            fontSize: '0.82rem',
+            fontSize: '0.8rem',
             fontWeight: 800,
-            cursor: pausaLoading ? 'not-allowed' : 'pointer',
+            cursor: (pausaLoading || (pausaAtiva && retomarBloqueado)) ? 'not-allowed' : 'pointer',
             display: 'inline-flex',
             alignItems: 'center',
             gap: '7px',
             boxShadow: pausaAtiva
-              ? '0 6px 18px rgba(16, 185, 129, 0.38)'
+              ? (retomarBloqueado ? '0 4px 10px rgba(100,116,139,0.2)' : '0 6px 18px rgba(16, 185, 129, 0.38)')
               : '0 6px 18px rgba(245, 158, 11, 0.42)',
             transition: 'bottom 0.2s ease, transform 0.15s ease',
           }}
         >
           {pausaAtiva ? (
-            <>
-              <Play size={16} />
-              <span>Retomar • {formatarCronometro(pausaElapsedSec)}</span>
-            </>
+            retomarBloqueadoAlmoco ? (
+              <>
+                <Lock size={15} />
+                <span>Almoço • Retomar em {formatarRegressivo(segundosRestantesAlmoco)}</span>
+              </>
+            ) : retomarBloqueadoDescanso ? (
+              <>
+                <Lock size={15} />
+                <span>
+                  {estadoExpediente.codigo === 'ANTES_DO_EXPEDIENTE'
+                    ? `Descanso • ${formatarRegressivo(estadoExpediente.segundosRestantes)}`
+                    : 'Descanso • Aguarde expediente'}
+                </span>
+              </>
+            ) : (
+              <>
+                <Play size={16} />
+                <span>Retomar • {formatarCronometro(pausaElapsedSec)}</span>
+              </>
+            )
           ) : (
             <>
               <Pause size={16} />
@@ -4788,32 +5951,61 @@ export default function Entregas() {
                     <Home size={17} />
                     Iniciar Retorno à Base
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const prox = proximaEntregaModal.proxima;
-                      setProximaEntregaModal(null);
-                      handleIniciarEntrega(prox);
-                    }}
-                    style={{
-                      width: '100%',
-                      background: '#f5f3ff',
-                      color: '#7c3aed',
-                      border: '1.5px solid #c4b5fd',
-                      padding: '12px 16px',
-                      borderRadius: '12px',
-                      fontSize: '0.88rem',
-                      fontWeight: 800,
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '8px',
-                    }}
-                  >
-                    <RotateCcw size={15} />
-                    Retentar entrega
-                  </button>
+                  {!isAdm && estadoExpediente.bloqueado ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProximaEntregaModal(null);
+                        setDescansoNavDestino(null);
+                        setShowDescansoModal(true);
+                      }}
+                      style={{
+                        width: '100%',
+                        background: '#fff1f2',
+                        color: '#be123c',
+                        border: '1.5px solid #fda4af',
+                        padding: '12px 16px',
+                        borderRadius: '12px',
+                        fontSize: '0.88rem',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '8px',
+                      }}
+                    >
+                      <Moon size={15} />
+                      Pausar para Descanso
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const prox = proximaEntregaModal.proxima;
+                        setProximaEntregaModal(null);
+                        handleIniciarEntrega(prox);
+                      }}
+                      style={{
+                        width: '100%',
+                        background: '#f5f3ff',
+                        color: '#7c3aed',
+                        border: '1.5px solid #c4b5fd',
+                        padding: '12px 16px',
+                        borderRadius: '12px',
+                        fontSize: '0.88rem',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '8px',
+                      }}
+                    >
+                      <RotateCcw size={15} />
+                      Retentar entrega
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setProximaEntregaModal(null)}
@@ -4951,7 +6143,12 @@ export default function Entregas() {
                     <button
                       key={motivo}
                       type="button"
-                      onClick={() => setPausaMotivo(motivo)}
+                      onClick={() => {
+                        setPausaMotivo(motivo);
+                        if (isMotivoDescanso(motivo)) {
+                          setPausaDestinoDescanso('DORMIR_PROXIMO');
+                        }
+                      }}
                       style={{
                         padding: '8px 12px',
                         borderRadius: '999px',
@@ -4970,6 +6167,54 @@ export default function Entregas() {
                 })}
               </div>
             </div>
+
+            {isMotivoDescanso(pausaMotivo) && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <label style={{ fontSize: '0.74rem', fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>
+                  Destino do Descanso *
+                </label>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {[
+                    { key: 'DORMIR_PROXIMO' as const, label: 'Dormir em Lugar Próximo', disabled: false, hint: 'Pausa no local atual' },
+                    { key: 'BASE' as const, label: 'Ir para Base', disabled: false, hint: `${jornadaMotorista?.base?.nome || destinoBase.nome} (Waze / Maps)` },
+                    {
+                      key: 'CASA' as const,
+                      label: 'Ir para Casa',
+                      disabled: !jornadaMotorista?.residencia?.temResidencia,
+                      hint: jornadaMotorista?.residencia?.temResidencia
+                        ? (jornadaMotorista.residencia.endereco || 'Abrir Waze / Maps')
+                        : 'Endereço de residência não cadastrado',
+                    },
+                  ].map((opt) => {
+                    const ativo = pausaDestinoDescanso === opt.key && !opt.disabled;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        disabled={opt.disabled}
+                        onClick={() => !opt.disabled && setPausaDestinoDescanso(opt.key)}
+                        style={{
+                          textAlign: 'left',
+                          padding: '9px 12px',
+                          borderRadius: '10px',
+                          border: ativo ? '1.5px solid #7c3aed' : '1.5px solid #e2e8f0',
+                          background: opt.disabled ? '#f1f5f9' : ativo ? '#f5f3ff' : '#f8fafc',
+                          opacity: opt.disabled ? 0.6 : 1,
+                          cursor: opt.disabled ? 'not-allowed' : 'pointer',
+                        }}
+                      >
+                        <div style={{ fontSize: '0.8rem', fontWeight: 800, color: opt.disabled ? '#64748b' : ativo ? '#5b21b6' : '#0f172a' }}>
+                          {opt.label}
+                        </div>
+                        <div style={{ fontSize: '0.7rem', color: opt.disabled ? '#94a3b8' : '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {opt.hint}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
               <label style={{ fontSize: '0.74rem', fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>
@@ -5000,15 +6245,15 @@ export default function Entregas() {
             </div>
 
             <div style={{
-              background: '#fffbeb',
-              border: '1px solid #fde68a',
+              background: '#ecfdf5',
+              border: '1px solid #a7f3d0',
               borderRadius: '10px',
               padding: '10px 12px',
               fontSize: '0.76rem',
-              color: '#92400e',
+              color: '#065f46',
               lineHeight: 1.4,
             }}>
-              O rastreamento GPS será pausado automaticamente e retomado assim que você clicar em <strong>Retomar Rota</strong>.
+              O rastreamento GPS permanece <strong>ativo continuamente</strong> durante a pausa e só é encerrado ao finalizar a rota na base.
             </div>
 
             <div style={{ display: 'flex', gap: '10px', marginTop: '4px' }}>
@@ -5056,6 +6301,285 @@ export default function Entregas() {
                 {pausaLoading ? 'Registrando...' : 'Confirmar Pausa'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Fim de Expediente — Pausar para Descanso (3 opções: Dormir / Base / Casa) */}
+      {showDescansoModal && (
+        <div
+          onClick={() => !descansoLoading && setShowDescansoModal(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.7)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9650,
+            padding: '16px',
+            animation: 'fadeIn 0.2s ease',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: '#ffffff',
+              borderRadius: '20px',
+              width: '100%',
+              maxWidth: '400px',
+              padding: '22px 20px',
+              boxShadow: '0 20px 45px rgba(15, 23, 42, 0.3)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div style={{
+                width: '42px',
+                height: '42px',
+                borderRadius: '12px',
+                background: 'linear-gradient(135deg, #e11d48 0%, #be123c 100%)',
+                color: '#ffffff',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}>
+                <Moon size={20} />
+              </div>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 800, color: '#0f172a' }}>
+                  Fim de Expediente — Descanso
+                </h3>
+                <p style={{ margin: '2px 0 0 0', fontSize: '0.78rem', color: '#64748b' }}>
+                  {descansoNavDestino
+                    ? `Pausa registrada! Escolha o navegador para ir até ${descansoNavDestino === 'BASE' ? 'a Base' : 'sua Casa'}:`
+                    : 'Escolha como deseja encerrar o expediente hoje:'}
+                </p>
+              </div>
+            </div>
+
+            {descansoNavDestino ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{
+                  background: '#ecfdf5',
+                  border: '1px solid #a7f3d0',
+                  borderRadius: '12px',
+                  padding: '10px 12px',
+                  fontSize: '0.78rem',
+                  color: '#065f46',
+                  fontWeight: 600,
+                }}>
+                  Pausa de Descanso iniciada com sucesso. O rastreamento GPS permanece ativo continuamente.
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => abrirNavegacaoDestinoDescanso(descansoNavDestino, 'waze')}
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    background: '#f8fafc',
+                    border: '1.5px solid #e2e8f0',
+                    borderRadius: '12px',
+                    padding: '13px 16px',
+                    cursor: 'pointer',
+                    fontWeight: 700,
+                    color: '#0f172a',
+                    fontSize: '0.88rem',
+                  }}
+                >
+                  <span>🗺️ Abrir no Waze</span>
+                  <span style={{ color: '#8c2cf5' }}>›</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => abrirNavegacaoDestinoDescanso(descansoNavDestino, 'maps')}
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    background: '#f8fafc',
+                    border: '1.5px solid #e2e8f0',
+                    borderRadius: '12px',
+                    padding: '13px 16px',
+                    cursor: 'pointer',
+                    fontWeight: 700,
+                    color: '#0f172a',
+                    fontSize: '0.88rem',
+                  }}
+                >
+                  <span>🌍 Abrir no Google Maps</span>
+                  <span style={{ color: '#8c2cf5' }}>›</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDescansoNavDestino(null);
+                    setShowDescansoModal(false);
+                  }}
+                  style={{
+                    width: '100%',
+                    padding: '11px',
+                    borderRadius: '10px',
+                    border: 'none',
+                    background: '#f1f5f9',
+                    color: '#475569',
+                    fontWeight: 700,
+                    fontSize: '0.84rem',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Fechar
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {/* Opção 1: Dormir em Lugar Próximo */}
+                <button
+                  type="button"
+                  disabled={descansoLoading}
+                  onClick={() => handleConfirmarDescansoFimExpediente('DORMIR_PROXIMO')}
+                  style={{
+                    width: '100%',
+                    textAlign: 'left',
+                    padding: '13px 14px',
+                    borderRadius: '12px',
+                    border: '1.5px solid #e2e8f0',
+                    background: '#f8fafc',
+                    cursor: descansoLoading ? 'wait' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '12px',
+                  }}
+                >
+                  <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#ede9fe', color: '#7c3aed', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <Moon size={18} />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '0.88rem', fontWeight: 800, color: '#0f172a' }}>Dormir em Lugar Próximo</div>
+                    <div style={{ fontSize: '0.73rem', color: '#64748b' }}>Registra pausa de Descanso no local atual</div>
+                  </div>
+                </button>
+
+                {/* Opção 2: Ir para Base */}
+                <button
+                  type="button"
+                  disabled={descansoLoading}
+                  onClick={() => handleConfirmarDescansoFimExpediente('BASE')}
+                  style={{
+                    width: '100%',
+                    textAlign: 'left',
+                    padding: '13px 14px',
+                    borderRadius: '12px',
+                    border: '1.5px solid #bfdbfe',
+                    background: '#eff6ff',
+                    cursor: descansoLoading ? 'wait' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '12px',
+                  }}
+                >
+                  <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#dbeafe', color: '#1d4ed8', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <Home size={18} />
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: '0.88rem', fontWeight: 800, color: '#1e3a8a' }}>Ir para Base</div>
+                    <div style={{ fontSize: '0.73rem', color: '#3b82f6', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {jornadaMotorista?.base?.nome || destinoBase.nome} • Abre Waze / Google Maps
+                    </div>
+                  </div>
+                </button>
+
+                {/* Opção 3: Ir para Casa (desabilitada em cinza se sem residência cadastrada) */}
+                {(() => {
+                  const temCasa = Boolean(jornadaMotorista?.residencia?.temResidencia);
+                  return (
+                    <button
+                      type="button"
+                      disabled={descansoLoading || !temCasa}
+                      onClick={() => temCasa && handleConfirmarDescansoFimExpediente('CASA')}
+                      style={{
+                        width: '100%',
+                        textAlign: 'left',
+                        padding: '13px 14px',
+                        borderRadius: '12px',
+                        border: temCasa ? '1.5px solid #a7f3d0' : '1.5px solid #e2e8f0',
+                        background: temCasa ? '#ecfdf5' : '#f1f5f9',
+                        opacity: temCasa ? 1 : 0.65,
+                        cursor: !temCasa ? 'not-allowed' : descansoLoading ? 'wait' : 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '12px',
+                      }}
+                    >
+                      <div style={{
+                        width: '36px',
+                        height: '36px',
+                        borderRadius: '10px',
+                        background: temCasa ? '#d1fae5' : '#e2e8f0',
+                        color: temCasa ? '#047857' : '#94a3b8',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        flexShrink: 0,
+                      }}>
+                        <Home size={18} />
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: '0.88rem', fontWeight: 800, color: temCasa ? '#065f46' : '#64748b' }}>
+                          Ir para Casa
+                        </div>
+                        <div style={{ fontSize: '0.73rem', color: temCasa ? '#059669' : '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {temCasa
+                            ? (jornadaMotorista?.residencia?.endereco || 'Abrir no Waze / Google Maps')
+                            : 'Endereço de residência não cadastrado'}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })()}
+
+                <div style={{
+                  background: '#ecfdf5',
+                  border: '1px solid #a7f3d0',
+                  borderRadius: '10px',
+                  padding: '8px 10px',
+                  fontSize: '0.73rem',
+                  color: '#065f46',
+                  lineHeight: 1.35,
+                }}>
+                  O rastreamento GPS permanece <strong>ativo continuamente</strong> durante todo o descanso.
+                </div>
+
+                <button
+                  type="button"
+                  disabled={descansoLoading}
+                  onClick={() => setShowDescansoModal(false)}
+                  style={{
+                    width: '100%',
+                    padding: '10px',
+                    borderRadius: '10px',
+                    border: '1.5px solid #e2e8f0',
+                    background: '#ffffff',
+                    color: '#475569',
+                    fontWeight: 700,
+                    fontSize: '0.84rem',
+                    cursor: descansoLoading ? 'not-allowed' : 'pointer',
+                  }}
+                >
+                  Cancelar
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -24,6 +24,11 @@ import logsRoutes, { registrarLogInterno } from './routes/logs.routes';
 import gpsRoutes from './routes/gps.routes';
 import pagamentosRoutes from './routes/pagamentos.routes';
 import { geocodeAddress } from './services/google.service';
+import { sanitizarGradeJornada } from './services/jornada.service';
+import {
+  obterHoraInicioJornadaMotoristaNoDia,
+  validarInicioEntregaNoBanco,
+} from './services/jornada.db';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -640,6 +645,36 @@ app.post('/GravaDataHora', async (req: Request, res: Response) => {
       return res.status(403).json({ sucesso: false, mensagem: 'Você não tem permissão para alterar entregas deste lote.' });
     }
 
+    // Enforcement Server-Side de Jornada (motorista):
+    // - InicioEntrega: sempre valida jornada + pausas obrigatórias
+    // - FimEntrega: se entrega JÁ ESTÁ em transporte/percurso, NUNCA bloqueia; se ainda está Pendente (nunca iniciada), exige validação de jornada!
+    // - LimpaInicioFinalEntrega: nunca bloqueia
+    if (isMotoristaSession(req)) {
+      const statusAtualNorm = String(del.StatusEntrega || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .trim();
+      const estaEmTransporte = ['EM TRANSPORTE', 'EM ROTA', 'EM_ROTA', 'EM ANDAMENTO', 'EM PROGRESSO'].includes(statusAtualNorm);
+      const deveValidarJornada =
+        tipoEvento === 'InicioEntrega' || (tipoEvento === 'FimEntrega' && !estaEmTransporte);
+
+      if (deveValidarJornada) {
+        const valJornada = await validarInicioEntregaNoBanco(pool, idEmpresa, Number(del.IDLote));
+        if (!valJornada.permitido) {
+          return res.status(403).json({
+            sucesso: false,
+            codigo: valJornada.codigo,
+            mensagem: valJornada.mensagem,
+            segundosRestantes: valJornada.segundosRestantes,
+            liberadoEm: valJornada.liberadoEm,
+            liberadoAPartirDe: valJornada.liberadoAPartirDe,
+            fimExpediente: valJornada.fimExpediente,
+          });
+        }
+      }
+    }
+
     let procFalhou = false;
     try {
       await pool.request()
@@ -886,6 +921,15 @@ app.post('/CriaLote', requireAdmin, async (req: Request, res: Response) => {
       .query(`SELECT ISNULL(MAX(IDLote), 100) + 1 AS NovoIDLote FROM startapp_magicroute..Lotes WHERE IDEmpresa = @idEmpresa`);
     const novoIdLote = maxResult.recordset[0].NovoIDLote;
 
+    let horaSaidaInicial = String(req.body.HoraSaidaPrevista || '').trim().slice(0, 10);
+    if (!horaSaidaInicial) {
+      try {
+        horaSaidaInicial = await obterHoraInicioJornadaMotoristaNoDia(pool, idEmpresa, codigoMotorista, null);
+      } catch {
+        horaSaidaInicial = '08:00';
+      }
+    }
+
     await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .input('novoIdLote', sql.Int, novoIdLote)
@@ -894,16 +938,17 @@ app.post('/CriaLote', requireAdmin, async (req: Request, res: Response) => {
       .input('locChegada', sql.Int, codigoLocalChegada)
       .input('codUsu', sql.Int, codigoUsuario)
       .input('codVei', sql.Int, codigoVeiculo)
+      .input('horaSaida', sql.NVarChar(10), horaSaidaInicial)
       .query(`
         INSERT INTO startapp_magicroute..Lotes (
           IDEmpresa, IDLote, DataLote, CodigoMotorista, CodigoLocalSaida, CodigoLocalChegada,
           Observacoes, DataCriacao, CodigoUsuarioCriacao, Situacao, QuantidadeRoteirizacao,
-          StatusRoteirizacao, CodigoVeiculo
+          StatusRoteirizacao, CodigoVeiculo, HoraSaidaPrevista
         ) VALUES (
           @idEmpresa, @novoIdLote, GETDATE(), @codMot,
           @locSaida, @locChegada,
           '', GETDATE(), @codUsu, 'Em Aberto', 0,
-          'Pendente', @codVei
+          'Pendente', @codVei, @horaSaida
         )
       `);
 
@@ -1242,12 +1287,23 @@ app.get('/ListarUsuarios', requireAdmin, async (req: Request, res: Response) => 
     const result = await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .query(`
-        SELECT IDEmpresa, TipoPessoa, Codigo, Nome, Situacao, CPF, RG, CNH, ValidadeCNH, CategoriaCNH, UrlFoto
+        SELECT
+          IDEmpresa, TipoPessoa, Codigo, Nome, Situacao, CPF, RG, CNH, ValidadeCNH, CategoriaCNH, UrlFoto,
+          CAST(ISNULL(JornadaPersonalizada, 0) AS INT) AS JornadaPersonalizada,
+          JornadaJson,
+          EnderecoResidencia,
+          LatitudeResidencia,
+          LongitudeResidencia
         FROM startapp_magicroute..Usuarios
         WHERE IDEmpresa = @idEmpresa
         ORDER BY Nome
       `);
-    res.json(result.recordset || []);
+    const lista = (result.recordset || []).map((u: any) => ({
+      ...u,
+      JornadaPersonalizada: Number(u.JornadaPersonalizada) === 1,
+      Jornada: u.JornadaJson ? sanitizarGradeJornada(u.JornadaJson) : null,
+    }));
+    res.json(lista);
   } catch (err: any) {
     console.error('Erro ao listar usuarios:', err?.message);
     res.status(500).json({ sucesso: false, erro: 'Erro ao listar usuários.' });
@@ -1266,6 +1322,20 @@ app.post('/AdicionarUsuario', requireAdmin, async (req: Request, res: Response) 
   const validadeCnh = String(req.body.ValidadeCNH || '0').trim().slice(0, 30);
   const categoriaCnh = String(req.body.CategoriaCNH || '0').trim().slice(0, 10);
   const urlFoto = req.body.UrlFoto ? String(req.body.UrlFoto) : '';
+
+  const rawJornadaPers = req.body.JornadaPersonalizada;
+  const jornadaPersonalizada =
+    rawJornadaPers === true || rawJornadaPers === 1 || rawJornadaPers === '1' || rawJornadaPers === 'true';
+  const rawJornada = req.body.Jornada !== undefined ? req.body.Jornada : req.body.JornadaJson;
+  const jornadaJsonStr =
+    jornadaPersonalizada && rawJornada !== undefined && rawJornada !== null && rawJornada !== ''
+      ? JSON.stringify(sanitizarGradeJornada(rawJornada))
+      : null;
+
+  const enderecoResidencia = String(req.body.EnderecoResidencia || '').trim().slice(0, 300);
+  let latResidencia = parseOptionalCoordNum(req.body.LatitudeResidencia);
+  let lngResidencia = parseOptionalCoordNum(req.body.LongitudeResidencia);
+  let geocodeAviso: string | undefined;
 
   if (!nome || !senhaPlain) {
     return res.status(400).json({ sucesso: false, erro: 'Nome e Senha são obrigatórios.' });
@@ -1298,6 +1368,24 @@ app.post('/AdicionarUsuario', requireAdmin, async (req: Request, res: Response) 
           });
         }
       }
+    }
+
+    if (enderecoResidencia && (latResidencia === null || lngResidencia === null)) {
+      try {
+        const geo = await geocodeAddress({ endereco: enderecoResidencia, pais: 'Brasil' });
+        if (geo && !isNaN(geo.lat) && !isNaN(geo.lng)) {
+          latResidencia = geo.lat;
+          lngResidencia = geo.lng;
+        } else {
+          geocodeAviso = 'Endereço de residência salvo, mas não foi possível geocodificar automaticamente as coordenadas.';
+        }
+      } catch (geoErr: any) {
+        console.warn('[AdicionarUsuario] Falha ao geocodificar residência:', geoErr?.message);
+        geocodeAviso = 'Endereço de residência salvo, mas houve falha na geocodificação automática.';
+      }
+    } else if (!enderecoResidencia) {
+      latResidencia = null;
+      lngResidencia = null;
     }
 
     const pool = await getPool();
@@ -1333,15 +1421,22 @@ app.post('/AdicionarUsuario', requireAdmin, async (req: Request, res: Response) 
       .input('validadeCnh', sql.VarChar(30), validadeCnh)
       .input('categoriaCnh', sql.VarChar(10), categoriaCnh)
       .input('urlFoto', sql.NVarChar(sql.MAX), urlFoto)
+      .input('jornadaPers', sql.Bit, jornadaPersonalizada ? 1 : 0)
+      .input('jornadaJson', sql.NVarChar(sql.MAX), jornadaJsonStr)
+      .input('endRes', sql.NVarChar(300), enderecoResidencia || null)
+      .input('latRes', sql.Float, latResidencia)
+      .input('lngRes', sql.Float, lngResidencia)
       .query(`
         INSERT INTO startapp_magicroute..Usuarios (
-          IDEmpresa, TipoPessoa, Codigo, Nome, Situacao, Senha, CPF, RG, CNH, ValidadeCNH, CategoriaCNH, UrlFoto
+          IDEmpresa, TipoPessoa, Codigo, Nome, Situacao, Senha, CPF, RG, CNH, ValidadeCNH, CategoriaCNH, UrlFoto,
+          JornadaPersonalizada, JornadaJson, EnderecoResidencia, LatitudeResidencia, LongitudeResidencia
         ) VALUES (
-          @idEmpresa, @tipoPessoa, @codigo, @nome, @situacao, @senha, @cpf, @rg, @cnh, @validadeCnh, @categoriaCnh, @urlFoto
+          @idEmpresa, @tipoPessoa, @codigo, @nome, @situacao, @senha, @cpf, @rg, @cnh, @validadeCnh, @categoriaCnh, @urlFoto,
+          @jornadaPers, @jornadaJson, @endRes, @latRes, @lngRes
         )
       `);
 
-    res.json({ sucesso: true, codigo });
+    res.json({ sucesso: true, codigo, ...(geocodeAviso ? { geocodeAviso } : {}) });
   } catch (err: any) {
     console.error('Erro ao adicionar usuario:', err?.message);
     res.status(500).json({ sucesso: false, erro: 'Erro ao adicionar usuário.' });
@@ -1371,13 +1466,18 @@ app.post('/EditarUsuario', requireAdmin, async (req: Request, res: Response) => 
   try {
     const pool = await getPool();
 
+    const prevRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigoOriginal', sql.Int, codigoOriginal)
+      .input('tipoPessoaOriginal', sql.VarChar(10), tipoPessoaOriginal)
+      .query(`
+        SELECT TOP 1 Situacao, TipoPessoa, EnderecoResidencia, LatitudeResidencia, LongitudeResidencia
+        FROM startapp_magicroute..Usuarios
+        WHERE IDEmpresa = @idEmpresa AND Codigo = @codigoOriginal AND TipoPessoa = @tipoPessoaOriginal
+      `);
+    const prevRow = prevRes.recordset[0];
+
     if (!req.auth?.isSuperAdmin && ['ATIVO', 'A', ''].includes(situacao.trim().toUpperCase())) {
-      const prevRes = await pool.request()
-        .input('idEmpresa', sql.Int, idEmpresa)
-        .input('codigoOriginal', sql.Int, codigoOriginal)
-        .input('tipoPessoaOriginal', sql.VarChar(10), tipoPessoaOriginal)
-        .query(`SELECT TOP 1 Situacao, TipoPessoa FROM startapp_magicroute..Usuarios WHERE IDEmpresa = @idEmpresa AND Codigo = @codigoOriginal AND TipoPessoa = @tipoPessoaOriginal`);
-      const prevRow = prevRes.recordset[0];
       const eraAtivo = prevRow && ['ATIVO', 'A', ''].includes(String(prevRow.Situacao || 'Ativo').trim().toUpperCase());
       const prevTp = String(prevRow?.TipoPessoa || '').toUpperCase();
       const novoTp = tipoPessoa.toUpperCase();
@@ -1435,6 +1535,62 @@ app.post('/EditarUsuario', requireAdmin, async (req: Request, res: Response) => 
       extraSets += ', UrlFoto = @urlFoto';
     }
 
+    if (req.body.JornadaPersonalizada !== undefined) {
+      const rawJP = req.body.JornadaPersonalizada;
+      const jp = rawJP === true || rawJP === 1 || rawJP === '1' || rawJP === 'true';
+      rUp.input('jornadaPers', sql.Bit, jp ? 1 : 0);
+      extraSets += ', JornadaPersonalizada = @jornadaPers';
+
+      const rawJ = req.body.Jornada !== undefined ? req.body.Jornada : req.body.JornadaJson;
+      if (jp && rawJ !== undefined && rawJ !== null && rawJ !== '') {
+        rUp.input('jornadaJson', sql.NVarChar(sql.MAX), JSON.stringify(sanitizarGradeJornada(rawJ)));
+        extraSets += ', JornadaJson = @jornadaJson';
+      } else if (!jp) {
+        rUp.input('jornadaJson', sql.NVarChar(sql.MAX), null);
+        extraSets += ', JornadaJson = @jornadaJson';
+      }
+    }
+
+    let geocodeAviso: string | undefined;
+    if (req.body.EnderecoResidencia !== undefined) {
+      const endNovo = String(req.body.EnderecoResidencia || '').trim().slice(0, 300);
+      const endAntigo = String(prevRow?.EnderecoResidencia || '').trim();
+      let latRes = parseOptionalCoordNum(req.body.LatitudeResidencia);
+      let lngRes = parseOptionalCoordNum(req.body.LongitudeResidencia);
+
+      if (!endNovo) {
+        latRes = null;
+        lngRes = null;
+      } else {
+        const endMudou = endNovo.toLowerCase() !== endAntigo.toLowerCase();
+        if (!endMudou && latRes === null && lngRes === null) {
+          latRes = parseOptionalCoordNum(prevRow?.LatitudeResidencia);
+          lngRes = parseOptionalCoordNum(prevRow?.LongitudeResidencia);
+        }
+        if (endMudou || latRes === null || lngRes === null) {
+          try {
+            const geo = await geocodeAddress({ endereco: endNovo, pais: 'Brasil' });
+            if (geo && !isNaN(geo.lat) && !isNaN(geo.lng)) {
+              latRes = geo.lat;
+              lngRes = geo.lng;
+            } else {
+              latRes = null;
+              lngRes = null;
+              geocodeAviso = 'Endereço de residência salvo, mas não foi possível geocodificar automaticamente as coordenadas.';
+            }
+          } catch (geoErr: any) {
+            console.warn('[EditarUsuario] Falha ao geocodificar residência:', geoErr?.message);
+            geocodeAviso = 'Endereço de residência salvo, mas houve falha na geocodificação automática.';
+          }
+        }
+      }
+
+      rUp.input('endRes', sql.NVarChar(300), endNovo || null);
+      rUp.input('latRes', sql.Float, latRes);
+      rUp.input('lngRes', sql.Float, lngRes);
+      extraSets += ', EnderecoResidencia = @endRes, LatitudeResidencia = @latRes, LongitudeResidencia = @lngRes';
+    }
+
     await rUp.query(`
       UPDATE startapp_magicroute..Usuarios
       SET Codigo = @novoCodigo,
@@ -1450,7 +1606,7 @@ app.post('/EditarUsuario', requireAdmin, async (req: Request, res: Response) => 
       WHERE IDEmpresa = @idEmpresa AND Codigo = @codigoOriginal AND TipoPessoa = @tipoPessoaOriginal
     `);
 
-    res.json({ sucesso: true });
+    res.json({ sucesso: true, ...(geocodeAviso ? { geocodeAviso } : {}) });
   } catch (err: any) {
     console.error('Erro ao editar usuario:', err?.message);
     res.status(500).json({ sucesso: false, erro: 'Erro ao editar usuário.' });
@@ -1895,6 +2051,57 @@ async function startServer() {
       console.log('✅ Migração de banco: Tabela LotesPausas e índice IX_LotesPausas_Empresa_Lote verificados/criados.');
     } catch (pausaMigErr) {
       console.error('⚠️ Falha ao verificar/criar tabela LotesPausas:', pausaMigErr);
+    }
+
+    // Migração de banco: Controle de Jornada do Motorista (Empresas, Usuarios, Lotes, LotesPausas)
+    try {
+      await pool.request().query(`
+        -- 1. Empresas: JornadaPadraoJson e FusoHorario
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Empresas') AND name = 'JornadaPadraoJson')
+          ALTER TABLE startapp_magicroute..Empresas ADD JornadaPadraoJson NVARCHAR(MAX) NULL;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Empresas') AND name = 'FusoHorario')
+          ALTER TABLE startapp_magicroute..Empresas ADD FusoHorario NVARCHAR(60) NULL;
+
+        -- 2. Usuarios: JornadaPersonalizada, JornadaJson, EnderecoResidencia, LatitudeResidencia, LongitudeResidencia
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Usuarios') AND name = 'JornadaPersonalizada')
+          ALTER TABLE startapp_magicroute..Usuarios ADD JornadaPersonalizada BIT NOT NULL DEFAULT 0;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Usuarios') AND name = 'JornadaJson')
+          ALTER TABLE startapp_magicroute..Usuarios ADD JornadaJson NVARCHAR(MAX) NULL;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Usuarios') AND name = 'EnderecoResidencia')
+          ALTER TABLE startapp_magicroute..Usuarios ADD EnderecoResidencia NVARCHAR(300) NULL;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Usuarios') AND name = 'LatitudeResidencia')
+          ALTER TABLE startapp_magicroute..Usuarios ADD LatitudeResidencia FLOAT NULL;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Usuarios') AND name = 'LongitudeResidencia')
+          ALTER TABLE startapp_magicroute..Usuarios ADD LongitudeResidencia FLOAT NULL;
+
+        -- 3. Lotes: flags de jornada e override de almoço
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Lotes') AND name = 'PermiteFinalizarAlmocoAntes')
+          ALTER TABLE startapp_magicroute..Lotes ADD PermiteFinalizarAlmocoAntes BIT NOT NULL DEFAULT 0;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Lotes') AND name = 'PermiteIniciarAntes')
+          ALTER TABLE startapp_magicroute..Lotes ADD PermiteIniciarAntes BIT NOT NULL DEFAULT 0;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Lotes') AND name = 'PermiteEntregarPosExpediente')
+          ALTER TABLE startapp_magicroute..Lotes ADD PermiteEntregarPosExpediente BIT NOT NULL DEFAULT 0;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Lotes') AND name = 'AlmocoPosicaoJson')
+          ALTER TABLE startapp_magicroute..Lotes ADD AlmocoPosicaoJson NVARCHAR(MAX) NULL;
+
+        -- 4. LotesPausas: DestinoDescanso e DuracaoMinimaMinutos
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..LotesPausas') AND name = 'DestinoDescanso')
+          ALTER TABLE startapp_magicroute..LotesPausas ADD DestinoDescanso NVARCHAR(40) NULL;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..LotesPausas') AND name = 'DuracaoMinimaMinutos')
+          ALTER TABLE startapp_magicroute..LotesPausas ADD DuracaoMinimaMinutos INT NULL;
+      `);
+      console.log('✅ Migração de banco: Colunas de Controle de Jornada verificadas/criadas.');
+    } catch (jornadaMigErr) {
+      console.error('⚠️ Falha ao verificar/criar colunas de Controle de Jornada:', jornadaMigErr);
     }
 
     app.listen(PORT, () => {

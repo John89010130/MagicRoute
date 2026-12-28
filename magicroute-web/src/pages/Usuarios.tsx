@@ -1,7 +1,9 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
-import { listarUsuarios, adicionarUsuario, editarUsuario, excluirUsuario } from '../services/api';
-import { Truck, Shield, Users, Plus, Edit, Trash2, ShieldAlert, Key, Loader2 } from 'lucide-react';
+import { listarUsuarios, adicionarUsuario, editarUsuario, excluirUsuario, buscarConfiguracoes } from '../services/api';
+import { Truck, Shield, Users, Plus, Edit, Trash2, ShieldAlert, Key, Loader2, Home, Clock, MapPin } from 'lucide-react';
+import GradeJornadaEditor from '../components/GradeJornadaEditor';
+import { GradeJornadaSemanal, getDefaultGradeJornada, normalizarGradeJornada } from '../utils/jornada';
 
 const compressAndConvertBase64 = (file: File): Promise<string> => {
   return new Promise((resolve, reject) => {
@@ -64,9 +66,25 @@ export default function Usuarios() {
   const [formCnh, setFormCnh] = useState('');
   const [formValidadeCnh, setFormValidadeCnh] = useState('');
   const [formCategoriaCnh, setFormCategoriaCnh] = useState('AB');
+  const [formEnderecoResidencia, setFormEnderecoResidencia] = useState('');
+  const [formEnderecoResidenciaOriginal, setFormEnderecoResidenciaOriginal] = useState('');
+  const [formLatResidencia, setFormLatResidencia] = useState<number | null>(null);
+  const [formLngResidencia, setFormLngResidencia] = useState<number | null>(null);
+  const [formUsarJornadaPadrao, setFormUsarJornadaPadrao] = useState(true);
+  const [formJornada, setFormJornada] = useState<GradeJornadaSemanal>(getDefaultGradeJornada());
+  const [jornadaPadraoEmpresa, setJornadaPadraoEmpresa] = useState<GradeJornadaSemanal>(getDefaultGradeJornada());
 
   useEffect(() => {
     fetchUsuarios();
+    if (user?.idEmpresa) {
+      buscarConfiguracoes(user.idEmpresa)
+        .then((cfg) => {
+          if (cfg?.JornadaPadrao || cfg?.JornadaPadraoJson) {
+            setJornadaPadraoEmpresa(normalizarGradeJornada(cfg.JornadaPadrao || cfg.JornadaPadraoJson));
+          }
+        })
+        .catch(() => {});
+    }
   }, [user]);
 
   const fetchUsuarios = async () => {
@@ -94,6 +112,12 @@ export default function Usuarios() {
     setFormCnh('');
     setFormValidadeCnh('');
     setFormCategoriaCnh('AB');
+    setFormEnderecoResidencia('');
+    setFormEnderecoResidenciaOriginal('');
+    setFormLatResidencia(null);
+    setFormLngResidencia(null);
+    setFormUsarJornadaPadrao(true);
+    setFormJornada(normalizarGradeJornada(jornadaPadraoEmpresa));
     setShowAddModal(true);
   };
 
@@ -110,6 +134,17 @@ export default function Usuarios() {
     setFormCnh(u.CNH || '');
     setFormValidadeCnh(u.ValidadeCNH || '');
     setFormCategoriaCnh(u.CategoriaCNH || 'AB');
+    setFormEnderecoResidencia(u.EnderecoResidencia || '');
+    setFormEnderecoResidenciaOriginal(u.EnderecoResidencia || '');
+    setFormLatResidencia(u.LatitudeResidencia !== null && u.LatitudeResidencia !== undefined ? Number(u.LatitudeResidencia) : null);
+    setFormLngResidencia(u.LongitudeResidencia !== null && u.LongitudeResidencia !== undefined ? Number(u.LongitudeResidencia) : null);
+    const temPersonalizada = Boolean(u.JornadaPersonalizada);
+    setFormUsarJornadaPadrao(!temPersonalizada);
+    setFormJornada(
+      temPersonalizada && (u.Jornada || u.JornadaJson)
+        ? normalizarGradeJornada(u.Jornada || u.JornadaJson)
+        : normalizarGradeJornada(jornadaPadraoEmpresa)
+    );
     setShowEditModal(true);
   };
 
@@ -121,7 +156,8 @@ export default function Usuarios() {
     }
     setFormLoading(true);
     try {
-      await adicionarUsuario({
+      const isMotoristaTipo = formTipoPessoa === 'M' || formTipoPessoa === 'A/M';
+      const res = await adicionarUsuario({
         IdEmpresa: user.idEmpresa,
         Codigo: formCodigo ? Number(formCodigo) : undefined,
         Nome: formNome,
@@ -133,8 +169,18 @@ export default function Usuarios() {
         RG: formRg || '0',
         CNH: formCnh || '0',
         ValidadeCNH: formValidadeCnh || '0',
-        CategoriaCNH: formCategoriaCnh || 'AB'
+        CategoriaCNH: formCategoriaCnh || 'AB',
+        ...(isMotoristaTipo
+          ? {
+              EnderecoResidencia: formEnderecoResidencia.trim(),
+              JornadaPersonalizada: !formUsarJornadaPadrao,
+              Jornada: !formUsarJornadaPadrao ? formJornada : null,
+            }
+          : {}),
       });
+      if (res?.geocodeAviso) {
+        alert(res.geocodeAviso);
+      }
       setShowAddModal(false);
       await fetchUsuarios();
     } catch (err: any) {
@@ -153,7 +199,8 @@ export default function Usuarios() {
     }
     setFormLoading(true);
     try {
-      await editarUsuario({
+      const isMotoristaTipo = formTipoPessoa === 'M' || formTipoPessoa === 'A/M';
+      const res = await editarUsuario({
         IdEmpresa: user.idEmpresa,
         CodigoOriginal: Number(selectedUsuario.Codigo),
         TipoPessoaOriginal: selectedUsuario.TipoPessoa || selectedUsuario.tipopessoa,
@@ -167,8 +214,18 @@ export default function Usuarios() {
         RG: formRg || '0',
         CNH: formCnh || '0',
         ValidadeCNH: formValidadeCnh || '0',
-        CategoriaCNH: formCategoriaCnh || 'AB'
+        CategoriaCNH: formCategoriaCnh || 'AB',
+        ...(isMotoristaTipo
+          ? {
+              EnderecoResidencia: formEnderecoResidencia.trim(),
+              JornadaPersonalizada: !formUsarJornadaPadrao,
+              Jornada: !formUsarJornadaPadrao ? formJornada : null,
+            }
+          : {}),
       });
+      if (res?.geocodeAviso) {
+        alert(res.geocodeAviso);
+      }
       setShowEditModal(false);
       await fetchUsuarios();
     } catch (err: any) {
@@ -223,8 +280,8 @@ export default function Usuarios() {
           background: '#ffffff',
           borderRadius: '16px',
           width: '100%',
-          maxWidth: '600px',
-          maxHeight: '90vh',
+          maxWidth: '720px',
+          maxHeight: '92vh',
           overflowY: 'auto',
           padding: '28px',
           boxShadow: '0 15px 35px rgba(0,0,0,0.2)',
@@ -419,6 +476,70 @@ export default function Usuarios() {
               </div>
             )}
           </div>
+
+          {/* Seção 4: Residência e Jornada de Trabalho (Motoristas / Ambos) */}
+          {(formTipoPessoa === 'M' || formTipoPessoa === 'A/M') && (
+            <div style={{ background: '#f8f9fa', padding: '16px', borderRadius: '12px', display: 'flex', flexDirection: 'column', gap: '14px', boxSizing: 'border-box', border: '1px solid #e9ecef' }}>
+              <h4 style={{ margin: 0, fontSize: '0.8rem', color: '#8c2cf5', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.5px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <Clock size={14} /> Residência e Jornada do Motorista
+              </h4>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <label style={{ fontSize: '0.74rem', fontWeight: 700, color: '#495057', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                    <Home size={13} color="#8c2cf5" /> Endereço de Residência (Casa)
+                  </label>
+                  {(() => {
+                    const endAtual = formEnderecoResidencia.trim();
+                    const endAlterado = endAtual.toLowerCase() !== formEnderecoResidenciaOriginal.trim().toLowerCase();
+                    if (!endAtual) return null;
+                    if (!endAlterado && formLatResidencia !== null && formLngResidencia !== null) {
+                      return (
+                        <span style={{ fontSize: '0.7rem', fontWeight: 700, background: '#dcfce7', color: '#15803d', padding: '2px 8px', borderRadius: '999px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                          <MapPin size={11} /> Coordenadas salvas ({formLatResidencia.toFixed(4)}, {formLngResidencia.toFixed(4)})
+                        </span>
+                      );
+                    }
+                    return (
+                      <span style={{ fontSize: '0.7rem', fontWeight: 600, background: '#fef3c7', color: '#92400e', padding: '2px 8px', borderRadius: '999px' }}>
+                        {endAlterado && formEnderecoResidenciaOriginal.trim()
+                          ? 'Será re-geocodificado ao salvar'
+                          : 'Será geocodificado automaticamente ao salvar'}
+                      </span>
+                    );
+                  })()}
+                </div>
+                <input
+                  type="text"
+                  value={formEnderecoResidencia}
+                  onChange={(e) => setFormEnderecoResidencia(e.target.value)}
+                  placeholder="Ex: Rua das Flores, 123, Centro, Americana - SP"
+                  style={{ width: '100%', boxSizing: 'border-box', padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #ced4da', outline: 'none', background: '#ffffff', fontSize: '0.85rem' }}
+                />
+                <span style={{ fontSize: '0.72rem', color: '#64748b' }}>
+                  Usado no botão &quot;Ir para Casa&quot; quando o motorista encerrar o expediente com entregas pendentes.
+                </span>
+              </div>
+
+              <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', fontSize: '0.84rem', fontWeight: 700, color: '#1e293b' }}>
+                  <input
+                    type="checkbox"
+                    checked={formUsarJornadaPadrao}
+                    onChange={(e) => setFormUsarJornadaPadrao(e.target.checked)}
+                    style={{ width: '17px', height: '17px', accentColor: '#8c2cf5', cursor: 'pointer' }}
+                  />
+                  Usar jornada padrão da empresa
+                </label>
+
+                {!formUsarJornadaPadrao && (
+                  <div style={{ background: '#ffffff', borderRadius: '10px', padding: '12px', border: '1px solid #e2e8f0' }}>
+                    <GradeJornadaEditor value={formJornada} onChange={setFormJornada} compact />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end', marginTop: '12px', borderTop: '1.5px solid #f1f3f5', paddingTop: '16px', boxSizing: 'border-box' }}>
             <button 

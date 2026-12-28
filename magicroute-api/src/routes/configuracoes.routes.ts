@@ -3,6 +3,11 @@ import { getPool, sql } from '../config/database';
 import { requireAdmin } from '../middleware/auth';
 import { requireIntegracaoApi } from '../middleware/subscription';
 import { obterResumoAssinaturaEmpresa } from '../services/subscription.service';
+import {
+  DEFAULT_FUSO_HORARIO,
+  sanitizarFusoHorario,
+  sanitizarGradeJornada,
+} from '../services/jornada.service';
 
 const router = Router();
 
@@ -21,13 +26,26 @@ router.get('/empresa/:idEmpresa', async (req: Request, res: Response) => {
     const result = await pool.request()
       .input('idEmpresa', sql.Int, idEmpresa)
       .query(`
-        SELECT IDEmpresa, TempoAtendimentoPadrao, ISNULL(PermiteMotoristaRoteirizar, 0) AS PermiteMotoristaRoteirizar
+        SELECT
+          IDEmpresa,
+          TempoAtendimentoPadrao,
+          ISNULL(PermiteMotoristaRoteirizar, 0) AS PermiteMotoristaRoteirizar,
+          JornadaPadraoJson,
+          FusoHorario
         FROM startapp_magicroute..Empresas
         WHERE IDEmpresa = @idEmpresa
       `);
 
     if (result.recordset.length > 0) {
-      res.json(result.recordset[0]);
+      const row = result.recordset[0];
+      const jornadaPadrao = sanitizarGradeJornada(row.JornadaPadraoJson);
+      const fusoHorario = sanitizarFusoHorario(row.FusoHorario || DEFAULT_FUSO_HORARIO);
+      res.json({
+        ...row,
+        JornadaPadrao: jornadaPadrao,
+        JornadaPadraoJson: row.JornadaPadraoJson || JSON.stringify(jornadaPadrao),
+        FusoHorario: fusoHorario,
+      });
     } else {
       res.status(404).json({ erro: 'Empresa não encontrada.' });
     }
@@ -44,7 +62,13 @@ router.get('/empresa/:idEmpresa', async (req: Request, res: Response) => {
 router.patch('/empresa', requireAdmin, async (req: Request, res: Response) => {
   try {
     const idEmpresa = Number(req.auth?.idEmpresa);
-    const { TempoAtendimentoPadrao, PermiteMotoristaRoteirizar } = req.body;
+    const {
+      TempoAtendimentoPadrao,
+      PermiteMotoristaRoteirizar,
+      JornadaPadrao,
+      JornadaPadraoJson,
+      FusoHorario,
+    } = req.body;
     if (!idEmpresa || isNaN(idEmpresa)) {
       return res.status(401).json({ sucesso: false, mensagem: 'Empresa não identificada.' });
     }
@@ -53,7 +77,7 @@ router.patch('/empresa', requireAdmin, async (req: Request, res: Response) => {
     const request = pool.request().input('idEmpresa', sql.Int, idEmpresa);
     const updates: string[] = [];
 
-    if (TempoAtendimentoPadrao !== undefined) {
+    if (TempoAtendimentoPadrao !== undefined && TempoAtendimentoPadrao !== '') {
       const tempo = Number(TempoAtendimentoPadrao);
       if (isNaN(tempo) || tempo < 0 || tempo > 240) {
         return res.status(400).json({ sucesso: false, mensagem: 'Tempo médio de atendimento inválido.' });
@@ -67,6 +91,21 @@ router.patch('/empresa', requireAdmin, async (req: Request, res: Response) => {
       updates.push('PermiteMotoristaRoteirizar = @permite');
     }
 
+    let jornadaSanitizada: any = undefined;
+    const rawJornada = JornadaPadrao !== undefined ? JornadaPadrao : JornadaPadraoJson;
+    if (rawJornada !== undefined) {
+      jornadaSanitizada = sanitizarGradeJornada(rawJornada);
+      request.input('jornadaPadraoJson', sql.NVarChar(sql.MAX), JSON.stringify(jornadaSanitizada));
+      updates.push('JornadaPadraoJson = @jornadaPadraoJson');
+    }
+
+    let fusoSanitizado: string | undefined = undefined;
+    if (FusoHorario !== undefined) {
+      fusoSanitizado = sanitizarFusoHorario(String(FusoHorario || DEFAULT_FUSO_HORARIO));
+      request.input('fusoHorario', sql.NVarChar(60), fusoSanitizado);
+      updates.push('FusoHorario = @fusoHorario');
+    }
+
     if (updates.length > 0) {
       await request.query(`
         UPDATE startapp_magicroute..Empresas
@@ -75,7 +114,12 @@ router.patch('/empresa', requireAdmin, async (req: Request, res: Response) => {
       `);
     }
 
-    res.json({ sucesso: true, mensagem: 'Configurações atualizadas com sucesso.' });
+    res.json({
+      sucesso: true,
+      mensagem: 'Configurações atualizadas com sucesso.',
+      ...(jornadaSanitizada ? { JornadaPadrao: jornadaSanitizada } : {}),
+      ...(fusoSanitizado ? { FusoHorario: fusoSanitizado } : {}),
+    });
   } catch (err: any) {
     console.error('[CONFIG PATCH]', err?.message);
     res.status(500).json({ sucesso: false, mensagem: 'Erro ao salvar configurações.' });
