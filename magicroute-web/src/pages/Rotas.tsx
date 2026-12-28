@@ -135,7 +135,7 @@ export default function Rotas() {
       }
     } catch (err: any) {
       console.error('Erro ao criar rota:', err);
-      alert('Erro de conexão ao criar rota: ' + err.message);
+      alert(err?.message || 'Erro ao criar rota.');
     } finally {
       setModalLoading(false);
     }

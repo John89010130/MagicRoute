@@ -23,6 +23,11 @@ export default function RetornoPagamento() {
 
   const verificar = useCallback(
     async (tentativaAtual: number) => {
+      if (timerRef.current) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+
       if (!orderNsu) {
         setEstado('erro');
         setMensagem('Identificador do pedido (order_nsu) não encontrado na URL de retorno.');

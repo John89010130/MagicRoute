@@ -296,21 +296,21 @@ export async function ensureSubscriptionSchema(): Promise<void> {
     `);
 
     await pool.request().query(`
-      INSERT INTO startapp_magicroute.dbo.EmpresasAssinaturas
-        (IDEmpresa, CodigoPlano, Status, DataInicio, DataVencimento, CortesiaVitalicia, ObservacoesAdmin)
-      SELECT DISTINCT
-        e.IDEmpresa,
-        'ouro',
-        'trial',
-        GETDATE(),
-        DATEADD(DAY, 30, GETDATE()),
-        0,
-        N'Período inicial automático na ativação do módulo de assinaturas'
-      FROM startapp_magicroute.dbo.Empresas e
-      WHERE e.IDEmpresa IS NOT NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM startapp_magicroute.dbo.EmpresasAssinaturas ea WHERE ea.IDEmpresa = e.IDEmpresa
-        );
+      IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.dbo.EmpresasAssinaturas)
+      BEGIN
+        INSERT INTO startapp_magicroute.dbo.EmpresasAssinaturas
+          (IDEmpresa, CodigoPlano, Status, DataInicio, DataVencimento, CortesiaVitalicia, ObservacoesAdmin)
+        SELECT DISTINCT
+          e.IDEmpresa,
+          'ouro',
+          'trial',
+          GETDATE(),
+          DATEADD(DAY, 30, GETDATE()),
+          0,
+          N'Período inicial automático na ativação do módulo de assinaturas'
+        FROM startapp_magicroute.dbo.Empresas e
+        WHERE e.IDEmpresa IS NOT NULL;
+      END
     `);
   } catch (err: any) {
     console.error('[SUBSCRIPTION SCHEMA] Erro em EmpresasAssinaturas:', err?.message);
@@ -348,13 +348,15 @@ export async function ensureSubscriptionSchema(): Promise<void> {
 
     await pool.request().query(`
       IF NOT EXISTS (
-        SELECT 1 FROM sys.indexes
+        SELECT 1 FROM startapp_magicroute.sys.indexes
         WHERE name = 'IX_PagamentosAssinatura_Empresa_Data'
-          AND object_id = OBJECT_ID('dbo.PagamentosAssinatura')
+          AND object_id = OBJECT_ID('startapp_magicroute.dbo.PagamentosAssinatura')
       )
       BEGIN
-        CREATE INDEX IX_PagamentosAssinatura_Empresa_Data
-        ON dbo.PagamentosAssinatura (IDEmpresa, CriadoEm DESC);
+        EXEC startapp_magicroute.sys.sp_executesql N'
+          CREATE INDEX IX_PagamentosAssinatura_Empresa_Data
+          ON dbo.PagamentosAssinatura (IDEmpresa, CriadoEm DESC);
+        ';
       END
     `);
   } catch (err: any) {
@@ -410,13 +412,15 @@ export async function ensureSubscriptionSchema(): Promise<void> {
 
     await pool.request().query(`
       IF NOT EXISTS (
-        SELECT 1 FROM sys.indexes
+        SELECT 1 FROM startapp_magicroute.sys.indexes
         WHERE name = 'IX_SolicitacoesVinculoCnpj_Titular_Status'
-          AND object_id = OBJECT_ID('dbo.SolicitacoesVinculoCnpj')
+          AND object_id = OBJECT_ID('startapp_magicroute.dbo.SolicitacoesVinculoCnpj')
       )
       BEGIN
-        CREATE INDEX IX_SolicitacoesVinculoCnpj_Titular_Status
-        ON dbo.SolicitacoesVinculoCnpj (IDEmpresaTitular, Status, CriadoEm DESC);
+        EXEC startapp_magicroute.sys.sp_executesql N'
+          CREATE INDEX IX_SolicitacoesVinculoCnpj_Titular_Status
+          ON dbo.SolicitacoesVinculoCnpj (IDEmpresaTitular, Status, CriadoEm DESC);
+        ';
       END
     `);
   } catch (err: any) {

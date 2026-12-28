@@ -76,6 +76,7 @@ interface SubscriptionContextType {
   assinatura: AssinaturaData | null;
   planos: PlanoAssinatura[];
   loading: boolean;
+  initialized: boolean;
   erro: string | null;
   isSuperAdmin: boolean;
   bloqueada: boolean;
@@ -88,19 +89,26 @@ const SubscriptionContext = createContext<SubscriptionContextType | null>(null);
 
 export function SubscriptionProvider({ children }: { children: React.ReactNode }) {
   const { isAuthenticated, user } = useAuth();
+  const sessionKey = isAuthenticated && user?.token ? `${user.idEmpresa}:${user.codigo}` : '';
   const [assinatura, setAssinatura] = useState<AssinaturaData | null>(null);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(() => Boolean(sessionKey));
+  const [loadedSessionKey, setLoadedSessionKey] = useState<string>('');
   const [erro, setErro] = useState<string | null>(null);
   const fetchVersionRef = useRef(0);
   const debounceRef = useRef<number | null>(null);
+
+  const initialized = !sessionKey || loadedSessionKey === sessionKey;
 
   const refreshSubscription = useCallback(async () => {
     if (!isAuthenticated || !user?.token) {
       setAssinatura(null);
       setErro(null);
+      setLoading(false);
+      setLoadedSessionKey('');
       return;
     }
 
+    const currentKey = `${user.idEmpresa}:${user.codigo}`;
     const version = ++fetchVersionRef.current;
     setLoading(true);
     setErro(null);
@@ -117,15 +125,18 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
     } finally {
       if (version === fetchVersionRef.current) {
         setLoading(false);
+        setLoadedSessionKey(currentKey);
       }
     }
-  }, [isAuthenticated, user?.token]);
+  }, [isAuthenticated, user?.token, user?.idEmpresa, user?.codigo]);
 
   useEffect(() => {
     if (isAuthenticated) {
       refreshSubscription();
     } else {
       setAssinatura(null);
+      setLoadedSessionKey('');
+      setLoading(false);
     }
   }, [isAuthenticated, user?.idEmpresa, user?.codigo, refreshSubscription]);
 
@@ -187,6 +198,7 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
         assinatura,
         planos: assinatura?.planos || [],
         loading,
+        initialized,
         erro,
         isSuperAdmin,
         bloqueada,

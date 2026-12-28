@@ -148,6 +148,14 @@ export async function loginUsuario(idEmpresa: string, tipoPessoa: string, codigo
   });
 }
 
+export async function trocarPerfilUsuario(tipoPessoaAtivo: 'Administrador' | 'Motorista') {
+  return apiRequest('/api/auth/trocar-perfil', {
+    method: 'POST',
+    json: true,
+    body: { tipoPessoaAtivo },
+  });
+}
+
 export async function buscarEmpresaRotas(cnpj: string) {
   return apiRequest('/empresa', { params: { cnpj } });
 }

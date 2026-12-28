@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { useSubscription } from '../contexts/SubscriptionContext';
 import { buscarEntregasPorLote, buscarInfoLote, alterarLiberacaoInicioLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote, iniciarRetornoBase, motoristaFinalizarRota, buscarPausasLote, iniciarPausaLote, finalizarPausaLote } from '../services/api';
 import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, Pause, Play, Home, Clock, ArrowRight, Flag, Send, EyeOff } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
@@ -11,6 +12,7 @@ import { isStatusEntregue, isStatusNaoEntregue, isStatusEmTransporte, isStatusTr
 
 export default function Entregas() {
   const { user } = useAuth();
+  const { podeUsar } = useSubscription();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const idLote = searchParams.get('idLote') || '';
@@ -656,7 +658,7 @@ export default function Entregas() {
       }
     } catch (err: any) {
       console.error(err);
-      alert('Erro de conexão ao importar entregas: ' + err.message);
+      alert(err?.message || 'Erro ao importar entregas.');
     } finally {
       setImportLoading(false);
     }
@@ -838,6 +840,10 @@ export default function Entregas() {
 
   const fetchAndProcessGpsTrace = async (pedido: string) => {
     if (!idLote) return;
+    if (!podeUsar('gps_ao_vivo')) {
+      setGpsTrace(null);
+      return;
+    }
     setLoadingGpsTrace(true);
     setGpsTrace(null);
     try {
@@ -1599,9 +1605,9 @@ export default function Entregas() {
       setIsRouteForced(false); 
       await fetchEntregas(true);
       fetchLoteLogs(true);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Erro ao roteirizar:', err);
-      alert('Erro ao roteirizar. Verifique se o serviço de rotas está ativo.');
+      alert(err?.message || 'Erro ao roteirizar. Verifique se o serviço de rotas está ativo.');
     } finally {
       setRoteirizando(false);
     }

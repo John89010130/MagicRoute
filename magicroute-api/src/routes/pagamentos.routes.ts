@@ -7,6 +7,7 @@ import {
   garantirAssinaturaEmpresa,
   getConfiguracoesSistema,
   listarPlanos,
+  obterPlanoPorCodigo,
   obterResumoAssinaturaEmpresa,
   setConfiguracaoSistema,
 } from '../services/subscription.service';
@@ -116,6 +117,22 @@ router.post('/checkout', requireAdmin, async (req: Request, res: Response) => {
 
     if (!codigoPlano) {
       return res.status(400).json({ sucesso: false, mensagem: 'Informe o plano desejado.' });
+    }
+
+    // Bloqueia downgrade caso o novo plano comporte menos CNPJs adicionais do que os já vinculados ativos
+    const novoPlano = await obterPlanoPorCodigo(codigoPlano);
+    if (!novoPlano || !novoPlano.Ativo) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Plano selecionado não encontrado ou inativo.' });
+    }
+    const vinculadosAtivos = Number(resumoAtual.cnpjsVinculadosAtivos || 0);
+    const maxNovoPlano = Number(novoPlano.MaxCnpjsAdicionais || 0);
+    if (vinculadosAtivos > maxNovoPlano) {
+      const excedentes = vinculadosAtivos - maxNovoPlano;
+      return res.status(400).json({
+        sucesso: false,
+        codigo: 'CNPJS_EXCEDENTES',
+        mensagem: `Não é possível migrar para o plano ${novoPlano.NomeExibicao} (limite de ${maxNovoPlano} CNPJ(s) adicional(is)) pois há ${vinculadosAtivos} CNPJ(s) vinculado(s) ao seu grupo. Solicite a desvinculação de pelo menos ${excedentes} CNPJ(s) antes do downgrade.`,
+      });
     }
 
     const checkout = await criarCheckoutMensalInfinitePay({
@@ -281,6 +298,16 @@ router.post('/grupo/solicitar', requireAdmin, async (req: Request, res: Response
     const idEmpresa = Number(req.auth?.idEmpresa);
     const resumo = await obterResumoAssinaturaEmpresa(idEmpresa);
 
+    if (resumo.bloqueada && !req.auth?.isSuperAdmin) {
+      return res.status(402).json({
+        sucesso: false,
+        codigo: 'ASSINATURA_VENCIDA',
+        mensagem:
+          resumo.motivoBloqueio ||
+          'Sua assinatura está vencida. Renove o plano antes de solicitar a inclusão de CNPJs no grupo econômico.',
+      });
+    }
+
     if (resumo.ehEmpresaVinculada) {
       return res.status(403).json({
         sucesso: false,
@@ -320,6 +347,7 @@ router.post('/grupo/solicitar', requireAdmin, async (req: Request, res: Response
     }
 
     const docsValidados: Array<{ nome: string; mimeType: string; tamanhoBytes: number; base64: string }> = [];
+    let totalBytesAnexos = 0;
     for (const d of documentos) {
       const nome = String(d?.nome || 'documento').trim().slice(0, 120);
       const mimeType = String(d?.mimeType || '').toLowerCase().trim();
@@ -339,6 +367,13 @@ router.post('/grupo/solicitar', requireAdmin, async (req: Request, res: Response
         return res.status(400).json({
           sucesso: false,
           mensagem: `O arquivo "${nome}" excede o limite máximo de 5 MB.`,
+        });
+      }
+      totalBytesAnexos += bytesAprox;
+      if (totalBytesAnexos > 20 * 1024 * 1024) {
+        return res.status(400).json({
+          sucesso: false,
+          mensagem: 'O tamanho total combinado dos documentos excede o limite máximo de 20 MB.',
         });
       }
       docsValidados.push({ nome, mimeType, tamanhoBytes: bytesAprox, base64 });
@@ -378,7 +413,7 @@ router.post('/grupo/solicitar', requireAdmin, async (req: Request, res: Response
       .query(`
         SELECT TOP 1 ID, Status, IDEmpresaTitular
         FROM startapp_magicroute.dbo.SolicitacoesVinculoCnpj
-        WHERE REPLACE(REPLACE(REPLACE(CnpjSolicitado, '.', ''), '/', ''), '-', '') = @cnpjDigits
+        WHERE REPLACE(REPLACE(REPLACE(REPLACE(CnpjSolicitado, '.', ''), '/', ''), '-', ''), ' ', '') = @cnpjDigits
           AND Status = 'PENDENTE'
       `);
     if (dupRes.recordset.length > 0) {
@@ -388,14 +423,14 @@ router.post('/grupo/solicitar', requireAdmin, async (req: Request, res: Response
       });
     }
 
-    // Verifica se o CNPJ já existe na tabela Empresas (e se já está vinculado a outro titular)
+    // Verifica se o CNPJ já existe na tabela Empresas (e se já está vinculado a outro titular ou é titular de filiais)
     const empAlvoRes = await pool.request()
       .input('cnpjDigits', sql.VarChar(20), cnpjDigitos)
       .query(`
         SELECT TOP 1 e.IDEmpresa, ea.IDEmpresaTitular
         FROM startapp_magicroute.dbo.Empresas e
         LEFT JOIN startapp_magicroute.dbo.EmpresasAssinaturas ea ON ea.IDEmpresa = e.IDEmpresa
-        WHERE REPLACE(REPLACE(REPLACE(e.CNPJ, '.', ''), '/', ''), '-', '') = @cnpjDigits
+        WHERE REPLACE(REPLACE(REPLACE(REPLACE(e.CNPJ, '.', ''), '/', ''), '-', ''), ' ', '') = @cnpjDigits
       `);
 
     const idEmpAlvo = empAlvoRes.recordset[0]?.IDEmpresa ? Number(empAlvoRes.recordset[0].IDEmpresa) : null;
@@ -405,6 +440,22 @@ router.post('/grupo/solicitar', requireAdmin, async (req: Request, res: Response
         sucesso: false,
         mensagem: 'Este CNPJ já está vinculado a um grupo econômico ativo.',
       });
+    }
+
+    if (idEmpAlvo) {
+      const alvoEhTitularRes = await pool.request()
+        .input('idEmpAlvo', sql.Int, idEmpAlvo)
+        .query(`
+          SELECT COUNT(*) AS Qtd
+          FROM startapp_magicroute.dbo.EmpresasAssinaturas
+          WHERE IDEmpresaTitular = @idEmpAlvo
+        `);
+      if (Number(alvoEhTitularRes.recordset[0]?.Qtd || 0) > 0) {
+        return res.status(400).json({
+          sucesso: false,
+          mensagem: 'Este CNPJ já é titular de outro grupo econômico com filiais vinculadas e não pode ser vinculado como filial.',
+        });
+      }
     }
 
     const cnpjFormatado = cnpjDigitos.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
@@ -489,25 +540,25 @@ router.get('/master/empresas', requireSuperAdmin, async (_req: Request, res: Res
         e.IDEmpresa,
         e.NomeEmpresa,
         e.CNPJ,
-        ISNULL(ea.CodigoPlano, 'basico') AS CodigoPlano,
-        ISNULL(p.NomeExibicao, ea.CodigoPlano) AS NomePlano,
+        COALESCE(eat.CodigoPlano, ea.CodigoPlano, 'basico') AS CodigoPlano,
+        ISNULL(p.NomeExibicao, COALESCE(eat.CodigoPlano, ea.CodigoPlano, 'basico')) AS NomePlano,
         ISNULL(p.PrecoCentavos, 0) AS PrecoCentavos,
-        ISNULL(ea.Status, 'trial') AS Status,
-        ea.DataInicio,
-        ea.DataVencimento,
-        CAST(ISNULL(ea.CortesiaVitalicia, 0) AS BIT) AS CortesiaVitalicia,
+        COALESCE(eat.Status, ea.Status, 'trial') AS Status,
+        COALESCE(eat.DataInicio, ea.DataInicio) AS DataInicio,
+        COALESCE(eat.DataVencimento, ea.DataVencimento) AS DataVencimento,
+        CAST(ISNULL(COALESCE(eat.CortesiaVitalicia, ea.CortesiaVitalicia), 0) AS BIT) AS CortesiaVitalicia,
         ea.IDEmpresaTitular,
         et.NomeEmpresa AS NomeTitular,
         et.CNPJ AS CnpjTitular,
         (SELECT COUNT(*) FROM startapp_magicroute.dbo.EmpresasAssinaturas sub WHERE sub.IDEmpresaTitular = e.IDEmpresa) AS CnpjsVinculadosAtivos,
         ISNULL(ea.ObservacoesAdmin, '') AS ObservacoesAdmin,
-        ea.UltimaRenovacaoEm,
-        DATEDIFF(DAY, CAST(GETDATE() AS DATE), CAST(ea.DataVencimento AS DATE)) AS DiasRestantes,
+        COALESCE(eat.UltimaRenovacaoEm, ea.UltimaRenovacaoEm) AS UltimaRenovacaoEm,
+        DATEDIFF(DAY, CAST(GETDATE() AS DATE), CAST(COALESCE(eat.DataVencimento, ea.DataVencimento) AS DATE)) AS DiasRestantes,
         CASE
-          WHEN ISNULL(ea.CortesiaVitalicia, 0) = 1 THEN 'active'
-          WHEN LOWER(ISNULL(ea.Status, '')) IN ('frozen', 'canceled') THEN LOWER(ea.Status)
-          WHEN ea.DataVencimento IS NULL OR ea.DataVencimento < GETDATE() THEN 'expired'
-          ELSE LOWER(ISNULL(ea.Status, 'active'))
+          WHEN ISNULL(COALESCE(eat.CortesiaVitalicia, ea.CortesiaVitalicia), 0) = 1 THEN 'active'
+          WHEN LOWER(ISNULL(COALESCE(eat.Status, ea.Status), '')) IN ('frozen', 'canceled') THEN LOWER(COALESCE(eat.Status, ea.Status))
+          WHEN COALESCE(eat.DataVencimento, ea.DataVencimento) IS NULL OR COALESCE(eat.DataVencimento, ea.DataVencimento) < GETDATE() THEN 'expired'
+          ELSE LOWER(ISNULL(COALESCE(eat.Status, ea.Status), 'active'))
         END AS StatusEfetivo,
         (SELECT COUNT(*) FROM startapp_magicroute..Usuarios u
           WHERE u.IDEmpresa = e.IDEmpresa AND u.TipoPessoa IN ('M', 'A/M')
@@ -522,8 +573,9 @@ router.get('/master/empresas', requireSuperAdmin, async (_req: Request, res: Res
             AND MONTH(COALESCE(TRY_CONVERT(DATE, l.DataLote, 103), TRY_CAST(l.DataLote AS DATE))) = MONTH(GETDATE())) AS RotasMes
       FROM startapp_magicroute..Empresas e
       LEFT JOIN startapp_magicroute..EmpresasAssinaturas ea ON ea.IDEmpresa = e.IDEmpresa
+      LEFT JOIN startapp_magicroute..EmpresasAssinaturas eat ON eat.IDEmpresa = ea.IDEmpresaTitular
       LEFT JOIN startapp_magicroute..Empresas et ON et.IDEmpresa = ea.IDEmpresaTitular
-      LEFT JOIN startapp_magicroute..PlanosAssinatura p ON p.CodigoPlano = ea.CodigoPlano
+      LEFT JOIN startapp_magicroute..PlanosAssinatura p ON p.CodigoPlano = COALESCE(eat.CodigoPlano, ea.CodigoPlano)
       ORDER BY e.IDEmpresa ASC
     `);
 
@@ -555,22 +607,67 @@ router.patch('/master/empresas/:idEmpresa', requireSuperAdmin, async (req: Reque
       adicionarDias,
       cortesiaVitalicia,
       observacoesAdmin,
+      observacaoPagamentoManual,
+      desvincularExcedentes,
       registrarPagamentoManual,
       valorManualCentavos,
     } = req.body;
 
     const pool = await getPool();
+
+    // Checa se a empresa é vinculada (filial) para evitar alteração inócua de plano/vencimento sem desvincular
+    const linkInfoRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .query(`
+        SELECT TOP 1 IDEmpresaTitular, ISNULL(CortesiaVitalicia, 0) AS CortesiaVitalicia
+        FROM startapp_magicroute.dbo.EmpresasAssinaturas
+        WHERE IDEmpresa = @idEmpresa
+      `);
+    if (linkInfoRes.recordset[0]?.IDEmpresaTitular) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: `Esta empresa está vinculada à titular #${linkInfoRes.recordset[0].IDEmpresaTitular}. Desvincule-a primeiro ou gerencie diretamente a empresa titular.`,
+      });
+    }
+
     const r = pool.request().input('idEmpresa', sql.Int, idEmpresa);
     const sets: string[] = ['AtualizadoEm = GETDATE()'];
+
+    let excedentesParaDesvincular = 0;
 
     if (codigoPlano !== undefined && String(codigoPlano).trim() !== '') {
       const cod = String(codigoPlano).trim().toLowerCase();
       const planCheck = await pool.request()
         .input('cod', sql.VarChar(30), cod)
-        .query(`SELECT TOP 1 CodigoPlano, PrecoCentavos FROM startapp_magicroute..PlanosAssinatura WHERE CodigoPlano = @cod`);
+        .query(`SELECT TOP 1 CodigoPlano, NomeExibicao, PrecoCentavos, ISNULL(MaxCnpjsAdicionais, 0) AS MaxCnpjsAdicionais FROM startapp_magicroute..PlanosAssinatura WHERE CodigoPlano = @cod`);
       if (planCheck.recordset.length === 0) {
         return res.status(400).json({ sucesso: false, mensagem: `Plano "${cod}" não existe.` });
       }
+
+      const maxCnpjsNovo = Number(planCheck.recordset[0].MaxCnpjsAdicionais || 0);
+      const vincCountRes = await pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .query(`SELECT COUNT(*) AS Qtd FROM startapp_magicroute.dbo.EmpresasAssinaturas WHERE IDEmpresaTitular = @idEmpresa`);
+      const vinculadosAtivos = Number(vincCountRes.recordset[0]?.Qtd || 0);
+      const cortesiaResultante =
+        cortesiaVitalicia !== undefined
+          ? Boolean(cortesiaVitalicia)
+          : Boolean(linkInfoRes.recordset[0]?.CortesiaVitalicia);
+
+      if (!cortesiaResultante && vinculadosAtivos > maxCnpjsNovo) {
+        if (desvincularExcedentes !== true) {
+          const excedente = vinculadosAtivos - maxCnpjsNovo;
+          return res.status(400).json({
+            sucesso: false,
+            codigo: 'CNPJS_EXCEDENTES',
+            vinculadosAtivos,
+            limiteNovoPlano: maxCnpjsNovo,
+            mensagem: `Esta empresa possui ${vinculadosAtivos} CNPJ(s) filial(is) vinculado(s), mas o plano ${planCheck.recordset[0].NomeExibicao} permite no máximo ${maxCnpjsNovo}. Desvincule ${excedente} filial(is) ou confirme a opção de desvincular automaticamente os excedentes.`,
+          });
+        }
+        excedentesParaDesvincular = vinculadosAtivos - maxCnpjsNovo;
+      }
+
       r.input('codigoPlano', sql.VarChar(30), cod);
       sets.push('CodigoPlano = @codigoPlano');
     }
@@ -617,6 +714,36 @@ router.patch('/master/empresas/:idEmpresa', requireSuperAdmin, async (req: Reque
       WHERE IDEmpresa = @idEmpresa
     `);
 
+    if (excedentesParaDesvincular > 0) {
+      const filiaisExcedentesRes = await pool.request()
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('qtd', sql.Int, excedentesParaDesvincular)
+        .query(`
+          SELECT TOP (@qtd) IDEmpresa
+          FROM startapp_magicroute.dbo.EmpresasAssinaturas
+          WHERE IDEmpresaTitular = @idEmpresa
+          ORDER BY AtualizadoEm DESC, IDEmpresa DESC
+        `);
+
+      for (const f of filiaisExcedentesRes.recordset) {
+        const idFilial = Number(f.IDEmpresa);
+        await pool.request()
+          .input('idFilial', sql.Int, idFilial)
+          .query(`
+            UPDATE startapp_magicroute.dbo.EmpresasAssinaturas
+            SET IDEmpresaTitular = NULL,
+                ObservacoesAdmin = N'Vínculo removido automaticamente por downgrade de plano da titular',
+                AtualizadoEm = GETDATE()
+            WHERE IDEmpresa = @idFilial;
+
+            UPDATE startapp_magicroute.dbo.SolicitacoesVinculoCnpj
+            SET Status = 'REVOGADO',
+                AnalisadoEm = GETDATE()
+            WHERE IDEmpresaVinculada = @idFilial AND Status = 'APROVADO';
+          `);
+      }
+    }
+
     if (registrarPagamentoManual) {
       const subAtual = await pool.request()
         .input('idEmpresa', sql.Int, idEmpresa)
@@ -632,13 +759,16 @@ router.patch('/master/empresas/:idEmpresa', requireSuperAdmin, async (req: Reque
           ? Math.max(0, Math.round(Number(valorManualCentavos)))
           : Number(subAtual.recordset[0]?.PrecoCentavos || 0);
       const orderNsu = `MAN-${idEmpresa}-${codPlanoFinal}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+      const obsPagManual = String(
+        observacaoPagamentoManual || observacoesAdmin || 'Liberação manual via Painel Master'
+      ).slice(0, 500);
 
       await pool.request()
         .input('orderNsu', sql.VarChar(80), orderNsu)
         .input('idEmpresa', sql.Int, idEmpresa)
         .input('codigoPlano', sql.VarChar(30), codPlanoFinal)
         .input('valor', sql.Int, valorFinal)
-        .input('obs', sql.NVarChar(500), String(observacoesAdmin || 'Liberação manual via Painel Master').slice(0, 500))
+        .input('obs', sql.NVarChar(500), obsPagManual)
         .input('criadoCod', sql.Int, Number(req.auth?.codigo || 0))
         .input('criadoNome', sql.NVarChar(120), String(req.auth?.nomeUsuario || 'Super Admin'))
         .query(`
@@ -659,7 +789,8 @@ router.patch('/master/empresas/:idEmpresa', requireSuperAdmin, async (req: Reque
       });
     } catch {}
 
-    invalidarCacheAssinatura(idEmpresa);
+    // Limpa todo o cache para que todas as filiais vinculadas reflitam imediatamente
+    invalidarCacheAssinatura();
     const resumoAtualizado = await obterResumoAssinaturaEmpresa(idEmpresa);
     res.json({ sucesso: true, assinatura: resumoAtualizado });
   } catch (err: any) {
@@ -890,7 +1021,7 @@ router.get('/master/vinculos', requireSuperAdmin, async (req: Request, res: Resp
       where = 'WHERE s.Status = @status';
     }
 
-    const [solRes, ativosRes] = await Promise.all([
+    const [solRes, ativosRes, pendCountRes] = await Promise.all([
       r.query(`
         SELECT TOP 150
           s.ID, s.IDEmpresaTitular, et.NomeEmpresa AS NomeTitular, et.CNPJ AS CnpjTitular,
@@ -908,9 +1039,14 @@ router.get('/master/vinculos', requireSuperAdmin, async (req: Request, res: Resp
         LEFT JOIN startapp_magicroute.dbo.Empresas et ON et.IDEmpresa = s.IDEmpresaTitular
         LEFT JOIN startapp_magicroute.dbo.EmpresasAssinaturas ea ON ea.IDEmpresa = s.IDEmpresaTitular
         LEFT JOIN startapp_magicroute.dbo.PlanosAssinatura p ON p.CodigoPlano = ea.CodigoPlano
-        LEFT JOIN startapp_magicroute.dbo.Empresas ev
-          ON ev.IDEmpresa = s.IDEmpresaVinculada
-          OR REPLACE(REPLACE(REPLACE(ev.CNPJ, '.', ''), '/', ''), '-', '') = REPLACE(REPLACE(REPLACE(s.CnpjSolicitado, '.', ''), '/', ''), '-', '')
+        OUTER APPLY (
+          SELECT TOP 1 evInner.IDEmpresa, evInner.NomeEmpresa
+          FROM startapp_magicroute.dbo.Empresas evInner
+          WHERE evInner.IDEmpresa = s.IDEmpresaVinculada
+             OR REPLACE(REPLACE(REPLACE(REPLACE(evInner.CNPJ, '.', ''), '/', ''), '-', ''), ' ', '')
+                = REPLACE(REPLACE(REPLACE(REPLACE(s.CnpjSolicitado, '.', ''), '/', ''), '-', ''), ' ', '')
+          ORDER BY CASE WHEN evInner.IDEmpresa = s.IDEmpresaVinculada THEN 0 ELSE 1 END, evInner.IDEmpresa ASC
+        ) ev
         ${where}
         ORDER BY CASE WHEN s.Status = 'PENDENTE' THEN 0 ELSE 1 END, s.CriadoEm DESC
       `),
@@ -931,6 +1067,11 @@ router.get('/master/vinculos', requireSuperAdmin, async (req: Request, res: Resp
         LEFT JOIN startapp_magicroute.dbo.PlanosAssinatura p ON p.CodigoPlano = eat.CodigoPlano
         WHERE ea.IDEmpresaTitular IS NOT NULL
         ORDER BY et.NomeEmpresa ASC, ef.NomeEmpresa ASC
+      `),
+      pool.request().query(`
+        SELECT COUNT(*) AS TotalPendentes
+        FROM startapp_magicroute.dbo.SolicitacoesVinculoCnpj
+        WHERE Status = 'PENDENTE'
       `),
     ]);
 
@@ -960,7 +1101,7 @@ router.get('/master/vinculos', requireSuperAdmin, async (req: Request, res: Resp
     res.json({
       solicitacoes,
       vinculosAtivos: ativosRes.recordset,
-      totalPendentes: solicitacoes.filter((s: any) => String(s.Status).toUpperCase() === 'PENDENTE').length,
+      totalPendentes: Number(pendCountRes.recordset[0]?.TotalPendentes || 0),
     });
   } catch (err: any) {
     console.error('[MASTER vinculos GET]', err?.message);
@@ -1026,10 +1167,17 @@ router.post('/master/vinculos/:id/decidir', requireSuperAdmin, async (req: Reque
     }
 
     const sol = solRes.recordset[0];
+    if (String(sol.Status || '').toUpperCase() !== 'PENDENTE') {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: `Esta solicitação já foi processada anteriormente (status atual: ${sol.Status}).`,
+      });
+    }
+
     const idTitular = Number(sol.IDEmpresaTitular);
 
     if (acao === 'REJEITAR') {
-      await pool.request()
+      const rejRes = await pool.request()
         .input('id', sql.Int, id)
         .input('motivo', sql.NVarChar(500), motivoDecisao || 'Documentação não comprova pertencimento ao mesmo grupo econômico.')
         .input('analisadoPor', sql.NVarChar(120), String(req.auth?.nomeUsuario || 'Super Admin'))
@@ -1039,8 +1187,11 @@ router.post('/master/vinculos/:id/decidir', requireSuperAdmin, async (req: Reque
               MotivoDecisao = @motivo,
               AnalisadoPorNome = @analisadoPor,
               AnalisadoEm = GETDATE()
-          WHERE ID = @id
+          WHERE ID = @id AND Status = 'PENDENTE'
         `);
+      if ((rejRes.rowsAffected?.[0] || 0) !== 1) {
+        return res.status(409).json({ sucesso: false, mensagem: 'Esta solicitação já foi decidida concorrentemente.' });
+      }
       return res.json({ sucesso: true, mensagem: 'Solicitação rejeitada.' });
     }
 
@@ -1052,7 +1203,7 @@ router.post('/master/vinculos/:id/decidir', requireSuperAdmin, async (req: Reque
         .input('cnpjDigits', sql.VarChar(20), cnpjDigits)
         .query(`
           SELECT TOP 1 IDEmpresa FROM startapp_magicroute.dbo.Empresas
-          WHERE REPLACE(REPLACE(REPLACE(CNPJ, '.', ''), '/', ''), '-', '') = @cnpjDigits
+          WHERE REPLACE(REPLACE(REPLACE(REPLACE(CNPJ, '.', ''), '/', ''), '-', ''), ' ', '') = @cnpjDigits
         `);
       if (empFind.recordset.length > 0) {
         idVinculada = Number(empFind.recordset[0].IDEmpresa);
@@ -1070,34 +1221,107 @@ router.post('/master/vinculos/:id/decidir', requireSuperAdmin, async (req: Reque
       return res.status(400).json({ sucesso: false, mensagem: 'A empresa vinculada não pode ser igual à empresa titular.' });
     }
 
+    // Valida existência real de idVinculada na tabela Empresas
+    const existeEmpRes = await pool.request()
+      .input('idVinculada', sql.Int, idVinculada)
+      .query(`SELECT TOP 1 IDEmpresa FROM startapp_magicroute.dbo.Empresas WHERE IDEmpresa = @idVinculada`);
+    if (existeEmpRes.recordset.length === 0) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: `A empresa #${idVinculada} não existe na tabela Empresas.`,
+      });
+    }
+
+    // Valida que a empresa titular não é ela mesma uma filial
+    const titularCheckRes = await pool.request()
+      .input('idTitular', sql.Int, idTitular)
+      .query(`SELECT TOP 1 IDEmpresaTitular FROM startapp_magicroute.dbo.EmpresasAssinaturas WHERE IDEmpresa = @idTitular`);
+    if (titularCheckRes.recordset[0]?.IDEmpresaTitular) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: `A empresa #${idTitular} já é filial de outra empresa (#${titularCheckRes.recordset[0].IDEmpresaTitular}) e não pode atuar como titular.`,
+      });
+    }
+
+    // Valida que idVinculada não está vinculada a outro titular nem é titular de outras filiais (evita cadeia A -> B -> C)
+    const vincCheckRes = await pool.request()
+      .input('idVinculada', sql.Int, idVinculada)
+      .query(`
+        SELECT
+          (SELECT TOP 1 IDEmpresaTitular FROM startapp_magicroute.dbo.EmpresasAssinaturas WHERE IDEmpresa = @idVinculada) AS TitularAtual,
+          (SELECT COUNT(*) FROM startapp_magicroute.dbo.EmpresasAssinaturas WHERE IDEmpresaTitular = @idVinculada) AS FiliaisProprias
+      `);
+    const titularAtualVinc = vincCheckRes.recordset[0]?.TitularAtual ? Number(vincCheckRes.recordset[0].TitularAtual) : null;
+    const filiaisPropriasVinc = Number(vincCheckRes.recordset[0]?.FiliaisProprias || 0);
+    if (titularAtualVinc) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: `A empresa #${idVinculada} já está vinculada à titular #${titularAtualVinc}.`,
+      });
+    }
+    if (filiaisPropriasVinc > 0) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: `A empresa #${idVinculada} já é titular de ${filiaisPropriasVinc} filial(is) e não pode ser vinculada como filial de outro grupo.`,
+      });
+    }
+
+    // Valida cota de CNPJs adicionais da titular (exceto cortesia vitalícia)
+    const resumoTitular = await obterResumoAssinaturaEmpresa(idTitular);
+    const maxCnpjsTitular = Number(resumoTitular.plano.MaxCnpjsAdicionais || 0);
+    if (!resumoTitular.cortesiaVitalicia && resumoTitular.cnpjsVinculadosAtivos >= maxCnpjsTitular) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: `Limite de CNPJs adicionais da titular #${idTitular} atingido (${resumoTitular.cnpjsVinculadosAtivos}/${maxCnpjsTitular} no plano ${resumoTitular.plano.NomeExibicao}).`,
+      });
+    }
+
     await garantirAssinaturaEmpresa(idVinculada);
 
-    await pool.request()
-      .input('idVinculada', sql.Int, idVinculada)
-      .input('idTitular', sql.Int, idTitular)
-      .input('obs', sql.NVarChar(500), `Vinculada ao grupo econômico da empresa #${idTitular} (Solicitação #${id})`)
-      .query(`
-        UPDATE startapp_magicroute.dbo.EmpresasAssinaturas
-        SET IDEmpresaTitular = @idTitular,
-            ObservacoesAdmin = @obs,
-            AtualizadoEm = GETDATE()
-        WHERE IDEmpresa = @idVinculada
-      `);
+    // Transação atômica para evitar aprovação duplicada/concorrente e inconsistência
+    const transaction = pool.transaction();
+    await transaction.begin();
+    try {
+      const upSol = await transaction.request()
+        .input('id', sql.Int, id)
+        .input('idVinculada', sql.Int, idVinculada)
+        .input('motivo', sql.NVarChar(500), motivoDecisao || 'Documentos e quadro societário aprovados.')
+        .input('analisadoPor', sql.NVarChar(120), String(req.auth?.nomeUsuario || 'Super Admin'))
+        .query(`
+          UPDATE startapp_magicroute.dbo.SolicitacoesVinculoCnpj
+          SET Status = 'APROVADO',
+              IDEmpresaVinculada = @idVinculada,
+              MotivoDecisao = @motivo,
+              AnalisadoPorNome = @analisadoPor,
+              AnalisadoEm = GETDATE()
+          WHERE ID = @id AND Status = 'PENDENTE'
+        `);
 
-    await pool.request()
-      .input('id', sql.Int, id)
-      .input('idVinculada', sql.Int, idVinculada)
-      .input('motivo', sql.NVarChar(500), motivoDecisao || 'Documentos e quadro societário aprovados.')
-      .input('analisadoPor', sql.NVarChar(120), String(req.auth?.nomeUsuario || 'Super Admin'))
-      .query(`
-        UPDATE startapp_magicroute.dbo.SolicitacoesVinculoCnpj
-        SET Status = 'APROVADO',
-            IDEmpresaVinculada = @idVinculada,
-            MotivoDecisao = @motivo,
-            AnalisadoPorNome = @analisadoPor,
-            AnalisadoEm = GETDATE()
-        WHERE ID = @id
-      `);
+      if ((upSol.rowsAffected?.[0] || 0) !== 1) {
+        await transaction.rollback();
+        return res.status(409).json({
+          sucesso: false,
+          mensagem: 'Esta solicitação já foi decidida por outra operação.',
+        });
+      }
+
+      await transaction.request()
+        .input('idVinculada', sql.Int, idVinculada)
+        .input('idTitular', sql.Int, idTitular)
+        .input('obs', sql.NVarChar(500), `Vinculada ao grupo econômico da empresa #${idTitular} (Solicitação #${id})`)
+        .query(`
+          UPDATE startapp_magicroute.dbo.EmpresasAssinaturas
+          SET IDEmpresaTitular = @idTitular,
+              ObservacoesAdmin = @obs,
+              AtualizadoEm = GETDATE()
+          WHERE IDEmpresa = @idVinculada
+        `);
+
+      await transaction.commit();
+    } catch (txErr) {
+      await transaction.rollback();
+      throw txErr;
+    }
 
     invalidarCacheAssinatura();
 

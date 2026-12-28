@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { useSubscription } from '../contexts/SubscriptionContext';
 import { buscarEntregasPorLote, buscarPontosGPS } from '../services/api';
 import { Map as MapIcon, Loader2, List, ExternalLink, ArrowLeft, Truck } from 'lucide-react';
 import { GoogleMap, useJsApiLoader, MarkerF, InfoWindowF, PolylineF } from '@react-google-maps/api';
@@ -15,6 +16,8 @@ const getPrimeiroNome = (nomeCompleto: string) => {
 
 export default function Mapa() {
   const { user } = useAuth();
+  const { podeUsar } = useSubscription();
+  const temGpsAoVivo = podeUsar('gps_ao_vivo');
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const idLote = searchParams.get('idLote') || '';
@@ -56,9 +59,13 @@ export default function Mapa() {
       const result = await buscarEntregasPorLote(user.idEmpresa, isAdm ? '' : user.codigo, idLote);
       setEntregas(result || []);
       
-      // Buscar histórico de GPS do motorista isolado por empresa (multi-tenant)
-      const points = await buscarPontosGPS(idLote, user.idEmpresa);
-      setGpsPoints(points || []);
+      // Buscar histórico de GPS do motorista isolado por empresa (somente se plano libera GPS ao vivo)
+      if (temGpsAoVivo) {
+        const points = await buscarPontosGPS(idLote, user.idEmpresa);
+        setGpsPoints(points || []);
+      } else {
+        setGpsPoints([]);
+      }
     } catch (err) {
       console.error('Erro ao buscar entregas/GPS:', err);
     } finally {
@@ -75,7 +82,7 @@ export default function Mapa() {
     }, 5000);
 
     return () => clearInterval(interval);
-  }, [idLote, user]);
+  }, [idLote, user, temGpsAoVivo]);
 
   useEffect(() => {
     if (!isLoaded || entregas.length === 0) return;
@@ -962,6 +969,45 @@ export default function Mapa() {
           </button>
         </div>
       </div>
+
+      {/* Aviso amigável quando o plano atual não inclui GPS ao vivo */}
+      {!temGpsAoVivo && (
+        <div
+          style={{
+            padding: '10px 20px',
+            background: 'rgba(140,44,245,0.08)',
+            borderBottom: '1px solid rgba(140,44,245,0.25)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
+            fontSize: '0.82rem',
+            color: '#5b21b6',
+          }}
+        >
+          <span>
+            <strong>Rastreamento GPS ao vivo indisponível no plano atual:</strong> o mapa continua exibindo a rota planejada e as paradas. Faça upgrade para o plano <strong>Prata</strong> ou superior para acompanhar o motorista em tempo real.
+          </span>
+          {user?.tipoPessoaAtivo === 'Administrador' && (
+            <button
+              onClick={() => navigate('/planos')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '7px',
+                border: 'none',
+                background: '#8c2cf5',
+                color: '#ffffff',
+                fontWeight: 700,
+                fontSize: '0.78rem',
+                cursor: 'pointer',
+              }}
+            >
+              Ver Planos
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Main Content Side-by-Side */}
       <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>

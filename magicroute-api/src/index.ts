@@ -92,8 +92,8 @@ app.use(cors({
   maxAge: 86400, // Cache de preflight CORS por 24h (reduz rajadas de OPTIONS no polling)
 }));
 
-app.use(express.json({ limit: '25mb' }));
-app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+app.use(express.json({ limit: '32mb' }));
+app.use(express.urlencoded({ extended: true, limit: '32mb' }));
 
 // Rate limit específico para login (proteção contra força bruta)
 const loginLimiter = rateLimit({
@@ -236,7 +236,7 @@ app.get('/UrlCliente', async (req: Request, res: Response) => {
         SELECT IDEmpresa, NomeEmpresa, CNPJ
         FROM startapp_magicroute..Empresas
         WHERE CNPJ = @cnpjRaw
-           OR REPLACE(REPLACE(REPLACE(CNPJ, '.', ''), '/', ''), '-', '') = @cnpjDigits
+           OR REPLACE(REPLACE(REPLACE(REPLACE(CNPJ, '.', ''), '/', ''), '-', ''), ' ', '') = @cnpjDigits
       `);
     res.json(result.recordset);
   } catch (err: any) {
@@ -1272,7 +1272,7 @@ app.post('/AdicionarUsuario', requireAdmin, async (req: Request, res: Response) 
   }
 
   try {
-    if (!req.auth?.isSuperAdmin && situacao.toUpperCase() === 'ATIVO') {
+    if (!req.auth?.isSuperAdmin && ['ATIVO', 'A', ''].includes(situacao.trim().toUpperCase())) {
       const tpUpper = tipoPessoa.toUpperCase();
       if (tpUpper === 'M' || tpUpper === 'A/M') {
         const limMot = await verificarLimiteCadastro(idEmpresa, 'motorista');
@@ -1371,7 +1371,7 @@ app.post('/EditarUsuario', requireAdmin, async (req: Request, res: Response) => 
   try {
     const pool = await getPool();
 
-    if (!req.auth?.isSuperAdmin && situacao.toUpperCase() === 'ATIVO') {
+    if (!req.auth?.isSuperAdmin && ['ATIVO', 'A', ''].includes(situacao.trim().toUpperCase())) {
       const prevRes = await pool.request()
         .input('idEmpresa', sql.Int, idEmpresa)
         .input('codigoOriginal', sql.Int, codigoOriginal)

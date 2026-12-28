@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
 import { getPool, sql } from '../config/database';
 import { requireAdmin } from '../middleware/auth';
+import { requireIntegracaoApi } from '../middleware/subscription';
+import { obterResumoAssinaturaEmpresa } from '../services/subscription.service';
 
 const router = Router();
 
@@ -77,6 +79,33 @@ router.patch('/empresa', requireAdmin, async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[CONFIG PATCH]', err?.message);
     res.status(500).json({ sucesso: false, mensagem: 'Erro ao salvar configurações.' });
+  }
+});
+
+/**
+ * GET /api/configuracoes/integracao-api
+ * Status e parâmetros da integração ERP via API (restrito a Admin + planos com PermiteIntegracaoApi)
+ */
+router.get('/integracao-api', requireAdmin, requireIntegracaoApi, async (req: Request, res: Response) => {
+  try {
+    const idEmpresa = Number(req.auth?.idEmpresa);
+    const resumo = await obterResumoAssinaturaEmpresa(idEmpresa);
+    res.json({
+      sucesso: true,
+      habilitado: true,
+      idEmpresa,
+      plano: resumo.plano.NomeExibicao,
+      codigoPlano: resumo.plano.CodigoPlano,
+      endpoints: {
+        importarLote: '/api/entregas/importar-lote',
+        importarRotasExcel: '/api/entregas/importar-rotas-excel',
+        listarEntregasPorData: '/api/entregas/por-data',
+        consultarLote: '/api/entregas/lote-info/:idLote',
+      },
+    });
+  } catch (err: any) {
+    console.error('[CONFIG integracao-api]', err?.message);
+    res.status(500).json({ sucesso: false, mensagem: 'Erro ao consultar status da integração API.' });
   }
 });
 

@@ -5,7 +5,11 @@ import { getPool } from '../config/database';
 import { hashPassword, requireAdmin } from '../middleware/auth';
 import { getDirectionsETA } from '../services/google.service';
 import { ordenarPorJanelasDeTempo, EntregaParaRoteirizar, parseHoraRaw } from '../services/routing.service';
-import { verificarLimiteCadastro, verificarPermissaoRecurso } from '../services/subscription.service';
+import {
+  isLimitUnlimited,
+  obterResumoAssinaturaEmpresa,
+  verificarPermissaoRecurso,
+} from '../services/subscription.service';
 import { registrarLogInterno } from './logs.routes';
 
 const router = Router();
@@ -1128,6 +1132,19 @@ router.post('/importar-lote', requireAdmin, async (req: Request, res: Response) 
   }
 
   try {
+    if (!req.auth?.isSuperAdmin) {
+      const permExcel = await verificarPermissaoRecurso(idEmp, 'importacao_excel');
+      if (!permExcel.permitido) {
+        return res.status(403).json({
+          sucesso: false,
+          codigo: 'LIMITE_PLANO',
+          recurso: 'importacao_excel',
+          erro: permExcel.mensagem,
+          mensagem: permExcel.mensagem,
+        });
+      }
+    }
+
     const pool = await getPool();
     const transaction = pool.transaction();
     await transaction.begin();
@@ -1312,6 +1329,8 @@ router.post('/importar-rotas-excel', requireAdmin, async (req: Request, res: Res
   const removerAusentes = Boolean(RemoverAusentes);
 
   try {
+    const pool = await getPool();
+
     if (!req.auth?.isSuperAdmin) {
       const permExcel = await verificarPermissaoRecurso(idEmp, 'importacao_excel');
       if (!permExcel.permitido) {
@@ -1323,19 +1342,110 @@ router.post('/importar-rotas-excel', requireAdmin, async (req: Request, res: Res
           mensagem: permExcel.mensagem,
         });
       }
-      const limRota = await verificarLimiteCadastro(idEmp, 'rota_mes');
-      if (!limRota.permitido) {
-        return res.status(403).json({
-          sucesso: false,
-          codigo: 'LIMITE_PLANO',
-          recurso: 'rota_mes',
-          erro: limRota.mensagem,
-          mensagem: limRota.mensagem,
-        });
+
+      const resumo = await obterResumoAssinaturaEmpresa(idEmp);
+      if (!resumo.cortesiaVitalicia) {
+        const { plano, uso } = resumo;
+
+        // 1. Checar quais lotes da planilha já existem na empresa e contar apenas os NOVOS no mês atual
+        const lotesExistRes = await pool.request()
+          .input('idEmp', sql.Int, idEmp)
+          .query(`SELECT IDLote FROM startapp_magicroute..Lotes WHERE IDEmpresa = @idEmp`);
+        const lotesExistentes = new Set<number>(lotesExistRes.recordset.map((r: any) => Number(r.IDLote)));
+
+        const agora = new Date();
+        const anoAtual = agora.getFullYear();
+        const mesAtual = agora.getMonth() + 1;
+
+        const novosLotesNoMes = new Set<number>();
+        const novosMotCandidatos = new Set<number>();
+        const novosVeiCandidatos = new Set<number>();
+
+        for (const rota of Rotas) {
+          const idLoteNum = Number(rota?.NumeroCarga || rota?.IDLote);
+          if (idLoteNum && !isNaN(idLoteNum) && !lotesExistentes.has(idLoteNum)) {
+            const dataFmt = normalizarDataFlexivel(rota?.DataCarga || rota?.DataLote);
+            const [yStr, mStr] = dataFmt.iso.split('-');
+            if (Number(yStr) === anoAtual && Number(mStr) === mesAtual) {
+              novosLotesNoMes.add(idLoteNum);
+            }
+          }
+
+          const codMot = Number(rota?.CodigoMotorista) || 0;
+          const nomeMot = String(rota?.NomeMotorista || '').trim();
+          if (codMot > 0 && nomeMot) {
+            novosMotCandidatos.add(codMot);
+          }
+
+          const codVei = Number(rota?.CodigoVeiculo) || 0;
+          const nomeVei = String(rota?.NomeVeiculo || '').trim();
+          const placaVei = String(rota?.PlacaVeiculo || '').trim();
+          if (codVei > 0 && (nomeVei || placaVei)) {
+            novosVeiCandidatos.add(codVei);
+          }
+        }
+
+        if (
+          novosLotesNoMes.size > 0 &&
+          !isLimitUnlimited(plano.MaxRotasMes) &&
+          uso.rotasMes + novosLotesNoMes.size > plano.MaxRotasMes
+        ) {
+          const msg = `Limite do plano ${plano.NomeExibicao} excedido: ${uso.rotasMes} rota(s) no mês atual + ${novosLotesNoMes.size} nova(s) ultrapassa o máximo de ${plano.MaxRotasMes} rota(s)/mês. Faça upgrade em "Planos e Assinatura".`;
+          return res.status(403).json({
+            sucesso: false,
+            codigo: 'LIMITE_PLANO',
+            recurso: 'rota_mes',
+            erro: msg,
+            mensagem: msg,
+          });
+        }
+
+        // 2. Validar cota de motoristas antes de auto-cadastrar na tabela Usuarios
+        if (novosMotCandidatos.size > 0 && !isLimitUnlimited(plano.MaxMotoristas)) {
+          const motsExistRes = await pool.request()
+            .input('idEmp', sql.Int, idEmp)
+            .query(`SELECT DISTINCT Codigo FROM startapp_magicroute..Usuarios WHERE IDEmpresa = @idEmp`);
+          const motsExistentes = new Set<number>(motsExistRes.recordset.map((r: any) => Number(r.Codigo)));
+          let novosMotoristas = 0;
+          for (const cod of novosMotCandidatos) {
+            if (!motsExistentes.has(cod)) novosMotoristas++;
+          }
+          if (novosMotoristas > 0 && uso.motoristasAtivos + novosMotoristas > plano.MaxMotoristas) {
+            const msg = `Limite do plano ${plano.NomeExibicao} excedido: a planilha cadastraria ${novosMotoristas} novo(s) motorista(s), ultrapassando o limite de ${plano.MaxMotoristas} motorista(s) ativo(s) (atual: ${uso.motoristasAtivos}). Faça upgrade em "Planos e Assinatura".`;
+            return res.status(403).json({
+              sucesso: false,
+              codigo: 'LIMITE_PLANO',
+              recurso: 'motorista',
+              erro: msg,
+              mensagem: msg,
+            });
+          }
+        }
+
+        // 3. Validar cota de veículos antes de auto-cadastrar na tabela Veiculos
+        if (novosVeiCandidatos.size > 0 && !isLimitUnlimited(plano.MaxVeiculos)) {
+          const veisExistRes = await pool.request()
+            .input('idEmp', sql.Int, idEmp)
+            .query(`SELECT DISTINCT CodigoVeiculo FROM startapp_magicroute..Veiculos WHERE IdEmpresa = @idEmp`);
+          const veisExistentes = new Set<number>(veisExistRes.recordset.map((r: any) => Number(r.CodigoVeiculo)));
+          let novosVeiculos = 0;
+          for (const cod of novosVeiCandidatos) {
+            if (!veisExistentes.has(cod)) novosVeiculos++;
+          }
+          if (novosVeiculos > 0 && uso.veiculos + novosVeiculos > plano.MaxVeiculos) {
+            const msg = `Limite do plano ${plano.NomeExibicao} excedido: a planilha cadastraria ${novosVeiculos} novo(s) veículo(s), ultrapassando o limite de ${plano.MaxVeiculos} veículo(s) (atual: ${uso.veiculos}). Faça upgrade em "Planos e Assinatura".`;
+            return res.status(403).json({
+              sucesso: false,
+              codigo: 'LIMITE_PLANO',
+              recurso: 'veiculo',
+              erro: msg,
+              mensagem: msg,
+            });
+          }
+        }
       }
     }
 
-    const pool = await getPool();
     const transaction = pool.transaction();
     await transaction.begin();
 

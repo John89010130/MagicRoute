@@ -1,7 +1,7 @@
 import { ReactNode, useEffect } from 'react';
 import { HashRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
-import { AlertTriangle } from 'lucide-react';
-import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { AlertTriangle, Loader2 } from 'lucide-react';
+import { AuthProvider, getStoredUser, useAuth } from './contexts/AuthContext';
 import { SubscriptionProvider, useSubscription } from './contexts/SubscriptionContext';
 import Layout from './components/Layout';
 import Login from './pages/Login';
@@ -29,10 +29,18 @@ function normalizarRetornoInfinitePayNaUrl() {
   if (typeof window === 'undefined') return;
   const search = window.location.search;
   if (!search) return;
-  const params = new URLSearchParams(search);
+  // Normaliza eventuais '?' duplicados concatenados pela InfinitePay (ex.: ?pagamento_retorno=1&order_nsu=... ?slug=...)
+  const rawSearch = search.startsWith('?') ? search.slice(1) : search;
+  const normalizedSearch = rawSearch.replace(/\?/g, '&');
+  const params = new URLSearchParams(normalizedSearch);
   if (params.get('pagamento_retorno') === '1' || (params.get('order_nsu') && (params.get('slug') || params.get('transaction_nsu')))) {
     params.delete('pagamento_retorno');
     const cleanQs = params.toString();
+    if (!getStoredUser()) {
+      try {
+        sessionStorage.setItem('magicroute_pending_payment_return', cleanQs);
+      } catch {}
+    }
     const targetHash = `#/planos/retorno${cleanQs ? `?${cleanQs}` : ''}`;
     window.history.replaceState(null, '', `${window.location.pathname}${targetHash}`);
   }
@@ -42,14 +50,54 @@ normalizarRetornoInfinitePayNaUrl();
 
 function ProtectedLayout() {
   const { isAuthenticated, user } = useAuth();
-  const { bloqueada, assinatura, podeUsar } = useSubscription();
+  const { bloqueada, assinatura, podeUsar, initialized } = useSubscription();
   const location = useLocation();
 
+  const isMotorista = user?.tipoPessoaAtivo === 'Motorista' || user?.tipoPessoa === 'M';
+  const semAcessoAppMotorista = Boolean(isMotorista && assinatura && !podeUsar('acesso_app'));
+
+  // Ao detectar assinatura bloqueada ou motorista sem acesso ao App, encerra imediatamente qualquer GPS ativo
+  useEffect(() => {
+    if (isAuthenticated && (bloqueada || semAcessoAppMotorista)) {
+      try {
+        localStorage.removeItem('gps_tracking_active');
+        window.dispatchEvent(new CustomEvent('parar-gps'));
+      } catch {}
+    }
+  }, [isAuthenticated, bloqueada, semAcessoAppMotorista]);
+
   if (!isAuthenticated) {
+    if (location.pathname === '/planos/retorno' && location.search) {
+      try {
+        const cleanQs = location.search.replace(/^\?/, '').replace(/\?/g, '&');
+        if (cleanQs) {
+          sessionStorage.setItem('magicroute_pending_payment_return', cleanQs);
+        }
+      } catch {}
+    }
     return <Navigate to="/" replace />;
   }
 
-  const isMotorista = user?.tipoPessoaAtivo === 'Motorista' || user?.tipoPessoa === 'M';
+  // Aguarda o primeiro carregamento da assinatura antes de renderizar módulos protegidos (evita flash e rajada de 402)
+  if (!initialized) {
+    return (
+      <div
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '12px',
+          background: 'var(--bg-primary, #f8f9fe)',
+          color: 'var(--text-secondary, #64748b)',
+        }}
+      >
+        <Loader2 size={32} color="#8c2cf5" className="spin" />
+        <span style={{ fontSize: '0.88rem', fontWeight: 600 }}>Carregando assinatura...</span>
+      </div>
+    );
+  }
 
   // Bloqueio imediato no vencimento:
   // - Motorista vê tela informativa limpa (sem checkout externo — compatível com Play Store)
@@ -161,8 +209,8 @@ function AdminRoute({ children }: { children: ReactNode }) {
 }
 
 function SuperAdminRoute({ children }: { children: ReactNode }) {
-  const { isSuperAdmin, loading } = useSubscription();
-  if (loading) return null;
+  const { isSuperAdmin, initialized } = useSubscription();
+  if (!initialized) return null;
   if (!isSuperAdmin) {
     return <Navigate to="/dashboard" replace />;
   }

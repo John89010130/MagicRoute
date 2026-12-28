@@ -94,8 +94,10 @@ export default function Planos() {
   const [historico, setHistorico] = useState<PagamentoHistorico[]>([]);
   const [loadingHist, setLoadingHist] = useState(false);
   const [checkoutLoadingPlano, setCheckoutLoadingPlano] = useState<string | null>(null);
+  const [checkoutUrlGerado, setCheckoutUrlGerado] = useState<{ url: string; nomePlano: string; popupBloqueado: boolean } | null>(null);
   const [verificandoOrder, setVerificandoOrder] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tipo: 'ok' | 'erro' | 'info'; texto: string } | null>(null);
+  const [erroGrupo, setErroGrupo] = useState<string | null>(null);
 
   // Grupo Econômico (Multi-CNPJ)
   const [grupoData, setGrupoData] = useState<{
@@ -125,11 +127,12 @@ export default function Planos() {
   const isPlayStoreApp = import.meta.env.VITE_PLAY_STORE === 'true' && Capacitor.isNativePlatform();
 
   const carregarGrupo = async () => {
+    setErroGrupo(null);
     try {
       const data = await buscarGrupoEconomico();
       if (data) setGrupoData(data);
-    } catch {
-      // ignora erro silenciosamente
+    } catch (err: any) {
+      setErroGrupo(err?.message || 'Não foi possível carregar os dados do grupo econômico.');
     }
   };
 
@@ -155,6 +158,8 @@ export default function Planos() {
     if (!files || files.length === 0) return;
     setFeedback(null);
     const novos: Array<{ nome: string; mimeType: string; tamanhoBytes: number; base64: string }> = [...docsGrupo];
+    let totalBytes = novos.reduce((acc, item) => acc + Number(item.tamanhoBytes || 0), 0);
+    const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 
     for (const file of Array.from(files)) {
       if (novos.length >= 4) {
@@ -165,24 +170,36 @@ export default function Planos() {
         setFeedback({ tipo: 'erro', texto: `O arquivo "${file.name}" excede o limite de 5 MB.` });
         continue;
       }
+      if (totalBytes + file.size > MAX_TOTAL_BYTES) {
+        setFeedback({ tipo: 'erro', texto: 'O total combinado dos documentos anexados não pode ultrapassar 20 MB.' });
+        break;
+      }
       const allowed = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
       if (!allowed.includes(file.type.toLowerCase())) {
         setFeedback({ tipo: 'erro', texto: `Formato não suportado em "${file.name}". Envie PDF, JPG, PNG ou WEBP.` });
         continue;
       }
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Falha ao ler arquivo'));
-        reader.readAsDataURL(file);
-      });
-      const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-      novos.push({
-        nome: file.name,
-        mimeType: file.type.toLowerCase(),
-        tamanhoBytes: file.size,
-        base64,
-      });
+      try {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error(`Não foi possível ler o arquivo "${file.name}".`));
+          reader.readAsDataURL(file);
+        });
+        const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+        novos.push({
+          nome: file.name,
+          mimeType: file.type.toLowerCase(),
+          tamanhoBytes: file.size,
+          base64,
+        });
+        totalBytes += file.size;
+      } catch (readErr: any) {
+        setFeedback({
+          tipo: 'erro',
+          texto: readErr?.message || `Falha ao ler o arquivo "${file.name}". Tente novamente.`,
+        });
+      }
     }
     setDocsGrupo(novos);
   };
@@ -224,16 +241,25 @@ export default function Planos() {
 
   const handlePagarInfinitePay = async (plano: PlanoAssinatura) => {
     setFeedback(null);
+    setCheckoutUrlGerado(null);
     setCheckoutLoadingPlano(plano.CodigoPlano);
     try {
       const res = await criarCheckoutInfinitePay(plano.CodigoPlano);
       if (res?.sucesso && res?.checkoutUrl) {
+        const win = window.open(res.checkoutUrl, '_blank', 'noopener,noreferrer');
+        const popupBloqueado = !win;
+        setCheckoutUrlGerado({
+          url: res.checkoutUrl,
+          nomePlano: plano.NomeExibicao,
+          popupBloqueado,
+        });
         setFeedback({
           tipo: 'info',
-          texto: `Link de pagamento gerado para o plano ${plano.NomeExibicao}! Conclua o pagamento via PIX ou Cartão na aba da InfinitePay.`,
+          texto: popupBloqueado
+            ? `Link de pagamento gerado para o plano ${plano.NomeExibicao}! Seu navegador bloqueou a abertura automática — clique no botão abaixo para abrir a página da InfinitePay.`
+            : `Link de pagamento gerado para o plano ${plano.NomeExibicao}! Conclua o pagamento via PIX ou Cartão na aba da InfinitePay.`,
         });
         carregarHistorico();
-        window.open(res.checkoutUrl, '_blank', 'noopener,noreferrer');
       } else {
         setFeedback({ tipo: 'erro', texto: res?.mensagem || 'Não foi possível gerar o link de pagamento.' });
       }
@@ -420,9 +446,60 @@ export default function Planos() {
                 : 'rgba(140,44,245,0.12)',
             color: feedback.tipo === 'ok' ? '#047857' : feedback.tipo === 'erro' ? '#b91c1c' : '#6d28d9',
             border: `1px solid ${feedback.tipo === 'ok' ? '#10b981' : feedback.tipo === 'erro' ? '#ef4444' : '#8c2cf5'}`,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
           }}
         >
-          {feedback.texto}
+          <span>{feedback.texto}</span>
+          {checkoutUrlGerado && (
+            <div>
+              <a
+                href={checkoutUrlGerado.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  padding: '9px 16px',
+                  borderRadius: '8px',
+                  background: '#8c2cf5',
+                  color: '#ffffff',
+                  textDecoration: 'none',
+                  fontWeight: 700,
+                  fontSize: '0.84rem',
+                }}
+              >
+                <ExternalLink size={15} />
+                Abrir página de pagamento InfinitePay ({checkoutUrlGerado.nomePlano})
+              </a>
+            </div>
+          )}
+        </div>
+      )}
+
+      {assinatura?.cortesiaVitalicia && (
+        <div
+          style={{
+            background: 'rgba(16,185,129,0.12)',
+            border: '1px solid #10b981',
+            borderRadius: '12px',
+            padding: '14px 18px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '12px',
+            color: '#047857',
+            fontSize: '0.88rem',
+          }}
+        >
+          <Crown size={22} style={{ flexShrink: 0 }} />
+          <div>
+            <strong>Cortesia Vitalícia ativa nesta empresa!</strong>
+            <div style={{ fontSize: '0.82rem', marginTop: '2px' }}>
+              Seu acesso está liberado permanentemente sem vencimento e sem necessidade de pagamento mensal.
+            </div>
+          </div>
         </div>
       )}
 
@@ -726,29 +803,48 @@ export default function Planos() {
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px' }}>
                     <button
                       onClick={() => handlePagarInfinitePay(plano)}
-                      disabled={Boolean(checkoutLoadingPlano) || !assinatura?.infinitePayConfigurado}
+                      disabled={
+                        Boolean(checkoutLoadingPlano) ||
+                        !assinatura?.infinitePayConfigurado ||
+                        Boolean(assinatura?.cortesiaVitalicia)
+                      }
                       style={{
                         width: '100%',
                         padding: '11px 14px',
                         borderRadius: '9px',
                         border: 'none',
-                        background: plano.Destaque
+                        background: assinatura?.cortesiaVitalicia
+                          ? '#059669'
+                          : plano.Destaque
                           ? 'linear-gradient(135deg, #8c2cf5 0%, #6d28d9 100%)'
                           : '#111827',
                         color: '#ffffff',
                         fontWeight: 700,
                         fontSize: '0.84rem',
-                        cursor: Boolean(checkoutLoadingPlano) || !assinatura?.infinitePayConfigurado ? 'not-allowed' : 'pointer',
-                        opacity: !assinatura?.infinitePayConfigurado ? 0.55 : 1,
+                        cursor:
+                          Boolean(checkoutLoadingPlano) ||
+                          !assinatura?.infinitePayConfigurado ||
+                          Boolean(assinatura?.cortesiaVitalicia)
+                            ? 'not-allowed'
+                            : 'pointer',
+                        opacity: !assinatura?.infinitePayConfigurado || assinatura?.cortesiaVitalicia ? 0.65 : 1,
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
                         gap: '8px',
                       }}
-                      title={!assinatura?.infinitePayConfigurado ? 'InfinitePay ainda não configurada no servidor' : 'Pagar com PIX ou Cartão via InfinitePay'}
+                      title={
+                        assinatura?.cortesiaVitalicia
+                          ? 'Empresa possui Cortesia Vitalícia ativa — pagamento não necessário'
+                          : !assinatura?.infinitePayConfigurado
+                          ? 'InfinitePay ainda não configurada no servidor'
+                          : 'Pagar com PIX ou Cartão via InfinitePay'
+                      }
                     >
                       <CreditCard size={16} />
-                      {pagandoEste
+                      {assinatura?.cortesiaVitalicia
+                        ? 'Cortesia Vitalícia ativa'
+                        : pagandoEste
                         ? 'Gerando link...'
                         : ehAtual
                         ? 'Renovar (+30 dias)'
@@ -835,6 +931,48 @@ export default function Planos() {
             )}
           </div>
 
+          {erroGrupo && (
+            <div
+              style={{
+                padding: '10px 14px',
+                borderRadius: '9px',
+                background: 'rgba(239,68,68,0.12)',
+                border: '1px solid #ef4444',
+                color: '#b91c1c',
+                fontSize: '0.82rem',
+                fontWeight: 600,
+              }}
+            >
+              {erroGrupo}
+            </div>
+          )}
+
+          {/* Empresas já vinculadas — sempre visíveis quando houver, mesmo se MaxCnpjsAdicionais <= 0 */}
+          {grupoData && grupoData.vinculadas.length > 0 && (
+            <div>
+              <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '8px' }}>
+                CNPJs ativos consumindo este plano ({grupoData.vinculadas.length}):
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                {grupoData.vinculadas.map((v) => (
+                  <div
+                    key={v.IDEmpresa}
+                    style={{
+                      padding: '10px 14px',
+                      borderRadius: '9px',
+                      background: 'rgba(16,185,129,0.1)',
+                      border: '1px solid #10b981',
+                      fontSize: '0.82rem',
+                    }}
+                  >
+                    <strong style={{ color: 'var(--text-primary)' }}>#{v.IDEmpresa} — {v.NomeEmpresa}</strong>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{v.CNPJ}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {(assinatura?.plano?.MaxCnpjsAdicionais || 0) <= 0 ? (
             <div
               style={{
@@ -851,32 +989,6 @@ export default function Planos() {
             </div>
           ) : (
             <>
-              {/* Empresas já vinculadas */}
-              {grupoData && grupoData.vinculadas.length > 0 && (
-                <div>
-                  <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '8px' }}>
-                    CNPJs ativos consumindo este plano:
-                  </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
-                    {grupoData.vinculadas.map((v) => (
-                      <div
-                        key={v.IDEmpresa}
-                        style={{
-                          padding: '10px 14px',
-                          borderRadius: '9px',
-                          background: 'rgba(16,185,129,0.1)',
-                          border: '1px solid #10b981',
-                          fontSize: '0.82rem',
-                        }}
-                      >
-                        <strong style={{ color: 'var(--text-primary)' }}>#{v.IDEmpresa} — {v.NomeEmpresa}</strong>
-                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{v.CNPJ}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               {/* Formulário de nova solicitação */}
               {grupoData && grupoData.cnpjsVinculadosAtivos + grupoData.pendentes < (assinatura?.plano?.MaxCnpjsAdicionais || 0) && (
                 <div

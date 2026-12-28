@@ -128,20 +128,37 @@ export default function Login() {
       if (result && result.sucesso && result.token && result.usuario) {
         const u = result.usuario;
         const dbTipo = u.TipoPessoa || (tipoPessoa === 'Administrador' ? 'A' : 'M');
+        const perfilAtivoFinal = u.TipoPessoaAtivo || tipoPessoa;
         login({
           idEmpresa: String(info.IDEmpresa),
           nomeEmpresa: info.NomeEmpresa || info.Empresa || 'Empresa',
           cnpj: cnpj,
           urlApi: info.UrlAPI || '',
           tipoPessoa: dbTipo,
-          tipoPessoaAtivo: u.TipoPessoaAtivo || tipoPessoa,
+          tipoPessoaAtivo: perfilAtivoFinal,
           codigo: String(u.Codigo || codigo),
           nomeUsuario: u.Nome || u.NomeUsuario || 'Usuário',
           token: result.token,
           isSuperAdmin: Boolean(u.IsSuperAdmin),
         });
-        const targetPath = tipoPessoa === 'Motorista' ? '/inicio' : '/dashboard';
-        navigate(targetPath);
+
+        // Se o usuário voltou da InfinitePay deslogado e entrou como Admin, redireciona direto para confirmar o pagamento
+        let pendingReturnQs = '';
+        if (perfilAtivoFinal !== 'Motorista') {
+          try {
+            pendingReturnQs = sessionStorage.getItem('magicroute_pending_payment_return') || '';
+            if (pendingReturnQs) {
+              sessionStorage.removeItem('magicroute_pending_payment_return');
+            }
+          } catch {}
+        }
+
+        if (pendingReturnQs) {
+          navigate(`/planos/retorno?${pendingReturnQs}`);
+        } else {
+          const targetPath = perfilAtivoFinal === 'Motorista' ? '/inicio' : '/dashboard';
+          navigate(targetPath);
+        }
       } else {
         setError(result?.mensagem || 'Código, perfil ou senha inválidos.');
       }

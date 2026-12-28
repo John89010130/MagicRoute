@@ -459,7 +459,7 @@ export default function ImportarRotasExcelModal({
         setErros([res?.erro || 'Erro desconhecido ao importar planilha.']);
       }
     } catch (err: any) {
-      setErros(['Erro de comunicação com o servidor: ' + (err?.message || String(err))]);
+      setErros([err?.message || String(err)]);
     } finally {
       setLoading(false);
     }

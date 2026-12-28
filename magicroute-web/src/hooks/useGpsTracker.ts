@@ -138,6 +138,11 @@ export function useGpsTracker() {
   const idLoteRef = useRef<string>('');
   const numeroPedidoRef = useRef<string>('');
 
+  const isErroBloqueioPlanoOuAssinatura = (msg: string) =>
+    /(Erro 402|Erro 403|assinatura|vencid|congelad|cancelad|limite do plano|upgrade|acesso_app|gps_ao_vivo|não está disponível no plano|não inclui)/i.test(
+      msg
+    );
+
   // ─── Envio da fila com try/finally para nunca travar ───────────────────────
   const enviarFilaPendentes = async () => {
     const filaSalva = localStorage.getItem('gps_pending_queue');
@@ -185,6 +190,18 @@ export function useGpsTracker() {
             adicionarGpsLog(`[Fila] ✓ Enviado! Lat ${ponto.latitude}, Lng ${ponto.longitude} (${Date.now() - tStart}ms, tentativa ${retries + 1})`);
           } catch (err: any) {
             const msg = String(err?.message || '');
+            // Assinatura vencida (402) ou recurso bloqueado pelo plano (403): encerra rastreamento e evita loop infinito
+            if (isErroBloqueioPlanoOuAssinatura(msg)) {
+              adicionarGpsLog(`[Fila] ✗ Assinatura/plano bloqueado (${msg}). Encerrando rastreamento GPS.`);
+              pontosRestantes.length = 0;
+              try {
+                localStorage.removeItem('gps_tracking_active');
+                localStorage.removeItem('gps_pending_queue');
+              } catch {}
+              stopWatcher();
+              enviado = false;
+              break;
+            }
             // Erros 4xx (exceto falta de rede): descarta o ponto para não travar a fila
             if (/Erro 4\d\d|Sessão|inválid|obrigatóri/i.test(msg)) {
               adicionarGpsLog(`[Fila] ✗ Descartando ponto rejeitado (${msg}) para não travar fila.`);
@@ -275,7 +292,17 @@ export function useGpsTracker() {
         adicionarGpsLog(`[GPS Direto] ✓ Enviado com sucesso! Lat ${latitude}, Lng ${longitude}`);
       })
       .catch((err: any) => {
-        adicionarGpsLog(`[GPS Direto] Aviso no envio direto: ${err.message}. Adicionando à fila offline...`);
+        const msg = String(err?.message || '');
+        if (isErroBloqueioPlanoOuAssinatura(msg)) {
+          adicionarGpsLog(`[GPS Direto] ✗ Assinatura/plano bloqueado (${msg}). Parando rastreamento.`);
+          try {
+            localStorage.removeItem('gps_tracking_active');
+            localStorage.removeItem('gps_pending_queue');
+          } catch {}
+          stopWatcher();
+          return;
+        }
+        adicionarGpsLog(`[GPS Direto] Aviso no envio direto: ${msg}. Adicionando à fila offline...`);
         // 2. Se o envio direto falhar (ex: sem sinal/offline), coloca na fila offline
         const novoPonto = {
           idEmpresa: idEmp,

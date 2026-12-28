@@ -1,5 +1,9 @@
 import { Request, Response, NextFunction } from 'express';
-import { obterResumoAssinaturaEmpresa, ResumoAssinatura } from '../services/subscription.service';
+import {
+  obterResumoAssinaturaEmpresa,
+  ResumoAssinatura,
+  verificarPermissaoRecurso,
+} from '../services/subscription.service';
 
 interface CacheEntry {
   resumo: ResumoAssinatura;
@@ -104,5 +108,51 @@ export async function requireActiveSubscription(
     console.error('[SUBSCRIPTION MIDDLEWARE] Falha ao validar assinatura:', err?.message);
     // Fail-open em erro transitório de rede/SQL para não travar operação por instabilidade pontual
     next();
+  }
+}
+
+/**
+ * Middleware dedicado para endpoints de integração externa ERP / API.
+ * Valida se o plano atual libera PermiteIntegracaoApi (Ouro/Diamante ou Cortesia/SuperAdmin).
+ * NÃO deve ser aplicado às rotas normais do painel web ou do app do motorista.
+ */
+export async function requireIntegracaoApi(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+
+  if (!req.auth?.idEmpresa) {
+    res.status(401).json({ sucesso: false, mensagem: 'Sessão não autenticada.' });
+    return;
+  }
+
+  if (req.auth.isSuperAdmin === true) {
+    next();
+    return;
+  }
+
+  const idEmpresa = Number(req.auth.idEmpresa);
+  try {
+    const perm = await verificarPermissaoRecurso(idEmpresa, 'integracao_api');
+    if (!perm.permitido) {
+      res.status(403).json({
+        sucesso: false,
+        codigo: 'LIMITE_PLANO',
+        recurso: 'integracao_api',
+        mensagem:
+          perm.mensagem ||
+          'A integração via API está disponível a partir do plano Ouro. Faça upgrade em Planos e Assinatura.',
+      });
+      return;
+    }
+    next();
+  } catch (err: any) {
+    console.error('[SUBSCRIPTION requireIntegracaoApi] Erro:', err?.message);
+    res.status(500).json({ sucesso: false, mensagem: 'Erro ao validar permissão de integração API.' });
   }
 }

@@ -26,7 +26,7 @@ router.get('/url-cliente', async (req: Request, res: Response) => {
         SELECT IDEmpresa, NomeEmpresa, CNPJ
         FROM startapp_magicroute..Empresas
         WHERE CNPJ = @cnpjRaw
-           OR REPLACE(REPLACE(REPLACE(CNPJ, '.', ''), '/', ''), '-', '') = @cnpjDigits
+           OR REPLACE(REPLACE(REPLACE(REPLACE(CNPJ, '.', ''), '/', ''), '-', ''), ' ', '') = @cnpjDigits
       `);
     res.json(result.recordset);
   } catch (err: any) {
@@ -128,6 +128,104 @@ router.post('/login', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[AUTH login]', err?.message);
     res.status(500).json({ sucesso: false, mensagem: 'Erro interno ao autenticar.' });
+  }
+});
+
+/**
+ * POST /api/auth/trocar-perfil
+ * Permite a usuários A/M alternarem entre Administrador e Motorista reemitindo um novo JWT assinado.
+ * Ao trocar para Motorista, valida acesso_app no plano da empresa (exceto Super Admin).
+ */
+router.post('/trocar-perfil', async (req: Request, res: Response) => {
+  try {
+    if (!req.auth) {
+      return res.status(401).json({ sucesso: false, mensagem: 'Sessão não autenticada.' });
+    }
+
+    const idEmpresa = Number(req.auth.idEmpresa);
+    const codigo = Number(req.auth.codigo);
+    const tpAtual = String(req.auth.tipoPessoa || '').trim().toUpperCase();
+
+    if (tpAtual !== 'A/M') {
+      return res.status(403).json({
+        sucesso: false,
+        mensagem: 'Apenas usuários com perfil duplo (Administrador/Motorista) podem alternar de perfil.',
+      });
+    }
+
+    const rawNovo = String(req.body.tipoPessoaAtivo ?? req.body.novoPerfil ?? '').trim().toLowerCase();
+    let novoPapel: 'Administrador' | 'Motorista' | null = null;
+    if (rawNovo === 'administrador' || rawNovo === 'a' || rawNovo === 'admin') {
+      novoPapel = 'Administrador';
+    } else if (rawNovo === 'motorista' || rawNovo === 'm') {
+      novoPapel = 'Motorista';
+    }
+
+    if (!novoPapel) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: 'Perfil destino inválido. Informe "Administrador" ou "Motorista".',
+      });
+    }
+
+    // Revalida no banco que o usuário continua ativo e A/M
+    const pool = await getPool();
+    const userRes = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigo', sql.Int, codigo)
+      .query(`
+        SELECT TOP 1 Nome, TipoPessoa, Situacao, ISNULL(IsSuperAdmin, 0) AS IsSuperAdmin
+        FROM startapp_magicroute..Usuarios
+        WHERE IDEmpresa = @idEmpresa AND Codigo = @codigo AND UPPER(LTRIM(RTRIM(TipoPessoa))) = 'A/M'
+      `);
+
+    if (userRes.recordset.length === 0) {
+      return res.status(403).json({
+        sucesso: false,
+        mensagem: 'Usuário não possui mais permissão de perfil duplo (A/M). Faça login novamente.',
+      });
+    }
+
+    const row = userRes.recordset[0];
+    const sit = String(row.Situacao || 'Ativo').trim().toUpperCase();
+    if (!['ATIVO', 'A', ''].includes(sit)) {
+      return res.status(403).json({ sucesso: false, mensagem: 'Usuário inativo.' });
+    }
+
+    const isSuperAdmin = isUserSuperAdmin(idEmpresa, codigo, String(row.TipoPessoa || 'A/M'), row.IsSuperAdmin);
+
+    if (novoPapel === 'Motorista' && !isSuperAdmin) {
+      const permApp = await verificarPermissaoRecurso(idEmpresa, 'acesso_app');
+      if (!permApp.permitido) {
+        return res.status(403).json({
+          sucesso: false,
+          codigo: 'LIMITE_PLANO',
+          recurso: 'acesso_app',
+          mensagem:
+            permApp.mensagem ||
+            'O acesso ao aplicativo do motorista está disponível a partir do plano Prata. Faça upgrade em Planos e Assinatura.',
+        });
+      }
+    }
+
+    const token = signAuthToken({
+      idEmpresa,
+      codigo,
+      nomeUsuario: String(row.Nome || req.auth.nomeUsuario || `Usuário #${codigo}`),
+      tipoPessoa: 'A/M',
+      tipoPessoaAtivo: novoPapel,
+      isSuperAdmin,
+    });
+
+    res.json({
+      sucesso: true,
+      token,
+      tipoPessoaAtivo: novoPapel,
+      isSuperAdmin,
+    });
+  } catch (err: any) {
+    console.error('[AUTH trocar-perfil]', err?.message);
+    res.status(500).json({ sucesso: false, mensagem: 'Erro ao trocar perfil de acesso.' });
   }
 });
 

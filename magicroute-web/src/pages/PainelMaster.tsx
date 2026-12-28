@@ -134,7 +134,10 @@ function fmtDateInput(iso?: string | null) {
   if (!iso) return '';
   const d = new Date(iso);
   if (isNaN(d.getTime())) return '';
-  return d.toISOString().slice(0, 10);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 export default function PainelMaster() {
@@ -158,6 +161,7 @@ export default function PainelMaster() {
 
   // Modal edição empresa
   const [editEmp, setEditEmp] = useState<EmpresaMaster | null>(null);
+  const [dataVencimentoOriginal, setDataVencimentoOriginal] = useState('');
   const [formEmp, setFormEmp] = useState({
     codigoPlano: 'ouro',
     status: 'active',
@@ -167,6 +171,7 @@ export default function PainelMaster() {
     observacoesAdmin: '',
     registrarPagamentoManual: false,
     valorManualReais: '',
+    desvincularExcedentes: false,
   });
   const [salvandoEmp, setSalvandoEmp] = useState(false);
 
@@ -232,7 +237,21 @@ export default function PainelMaster() {
       }
       const blob = new Blob([new Uint8Array(byteNumbers)], { type: doc.mimeType || 'application/octet-stream' });
       const blobUrl = URL.createObjectURL(blob);
-      window.open(blobUrl, '_blank', 'noopener,noreferrer');
+      const win = window.open(blobUrl, '_blank', 'noopener,noreferrer');
+      if (!win) {
+        // Fallback se o navegador bloquear pop-up: dispara download direto
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = doc.nome || `documento-${solId}-${docIndex}`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }
+      window.setTimeout(() => {
+        try {
+          URL.revokeObjectURL(blobUrl);
+        } catch {}
+      }, 60000);
     } catch (err: any) {
       setMsg({ tipo: 'erro', texto: err?.message || 'Erro ao abrir documento.' });
     }
@@ -261,13 +280,13 @@ export default function PainelMaster() {
     }
   };
 
-  const desvincularFilial = async (v: VinculoAtivoMaster) => {
-    if (!window.confirm(`Desvincular a empresa #${v.IDEmpresa} (${v.NomeEmpresa}) do grupo de ${v.NomeTitular}? Ela voltará a ter cobrança própria.`)) {
+  const desvincularFilialPorId = async (idEmpresa: number, nomeEmpresa: string, nomeTitular?: string | null) => {
+    if (!window.confirm(`Desvincular a empresa #${idEmpresa} (${nomeEmpresa}) do grupo de ${nomeTitular || 'empresa titular'}? Ela voltará a ter cobrança própria.`)) {
       return;
     }
     setMsg(null);
     try {
-      const res = await masterDesvincularEmpresa(v.IDEmpresa);
+      const res = await masterDesvincularEmpresa(idEmpresa);
       setMsg({ tipo: 'ok', texto: res?.mensagem || 'Vínculo removido.' });
       await Promise.all([carregarTudo(), refreshSubscription()]);
     } catch (err: any) {
@@ -275,17 +294,36 @@ export default function PainelMaster() {
     }
   };
 
+  const desvincularFilial = async (v: VinculoAtivoMaster) => {
+    await desvincularFilialPorId(v.IDEmpresa, v.NomeEmpresa, v.NomeTitular);
+  };
+
   const abrirModalEmpresa = (emp: EmpresaMaster) => {
+    if (emp.IDEmpresaTitular) {
+      const titular = empresas.find((x) => x.IDEmpresa === emp.IDEmpresaTitular);
+      if (titular) {
+        abrirModalEmpresa(titular);
+        return;
+      }
+      setMsg({
+        tipo: 'erro',
+        texto: `A empresa #${emp.IDEmpresa} é vinculada à titular #${emp.IDEmpresaTitular}. Desvincule-a primeiro ou gerencie a titular.`,
+      });
+      return;
+    }
+    const dtOrig = fmtDateInput(emp.DataVencimento);
     setEditEmp(emp);
+    setDataVencimentoOriginal(dtOrig);
     setFormEmp({
       codigoPlano: emp.CodigoPlano || 'basico',
       status: emp.Status || 'active',
-      dataVencimento: fmtDateInput(emp.DataVencimento),
+      dataVencimento: dtOrig,
       adicionarDias: '',
       cortesiaVitalicia: Boolean(emp.CortesiaVitalicia),
       observacoesAdmin: emp.ObservacoesAdmin || '',
       registrarPagamentoManual: false,
       valorManualReais: emp.PrecoCentavos ? (emp.PrecoCentavos / 100).toFixed(2).replace('.', ',') : '',
+      desvincularExcedentes: false,
     });
   };
 
@@ -300,10 +338,11 @@ export default function PainelMaster() {
         cortesiaVitalicia: formEmp.cortesiaVitalicia,
         observacoesAdmin: formEmp.observacoesAdmin,
         registrarPagamentoManual: formEmp.registrarPagamentoManual,
+        desvincularExcedentes: formEmp.desvincularExcedentes,
       };
       if (formEmp.adicionarDias && Number(formEmp.adicionarDias) > 0) {
         payload.adicionarDias = Number(formEmp.adicionarDias);
-      } else if (formEmp.dataVencimento) {
+      } else if (formEmp.dataVencimento && formEmp.dataVencimento !== dataVencimentoOriginal) {
         payload.dataVencimento = `${formEmp.dataVencimento}T23:59:59`;
       }
       if (formEmp.registrarPagamentoManual && formEmp.valorManualReais) {
@@ -330,7 +369,7 @@ export default function PainelMaster() {
         status: 'active',
         adicionarDias: 30,
         registrarPagamentoManual: true,
-        observacoesAdmin: 'Renovação rápida +30 dias via Painel Master',
+        observacaoPagamentoManual: 'Renovação rápida +30 dias via Painel Master',
       });
       setMsg({ tipo: 'ok', texto: `+30 dias aplicados para ${emp.NomeEmpresa}!` });
       await Promise.all([carregarTudo(), refreshSubscription()]);
@@ -566,9 +605,15 @@ export default function PainelMaster() {
                       </td>
                       <td style={{ padding: '11px 8px', fontWeight: 700, color: 'var(--text-primary)' }}>
                         {emp.NomePlano || emp.CodigoPlano}
-                        <div style={{ fontSize: '0.74rem', fontWeight: 500, color: 'var(--text-secondary)' }}>
-                          {formatarCentavos(emp.PrecoCentavos)}/mês
-                        </div>
+                        {emp.IDEmpresaTitular ? (
+                          <div style={{ fontSize: '0.72rem', fontWeight: 600, color: '#7c22e8' }}>
+                            (herdado da titular #{emp.IDEmpresaTitular})
+                          </div>
+                        ) : (
+                          <div style={{ fontSize: '0.74rem', fontWeight: 500, color: 'var(--text-secondary)' }}>
+                            {formatarCentavos(emp.PrecoCentavos)}/mês
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: '11px 8px' }}>
                         <span
@@ -605,6 +650,11 @@ export default function PainelMaster() {
                             ? 'Trial'
                             : 'Ativa'}
                         </span>
+                        {emp.IDEmpresaTitular && (
+                          <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: '3px' }}>
+                            herdado da titular #{emp.IDEmpresaTitular}
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: '11px 8px', color: 'var(--text-primary)' }}>
                         {emp.CortesiaVitalicia ? 'Nunca vence' : fmtDate(emp.DataVencimento)}
@@ -620,44 +670,85 @@ export default function PainelMaster() {
                         {emp.MotoristasAtivos}M • {emp.AdminsAtivos}A • {emp.Veiculos}V • {emp.RotasMes}R
                       </td>
                       <td style={{ padding: '11px 8px', textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', gap: '8px' }}>
-                          <button
-                            onClick={() => renovarRapido30Dias(emp)}
-                            style={{
-                              padding: '6px 10px',
-                              borderRadius: '7px',
-                              border: '1px solid #10b981',
-                              background: 'transparent',
-                              color: '#059669',
-                              fontWeight: 700,
-                              fontSize: '0.76rem',
-                              cursor: 'pointer',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                            }}
-                          >
-                            <PlusCircle size={13} /> +30d
-                          </button>
-                          <button
-                            onClick={() => abrirModalEmpresa(emp)}
-                            style={{
-                              padding: '6px 10px',
-                              borderRadius: '7px',
-                              border: 'none',
-                              background: '#8c2cf5',
-                              color: '#fff',
-                              fontWeight: 700,
-                              fontSize: '0.76rem',
-                              cursor: 'pointer',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                            }}
-                          >
-                            <Edit3 size={13} /> Gerenciar
-                          </button>
-                        </div>
+                        {emp.IDEmpresaTitular ? (
+                          <div style={{ display: 'inline-flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                            <button
+                              onClick={() => desvincularFilialPorId(emp.IDEmpresa, emp.NomeEmpresa, emp.NomeTitular)}
+                              style={{
+                                padding: '6px 10px',
+                                borderRadius: '7px',
+                                border: '1px solid #ef4444',
+                                background: 'transparent',
+                                color: '#dc2626',
+                                fontWeight: 700,
+                                fontSize: '0.76rem',
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                              }}
+                            >
+                              <Unlink size={13} /> Desvincular
+                            </button>
+                            <button
+                              onClick={() => abrirModalEmpresa(emp)}
+                              style={{
+                                padding: '6px 10px',
+                                borderRadius: '7px',
+                                border: '1px solid #8c2cf5',
+                                background: 'rgba(140,44,245,0.1)',
+                                color: '#7c22e8',
+                                fontWeight: 700,
+                                fontSize: '0.76rem',
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                              }}
+                            >
+                              <Edit3 size={13} /> Gerenciar Titular
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ display: 'inline-flex', gap: '8px' }}>
+                            <button
+                              onClick={() => renovarRapido30Dias(emp)}
+                              style={{
+                                padding: '6px 10px',
+                                borderRadius: '7px',
+                                border: '1px solid #10b981',
+                                background: 'transparent',
+                                color: '#059669',
+                                fontWeight: 700,
+                                fontSize: '0.76rem',
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                              }}
+                            >
+                              <PlusCircle size={13} /> +30d
+                            </button>
+                            <button
+                              onClick={() => abrirModalEmpresa(emp)}
+                              style={{
+                                padding: '6px 10px',
+                                borderRadius: '7px',
+                                border: 'none',
+                                background: '#8c2cf5',
+                                color: '#fff',
+                                fontWeight: 700,
+                                fontSize: '0.76rem',
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                              }}
+                            >
+                              <Edit3 size={13} /> Gerenciar
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
@@ -1256,6 +1347,43 @@ export default function PainelMaster() {
               />
               Cortesia Vitalícia (nunca vence e sem restrição de limites)
             </label>
+
+            {(() => {
+              const planoSel = planos.find((p) => p.CodigoPlano === formEmp.codigoPlano);
+              const vincs = Number(editEmp.CnpjsVinculadosAtivos || 0);
+              const maxNovo = Number(planoSel?.MaxCnpjsAdicionais || 0);
+              if (!formEmp.cortesiaVitalicia && vincs > maxNovo) {
+                const exced = vincs - maxNovo;
+                return (
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: '8px',
+                      background: 'rgba(245,158,11,0.14)',
+                      border: '1px solid #f59e0b',
+                      color: '#92400e',
+                      fontSize: '0.8rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <strong>
+                      Atenção: esta titular possui {vincs} filial(is) vinculada(s), acima do limite ({maxNovo}) do plano {planoSel?.NomeExibicao || formEmp.codigoPlano}.
+                    </strong>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: 700 }}>
+                      <input
+                        type="checkbox"
+                        checked={formEmp.desvincularExcedentes}
+                        onChange={(e) => setFormEmp({ ...formEmp, desvincularExcedentes: e.target.checked })}
+                      />
+                      Desvincular automaticamente {exced} filial(is) excedente(s) ao salvar
+                    </label>
+                  </div>
+                );
+              }
+              return null;
+            })()}
 
             <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-primary)', cursor: 'pointer' }}>
               <input

@@ -19,7 +19,7 @@ import {
   Clock,
 } from 'lucide-react';
 import React, { useState, useEffect } from 'react';
-import { buscarLogs, marcarLogsLidos } from '../services/api';
+import { buscarLogs, marcarLogsLidos, trocarPerfilUsuario } from '../services/api';
 import { useGpsTracker } from '../hooks/useGpsTracker';
 import { getIniciais } from '../utils/statusEntrega';
 
@@ -30,6 +30,7 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
   const navigate = useNavigate();
   const [notifications, setNotifications] = useState<any[]>([]);
   const [showNotifications, setShowNotifications] = useState(false);
+  const [trocandoPerfil, setTrocandoPerfil] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     return (localStorage.getItem('magicroute_theme') as 'light' | 'dark') || 'light';
   });
@@ -45,7 +46,7 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
   }, [theme]);
 
   const fetchNotifications = async () => {
-    if (!user) return;
+    if (!user || bloqueada) return;
     try {
       const data = await buscarLogs(user.idEmpresa, undefined, true);
       setNotifications(Array.isArray(data) ? data : []);
@@ -55,12 +56,12 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
   };
 
   useEffect(() => {
-    if (user && user.tipoPessoaAtivo !== 'Motorista') {
+    if (user && user.tipoPessoaAtivo !== 'Motorista' && !bloqueada) {
       fetchNotifications();
       const interval = setInterval(fetchNotifications, 10000);
       return () => clearInterval(interval);
     }
-  }, [user]);
+  }, [user, bloqueada]);
 
   const handleMarkAllAsRead = async () => {
     if (!user || notifications.length === 0) return;
@@ -86,11 +87,28 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
   const isMotorista = user?.tipoPessoaAtivo === 'Motorista';
   const canSwitch = user?.tipoPessoa === 'A/M';
 
-  const handleTogglePerfil = () => {
-    if (!user) return;
-    const novoPapel = user.tipoPessoaAtivo === 'Motorista' ? 'Administrador' : 'Motorista';
-    updateUser({ tipoPessoaAtivo: novoPapel });
-    navigate(novoPapel === 'Motorista' ? '/inicio' : '/dashboard');
+  const handleTogglePerfil = async () => {
+    if (!user || trocandoPerfil) return;
+    const novoPapel: 'Administrador' | 'Motorista' =
+      user.tipoPessoaAtivo === 'Motorista' ? 'Administrador' : 'Motorista';
+    setTrocandoPerfil(true);
+    try {
+      const res = await trocarPerfilUsuario(novoPapel);
+      if (res?.sucesso && res?.token) {
+        updateUser({
+          tipoPessoaAtivo: res.tipoPessoaAtivo || novoPapel,
+          token: res.token,
+          ...(res.isSuperAdmin !== undefined ? { isSuperAdmin: Boolean(res.isSuperAdmin) } : {}),
+        });
+        navigate((res.tipoPessoaAtivo || novoPapel) === 'Motorista' ? '/inicio' : '/dashboard');
+      } else {
+        alert(res?.mensagem || 'Não foi possível alternar o perfil de acesso.');
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Não foi possível alternar o perfil de acesso.');
+    } finally {
+      setTrocandoPerfil(false);
+    }
   };
 
   // 1. LAYOUT MOBILE (Motorista) - Visualização limpa para telas mobile
@@ -121,6 +139,7 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
             {canSwitch ? (
               <button
                 onClick={handleTogglePerfil}
+                disabled={trocandoPerfil}
                 style={{
                   background: 'rgba(255,255,255,0.18)',
                   border: '1px solid rgba(255,255,255,0.35)',
@@ -130,13 +149,14 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
                   alignItems: 'center',
                   justifyContent: 'center',
                   color: 'white',
-                  cursor: 'pointer',
+                  cursor: trocandoPerfil ? 'wait' : 'pointer',
                   fontSize: '0.74rem',
                   fontWeight: 700,
+                  opacity: trocandoPerfil ? 0.7 : 1,
                 }}
                 title="Alternar para Admin"
               >
-                Painel Admin
+                {trocandoPerfil ? 'Alternando...' : 'Painel Admin'}
               </button>
             ) : (
               <span style={{ color: 'rgba(255,255,255,0.9)', fontSize: '0.78rem', fontWeight: 700 }}>
@@ -294,6 +314,7 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
           <div style={{ padding: '0 8px', marginBottom: '8px', boxSizing: 'border-box' }}>
             <button 
               onClick={handleTogglePerfil}
+              disabled={trocandoPerfil}
               style={{
                 width: '100%',
                 padding: '10px',
@@ -303,7 +324,8 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
                 color: '#ffffff',
                 fontWeight: 700,
                 fontSize: '0.8rem',
-                cursor: 'pointer',
+                cursor: trocandoPerfil ? 'wait' : 'pointer',
+                opacity: trocandoPerfil ? 0.7 : 1,
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -312,7 +334,7 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
               }}
             >
               <Truck size={16} />
-              Mudar para Motorista
+              {trocandoPerfil ? 'Alternando...' : 'Mudar para Motorista'}
             </button>
           </div>
         )}

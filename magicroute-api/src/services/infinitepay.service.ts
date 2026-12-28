@@ -168,6 +168,19 @@ export async function criarCheckoutMensalInfinitePay(params: CriarCheckoutParams
     if (!checkoutUrl) {
       throw new Error('InfinitePay não retornou a URL de pagamento.');
     }
+
+    // Fallback: se a resposta não trouxer slug explicitamente, extrai do último segmento da checkoutUrl
+    if (!slug && checkoutUrl) {
+      try {
+        const parsed = new URL(checkoutUrl);
+        const segments = parsed.pathname.split('/').filter(Boolean);
+        if (segments.length > 0) {
+          slug = decodeURIComponent(segments[segments.length - 1]).trim().slice(0, 120);
+        }
+      } catch {
+        // ignora erro de parse de URL
+      }
+    }
   } catch (err: any) {
     await pool.request()
       .input('orderNsu', sql.VarChar(80), orderNsu)
@@ -211,6 +224,7 @@ export interface PaymentCheckResult {
   paidAmount: number;
   installments: number;
   captureMethod: string;
+  receiptUrl?: string | null;
   raw: any;
   erro?: string;
 }
@@ -282,6 +296,7 @@ export async function consultarPaymentCheckInfinitePay(params: {
     }
 
     const paid = data?.paid === true || String(data?.paid).toLowerCase() === 'true';
+    const receiptUrl = String(data?.receipt_url || data?.receiptUrl || '').trim() || null;
     return {
       ok: true,
       paid,
@@ -289,6 +304,7 @@ export async function consultarPaymentCheckInfinitePay(params: {
       paidAmount: Number(data?.paid_amount || data?.amount || 0),
       installments: Number(data?.installments || 1),
       captureMethod: String(data?.capture_method || '').toLowerCase(),
+      receiptUrl,
       raw: data,
     };
   } catch (err: any) {
@@ -417,10 +433,10 @@ export async function confirmarPagamentoEAtivarAssinatura(params: {
     };
   }
 
-  // Validação de integridade de valor: valor pago não pode ser menor que o valor do plano contratado
+  // Validação de integridade de valor: exige valor verificado positivo e >= valor do plano contratado
   const valorEsperado = Number(pag.ValorCentavos || 0);
   const valorVerificado = check.amount > 0 ? check.amount : check.paidAmount;
-  if (valorEsperado > 0 && valorVerificado > 0 && valorVerificado < valorEsperado) {
+  if (valorEsperado > 0 && (valorVerificado <= 0 || valorVerificado < valorEsperado)) {
     console.error(`[INFINITEPAY] Divergência de valor em ${orderNsu}: esperado=${valorEsperado}, recebido=${valorVerificado}`);
     return {
       sucesso: false,
@@ -429,6 +445,8 @@ export async function confirmarPagamentoEAtivarAssinatura(params: {
       orderNsu,
     };
   }
+
+  const receiptUrlFinal = params.receiptUrl || check.receiptUrl || null;
 
   await garantirAssinaturaEmpresa(idEmpresa);
 
@@ -450,7 +468,7 @@ export async function confirmarPagamentoEAtivarAssinatura(params: {
       .input('parcelas', sql.Int, check.installments || 1)
       .input('txNsu', sql.VarChar(120), txNsu)
       .input('slug', sql.VarChar(120), slug)
-      .input('receiptUrl', sql.NVarChar(1000), params.receiptUrl ? String(params.receiptUrl).slice(0, 1000) : null)
+      .input('receiptUrl', sql.NVarChar(1000), receiptUrlFinal ? String(receiptUrlFinal).slice(0, 1000) : null)
       .input('payload', sql.NVarChar(sql.MAX), payloadStr)
       .query(`
         UPDATE startapp_magicroute..PagamentosAssinatura
@@ -501,7 +519,8 @@ export async function confirmarPagamentoEAtivarAssinatura(params: {
     }
 
     await transaction.commit();
-    invalidarCacheAssinatura(idEmpresa);
+    // Limpa todo o cache para que todas as filiais vinculadas à titular reflitam imediatamente
+    invalidarCacheAssinatura();
   } catch (txErr) {
     await transaction.rollback();
     throw txErr;
@@ -546,6 +565,18 @@ export async function processarEventoWebhookInfinitePay(payload: any): Promise<{
   if (eventType === 'canceled' || eventType === 'payment_failed' || eventType === 'refunded') {
     const novoStatus = eventType === 'refunded' ? 'ESTORNADO' : eventType === 'canceled' ? 'CANCELADO' : 'FALHOU';
     const pool = await getPool();
+
+    // Captura estado anterior do pedido antes do UPDATE (evita congelar por estorno de pedido que nunca foi PAGO)
+    const prevPagRes = await pool.request()
+      .input('orderNsu', sql.VarChar(80), orderNsu)
+      .query(`
+        SELECT TOP 1 ID, IDEmpresa, Status, PagoEm, CriadoEm
+        FROM startapp_magicroute..PagamentosAssinatura
+        WHERE OrderNSU = @orderNsu
+      `);
+    const prevPag = prevPagRes.recordset[0] || null;
+    const estavaPago = prevPag && String(prevPag.Status || '').toUpperCase() === 'PAGO';
+
     await pool.request()
       .input('orderNsu', sql.VarChar(80), orderNsu)
       .input('novoStatus', sql.VarChar(20), novoStatus)
@@ -558,20 +589,35 @@ export async function processarEventoWebhookInfinitePay(payload: any): Promise<{
         WHERE OrderNSU = @orderNsu
       `);
 
-    // Se houve estorno de um pagamento já aprovado, congela a assinatura para análise
-    if (eventType === 'refunded') {
-      await pool.request()
-        .input('orderNsu', sql.VarChar(80), orderNsu)
+    // Só congela assinatura se o pedido estornado estava PAGO E não há nenhum pagamento PAGO/MANUAL posterior da empresa
+    if (eventType === 'refunded' && estavaPago && prevPag) {
+      const refData = prevPag.PagoEm || prevPag.CriadoEm || new Date(0);
+      const posteriorRes = await pool.request()
+        .input('idEmpresa', sql.Int, Number(prevPag.IDEmpresa))
+        .input('pagId', sql.Int, Number(prevPag.ID))
+        .input('refData', sql.DateTime, new Date(refData))
         .query(`
-          UPDATE ea
-          SET ea.Status = 'frozen',
-              ea.ObservacoesAdmin = N'Assinatura congelada automaticamente por estorno InfinitePay (' + @orderNsu + N')',
-              ea.AtualizadoEm = GETDATE()
-          FROM startapp_magicroute..EmpresasAssinaturas ea
-          INNER JOIN startapp_magicroute..PagamentosAssinatura p ON p.IDEmpresa = ea.IDEmpresa
-          WHERE p.OrderNSU = @orderNsu AND ISNULL(ea.CortesiaVitalicia, 0) = 0
+          SELECT TOP 1 ID
+          FROM startapp_magicroute..PagamentosAssinatura
+          WHERE IDEmpresa = @idEmpresa
+            AND ID <> @pagId
+            AND Status IN ('PAGO', 'MANUAL')
+            AND (ID > @pagId OR COALESCE(PagoEm, CriadoEm) > @refData)
         `);
-      invalidarCacheAssinatura();
+
+      if (posteriorRes.recordset.length === 0) {
+        await pool.request()
+          .input('idEmpresa', sql.Int, Number(prevPag.IDEmpresa))
+          .input('orderNsu', sql.VarChar(80), orderNsu)
+          .query(`
+            UPDATE startapp_magicroute..EmpresasAssinaturas
+            SET Status = 'frozen',
+                ObservacoesAdmin = N'Assinatura congelada automaticamente por estorno InfinitePay (' + @orderNsu + N')',
+                AtualizadoEm = GETDATE()
+            WHERE IDEmpresa = @idEmpresa AND ISNULL(CortesiaVitalicia, 0) = 0
+          `);
+        invalidarCacheAssinatura();
+      }
     }
 
     return { ok: true, mensagem: `Evento ${eventType} registrado para ${orderNsu}.` };

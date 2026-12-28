@@ -3,6 +3,7 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { getPool, sql } from '../config/database';
+import { isUserSuperAdmin } from '../services/subscription.service';
 
 export interface AuthPayload {
   idEmpresa: number;
@@ -182,15 +183,77 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
   res.status(403).json({ mensagem: 'Acesso restrito a administradores.' });
 }
 
+const SUPER_ADMIN_CACHE_TTL_MS = 30 * 1000;
+const superAdminCache = new Map<string, { ok: boolean; expiresAt: number }>();
+
 /**
  * Middleware RBAC para rotas do Painel Master (Super Admin).
+ * Revalida no banco (cache curto de 30s) que o usuário continua ativo e com privilégio Super Admin.
  */
-export function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
-  if (req.auth?.isSuperAdmin === true) {
-    next();
+export async function requireSuperAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
+  if (!req.auth || req.auth.isSuperAdmin !== true) {
+    res.status(403).json({ mensagem: 'Acesso restrito ao Painel Master (Super Admin).' });
     return;
   }
-  res.status(403).json({ mensagem: 'Acesso restrito ao Painel Master (Super Admin).' });
+
+  const idEmpresa = Number(req.auth.idEmpresa);
+  const codigo = Number(req.auth.codigo);
+  const tipoPessoa = String(req.auth.tipoPessoa || '').trim().toUpperCase();
+  if (!idEmpresa || isNaN(idEmpresa) || !codigo || isNaN(codigo) || !tipoPessoa) {
+    res.status(403).json({ mensagem: 'Acesso restrito ao Painel Master (Super Admin).' });
+    return;
+  }
+
+  const cacheKey = `${idEmpresa}:${codigo}:${tipoPessoa}`;
+  const now = Date.now();
+  const cached = superAdminCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    if (cached.ok) {
+      next();
+      return;
+    }
+    res.status(403).json({ mensagem: 'Privilégio de Super Admin revogado ou usuário inativo.' });
+    return;
+  }
+
+  try {
+    const pool = await getPool();
+    const result = await pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('codigo', sql.Int, codigo)
+      .input('tipoPessoa', sql.VarChar(10), tipoPessoa)
+      .query(`
+        SELECT TOP 1 TipoPessoa, Situacao, ISNULL(IsSuperAdmin, 0) AS IsSuperAdmin
+        FROM startapp_magicroute..Usuarios
+        WHERE IDEmpresa = @idEmpresa
+          AND Codigo = @codigo
+          AND UPPER(LTRIM(RTRIM(TipoPessoa))) = @tipoPessoa
+        ORDER BY ISNULL(IsSuperAdmin, 0) DESC
+      `);
+
+    if (result.recordset.length === 0) {
+      superAdminCache.set(cacheKey, { ok: false, expiresAt: now + SUPER_ADMIN_CACHE_TTL_MS });
+      res.status(403).json({ mensagem: 'Usuário não encontrado ou sem privilégio de Super Admin.' });
+      return;
+    }
+
+    const row = result.recordset[0];
+    const situacao = String(row.Situacao || 'Ativo').trim().toUpperCase();
+    const ativo = ['ATIVO', 'A', ''].includes(situacao);
+    const stillSuper = ativo && isUserSuperAdmin(idEmpresa, codigo, String(row.TipoPessoa || ''), row.IsSuperAdmin);
+
+    superAdminCache.set(cacheKey, { ok: stillSuper, expiresAt: now + SUPER_ADMIN_CACHE_TTL_MS });
+
+    if (stillSuper) {
+      next();
+      return;
+    }
+
+    res.status(403).json({ mensagem: 'Privilégio de Super Admin revogado ou usuário inativo.' });
+  } catch (err: any) {
+    console.error('[AUTH requireSuperAdmin] Falha ao revalidar Super Admin:', err?.message);
+    res.status(503).json({ mensagem: 'Não foi possível validar privilégio de Super Admin no momento.' });
+  }
 }
 
 // Mantém export legado para compatibilidade de imports
