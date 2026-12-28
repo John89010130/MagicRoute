@@ -72,43 +72,47 @@
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 
-/* Dark Mode overrides */
-.dark {
-  /* Neutros - Dark Mode */
-  --bg-primary: #0f172a;
-  --bg-secondary: #1e293b;
-  --bg-tertiary: #334155;
-  --bg-card: #1e293b;
-  --bg-input: #334155;
-  --surface: rgba(255, 255, 255, 0.08);
-  --border: #334155;
-  --border-light: #475569;
-
-  /* Texto - Dark Mode */
-  --text-primary: #f8fafc;
-  --text-secondary: #94a3b8;
-  --text-tertiary: #64748b;
-  --text-inverse: #0f172a;
-
-  --gradient-bg: linear-gradient(180deg, #0f172a 0%, #1e293b 100%);
-  --gradient-glass: linear-gradient(135deg, rgba(255,255,255,0.05), rgba(255,255,255,0.02));
-
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
-  --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.3), 0 2px 4px -2px rgba(0, 0, 0, 0.3);
-  --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.4), 0 4px 6px -4px rgba(0, 0, 0, 0.3);
-  --shadow-xl: 0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 8px 10px -6px rgba(0, 0, 0, 0.4);
-  --shadow-glow: 0 0 20px rgba(140, 44, 245, 0.3);
-  
-  --primary-light: rgba(140, 44, 245, 0.15);
+/* ==========================================
+   Dark Mode Clean (Grafite Neutro — Estilo Linear/Vercel)
+   ========================================== */
+html.dark {
+  color-scheme: dark;
 }
 
-/* Global overrides to make pages look premium in Dark Mode without editing all components */
+.dark {
+  /* Neutros - Dark Mode */
+  --bg-primary: #0b0f17;
+  --bg-secondary: #121824;
+  --bg-tertiary: #1a2232;
+  --bg-card: #121824;
+  --bg-input: #0e141f;
+  --surface: rgba(255, 255, 255, 0.06);
+  --border: #222c3d;
+  --border-light: #1b2433;
+
+  /* Texto - Dark Mode */
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-tertiary: #64748b;
+  --text-inverse: #0b0f17;
+
+  --gradient-bg: linear-gradient(180deg, #0b0f17 0%, #0e1420 100%);
+  --gradient-glass: linear-gradient(135deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.015));
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 10px 24px rgba(0, 0, 0, 0.45);
+  --shadow-xl: 0 20px 40px rgba(0, 0, 0, 0.55);
+  --shadow-glow: 0 0 16px rgba(140, 44, 245, 0.25);
+
+  --primary-light: rgba(140, 44, 245, 0.16);
+}
+
 .dark body {
-  background: var(--gradient-bg) !important;
+  background: var(--bg-primary) !important;
   color: var(--text-primary) !important;
 }
 
-/* Dashboard Container, Main Content background */
 .dark .dashboard-container,
 .dark .main-content,
 .dark .app-layout {
@@ -116,80 +120,138 @@
   color: var(--text-primary) !important;
 }
 
-/* Overriding white / light gray backgrounds of custom card/table elements in all pages */
+/* 1. Fundos brancos / quase brancos -> superfície de card escura (preserva cores semânticas de texto) */
 .dark .dashboard-card,
-.dark div[style*="background: #ffffff"],
-.dark div[style*="background:#ffffff"],
-.dark div[style*="background-color: #ffffff"],
-.dark div[style*="background-color:#ffffff"],
-.dark div[style*="background: rgb(255, 255, 255)"],
-.dark div[style*="background-color: rgb(255, 255, 255)"],
-.dark div[style*="background: #fff"],
-.dark div[style*="background:#fff"],
-.dark div[style*="background-color: #fff"],
-.dark div[style*="background-color:#fff"] {
+.dark :is(div, section, article, main, aside, header, form, table, tbody, button, a)[style*="background: rgb(255, 255, 255)"],
+.dark :is(div, section, article, main, aside, header, form, table, tbody, button, a)[style*="background-color: rgb(255, 255, 255)"],
+.dark :is(div, section, article, main, aside, header, form, table, tbody, button, a)[style*="background: #ffffff"],
+.dark :is(div, section, article, main, aside, header, form, table, tbody, button, a)[style*="background: #fff"],
+.dark :is(div, section, article, main, aside, header, form, table, tbody, button, a)[style*="background: rgb(252, 253, 255)"],
+.dark :is(div, section, article, main, aside, header, form, table, tbody, button, a)[style*="background: rgb(250, 250, 250)"] {
   background-color: var(--bg-card) !important;
   background-image: none !important;
   border-color: var(--border) !important;
-  color: var(--text-primary) !important;
 }
 
-.dark div[style*="background: #f8f9fa"],
-.dark div[style*="background:#f8f9fa"],
-.dark div[style*="background-color: #f8f9fa"],
-.dark div[style*="background-color:#f8f9fa"],
-.dark div[style*="background: #f8f9fe"],
-.dark div[style*="background:#f8f9fe"],
-.dark div[style*="background-color: #f8f9fe"],
-.dark div[style*="background-color:#f8f9fe"],
-.dark div[style*="background: #f8fafc"],
-.dark div[style*="background:#f8fafc"],
-.dark div[style*="background-color: #f8fafc"],
-.dark div[style*="background-color:#f8fafc"] {
-  background-color: var(--bg-primary) !important;
+/* 2. Fundos cinza claros -> superfície elevada sutil */
+.dark :is(div, section, aside, span, button, th, td)[style*="background: rgb(248, 249, 250)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background: rgb(248, 249, 254)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background: rgb(248, 250, 252)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background: rgb(249, 250, 251)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background: rgb(241, 243, 245)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background: rgb(241, 245, 249)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background: rgb(233, 236, 239)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background: rgb(226, 232, 240)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background-color: rgb(248, 249, 250)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background-color: rgb(248, 250, 252)"],
+.dark :is(div, section, aside, span, button, th, td)[style*="background-color: rgb(241, 245, 249)"] {
+  background-color: var(--bg-tertiary) !important;
   border-color: var(--border) !important;
 }
 
-/* Overriding border-colors */
-.dark div[style*="border: 1px solid #e9ecef"],
-.dark div[style*="border:1px solid #e9ecef"],
-.dark div[style*="border: 1px solid #eaeaea"],
-.dark div[style*="border:1px solid #eaeaea"],
-.dark div[style*="border: 1.5px solid #eaeaea"],
-.dark div[style*="border:1.5px solid #eaeaea"],
-.dark div[style*="border: 1px solid #e2e8f0"],
-.dark div[style*="border:1px solid #e2e8f0"],
-.dark div[style*="border: 1.5px solid #e2e8f0"],
-.dark div[style*="border:1.5px solid #e2e8f0"] {
+/* 3. Fundos pastel coloridos -> tons translúcidos limpos */
+.dark :is(div, span, button, tr, td)[style*="background: rgb(243, 240, 255)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(243, 232, 255)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(250, 245, 255)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(245, 243, 255)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(237, 233, 254)"] {
+  background-color: rgba(140, 44, 245, 0.14) !important;
+  border-color: rgba(140, 44, 245, 0.30) !important;
+}
+
+.dark :is(div, span, button, tr, td)[style*="background: rgb(255, 253, 242)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(255, 251, 235)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(254, 243, 199)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(254, 249, 195)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(255, 249, 219)"] {
+  background-color: rgba(245, 158, 11, 0.12) !important;
+  border-color: rgba(245, 158, 11, 0.28) !important;
+}
+
+.dark :is(div, span, button, tr, td)[style*="background: rgb(240, 253, 244)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(236, 253, 245)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(220, 252, 231)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(209, 250, 229)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(230, 252, 245)"] {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+  border-color: rgba(16, 185, 129, 0.28) !important;
+}
+
+.dark :is(div, span, button, tr, td)[style*="background: rgb(239, 246, 255)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(219, 234, 254)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(227, 250, 252)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(231, 245, 255)"] {
+  background-color: rgba(59, 130, 246, 0.14) !important;
+  border-color: rgba(59, 130, 246, 0.28) !important;
+}
+
+.dark :is(div, span, button, tr, td)[style*="background: rgb(255, 245, 245)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(254, 242, 242)"],
+.dark :is(div, span, button, tr, td)[style*="background: rgb(254, 226, 226)"] {
+  background-color: rgba(239, 68, 68, 0.14) !important;
+  border-color: rgba(239, 68, 68, 0.28) !important;
+}
+
+/* 4. Bordas claras hardcoded -> borda escura sutil */
+.dark *[style*="rgb(233, 236, 239)"],
+.dark *[style*="rgb(234, 234, 234)"],
+.dark *[style*="rgb(226, 232, 240)"],
+.dark *[style*="rgb(241, 243, 245)"],
+.dark *[style*="rgb(241, 245, 249)"],
+.dark *[style*="rgb(206, 212, 218)"],
+.dark *[style*="rgb(222, 226, 230)"] {
   border-color: var(--border) !important;
 }
 
-/* Table header/row styles in Dark Mode */
-.dark table,
-.dark tr,
-.dark th,
-.dark td {
+/* 5. Tabelas no Dark Mode (resolve 100% linhas brancas / texto invisível) */
+.dark table {
+  background-color: transparent !important;
   border-color: var(--border) !important;
+}
+
+.dark thead tr {
+  background-color: #161e2e !important;
+  border-bottom: 1px solid var(--border) !important;
 }
 
 .dark th {
   color: var(--text-secondary) !important;
+  border-color: var(--border) !important;
+}
+
+.dark tbody tr {
+  background-color: transparent !important;
+  border-color: var(--border) !important;
+}
+
+.dark tbody tr:nth-child(even) {
+  background-color: rgba(255, 255, 255, 0.018) !important;
+}
+
+.dark tbody tr:hover {
+  background-color: rgba(140, 44, 245, 0.06) !important;
+}
+
+/* Preserva linhas semânticas (Almoço, Fim de expediente e Retorno) com destaque sutil */
+.dark tbody tr[style*="rgb(255, 253, 242)"],
+.dark tbody tr[style*="rgb(255, 251, 235)"],
+.dark tbody tr[style*="rgb(254, 243, 199)"] {
+  background-color: rgba(245, 158, 11, 0.10) !important;
+  border-color: rgba(245, 158, 11, 0.28) !important;
+}
+
+.dark tbody tr[style*="rgb(248, 250, 252)"],
+.dark tbody tr[style*="rgb(248, 249, 250)"] {
+  background-color: #161e2e !important;
+  border-color: var(--border) !important;
 }
 
 .dark td {
   color: var(--text-primary) !important;
+  border-color: var(--border) !important;
 }
 
-.dark tr[style*="background: #f8f9fa"],
-.dark tr[style*="background:#f8f9fa"] {
-  background-color: var(--bg-primary) !important;
-}
-
-.dark tr:hover {
-  background-color: var(--bg-tertiary) !important;
-}
-
-/* Overriding headings, labels, texts */
+/* 6. Tipografia: textos escuros hardcoded -> claro legível */
 .dark h1,
 .dark h2,
 .dark h3,
@@ -199,33 +261,71 @@
   color: var(--text-primary) !important;
 }
 
-.dark p,
-.dark span,
-.dark label {
-  color: var(--text-primary);
+.dark :is(div, p, span, td, th, label, strong, button, a)[style*="color: rgb(33, 37, 41)"],
+.dark :is(div, p, span, td, th, label, strong, button, a)[style*="color: rgb(51, 51, 51)"],
+.dark :is(div, p, span, td, th, label, strong, button, a)[style*="color: rgb(30, 41, 59)"],
+.dark :is(div, p, span, td, th, label, strong, button, a)[style*="color: rgb(15, 23, 42)"],
+.dark :is(div, p, span, td, th, label, strong, button, a)[style*="color: rgb(17, 24, 39)"],
+.dark :is(div, p, span, td, th, label, strong, button, a)[style*="color: rgb(26, 29, 32)"],
+.dark :is(div, p, span, td, th, label, strong, button, a)[style*="color: rgb(51, 65, 85)"],
+.dark :is(div, p, span, td, th, label, strong, button, a)[style*="color: rgb(0, 0, 0)"] {
+  color: var(--text-primary) !important;
 }
 
-.dark p[style*="color: #6c757d"],
-.dark p[style*="color:#6c757d"],
-.dark p[style*="color: #868e96"],
-.dark p[style*="color:#868e96"],
-.dark span[style*="color: #868e96"],
-.dark span[style*="color:#868e96"],
-.dark span[style*="color: #6c757d"],
-.dark span[style*="color:#6c757d"],
-.dark label[style*="color: #6c757d"],
-.dark label[style*="color:#6c757d"],
-.dark label[style*="color: #495057"],
-.dark label[style*="color:#495057"] {
+.dark :is(div, p, span, td, th, label, button, a)[style*="color: rgb(73, 80, 87)"],
+.dark :is(div, p, span, td, th, label, button, a)[style*="color: rgb(71, 85, 105)"],
+.dark :is(div, p, span, td, th, label, button, a)[style*="color: rgb(100, 116, 139)"],
+.dark :is(div, p, span, td, th, label, button, a)[style*="color: rgb(108, 117, 125)"],
+.dark :is(div, p, span, td, th, label, button, a)[style*="color: rgb(134, 142, 150)"] {
   color: var(--text-secondary) !important;
 }
 
+/* Textos semânticos escuros clareados para alto contraste no escuro */
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(146, 64, 14)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(120, 53, 15)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(133, 77, 14)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(180, 83, 9)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(161, 98, 7)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(113, 63, 18)"] {
+  color: #fbbf24 !important;
+}
+
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(91, 33, 182)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(109, 40, 217)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(126, 34, 206)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(76, 29, 149)"] {
+  color: #c084fc !important;
+}
+
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(185, 28, 28)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(153, 27, 27)"] {
+  color: #f87171 !important;
+}
+
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(4, 120, 87)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(21, 128, 61)"] {
+  color: #34d399 !important;
+}
+
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(29, 78, 216)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(11, 114, 133)"],
+.dark :is(div, p, span, td, strong, button)[style*="color: rgb(12, 133, 153)"] {
+  color: #60a5fa !important;
+}
+
+/* 7. Inputs, selects, textareas e scrollbars */
 .dark input,
 .dark select,
 .dark textarea {
   background-color: var(--bg-input) !important;
   color: var(--text-primary) !important;
   border-color: var(--border) !important;
+}
+
+.dark input:focus,
+.dark select:focus,
+.dark textarea:focus {
+  border-color: #8c2cf5 !important;
 }
 
 .dark input::placeholder,
