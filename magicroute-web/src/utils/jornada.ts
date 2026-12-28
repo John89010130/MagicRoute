@@ -94,6 +94,7 @@ export interface ResultadoCronogramaJornada {
   distanciaTotalKm: number;
   distanciaEntregasKm: number;
   distanciaRetornoBaseKm: number;
+  tempoRetornoBaseMin?: number;
   horaSaidaInicial: string;
   horaFimPrevista: string;
   horaRetornoBasePrevista: string;

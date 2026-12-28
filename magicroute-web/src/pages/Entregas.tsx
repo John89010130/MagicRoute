@@ -247,7 +247,7 @@ export default function Entregas() {
       endereco,
       lat,
       lng,
-      horaRetornoPrevista: primeira.HoraRetornoPrevista || '',
+      horaRetornoPrevista: formatarRetornoPrevisto(primeira.HoraRetornoPrevista || ''),
     };
   };
 
@@ -1169,8 +1169,8 @@ export default function Entregas() {
       nomeEmpresa: user?.nomeEmpresa,
       cnpjEmpresa: user?.cnpj,
       dataLote: formDataLote || primeira.DataLote || primeira.DataEntrega,
-      horaSaida: formHoraSaida || primeira.HoraSaidaPrevista,
-      horaRetorno: primeira.HoraRetornoPrevista,
+      horaSaida: cronogramaJornada?.horaSaidaInicial || formHoraSaida || primeira.HoraSaidaPrevista,
+      horaRetorno: formatarRetornoPrevisto(primeira.HoraRetornoPrevista || ''),
       descricaoLote: primeira.ObservacoesLote,
       motoristaNome,
       motoristaCodigo: codMot,
@@ -1263,13 +1263,28 @@ export default function Entregas() {
           dateObj.setDate(dateObj.getDate() + 1);
           const diaStr = String(dateObj.getDate()).padStart(2, '0');
           const mesStr = String(dateObj.getMonth() + 1).padStart(2, '0');
-          return `${horaFim} (${diaStr}/${mesStr})`;
+          const anoStr = dateObj.getFullYear();
+          return `${diaStr}/${mesStr}/${anoStr} - ${horaFim}`;
         } catch (e) {}
       }
       return `${horaFim} (+1 dia)`;
     }
 
     return horaFim;
+  };
+
+  const formatarRetornoPrevisto = (horaFallback?: string) => {
+    if (cronogramaJornada?.horaRetornoBasePrevista) {
+      const dataIni = cronogramaJornada.dataInicial || formDataLote;
+      const dataFim = cronogramaJornada.dataFimPrevista;
+      if (dataFim && dataIni && dataFim !== dataIni) {
+        return `${formatarDataISO(dataFim)} - ${cronogramaJornada.horaRetornoBasePrevista}`;
+      }
+      return cronogramaJornada.horaRetornoBasePrevista;
+    }
+    const horaFim = horaFallback || entregas[0]?.HoraRetornoPrevista || '';
+    const horaIni = entregas[0]?.HoraSaidaPrevista || '';
+    return formatarHoraFimComData(horaIni, horaFim, formDataLote);
   };
 
   const getTempoTotalTrânsito = () => {
@@ -3541,14 +3556,11 @@ export default function Entregas() {
                 <p style={{ fontSize: '0.85rem', color: '#868e96', margin: '4px 0 0 0' }}>Administração, edição e sequenciamento da rota</p>
                 {entregas.length > 0 && (cronogramaJornada?.horaSaidaInicial || entregas[0].HoraSaidaPrevista) && (() => {
                   const horaIniCab = cronogramaJornada?.horaSaidaInicial || entregas[0].HoraSaidaPrevista;
-                  const horaFimCab = cronogramaJornada?.horaRetornoBasePrevista || entregas[0].HoraRetornoPrevista || entregas[entregas.length - 1].HoraEntregaPrevista;
-                  const dataFimBadge =
-                    cronogramaJornada && cronogramaJornada.totalDias > 1 && cronogramaJornada.dataFimPrevista
-                      ? ` (${formatarDataISO(cronogramaJornada.dataFimPrevista)})`
-                      : '';
+                  const retornoCab = formatarRetornoPrevisto(entregas[0].HoraRetornoPrevista || entregas[entregas.length - 1].HoraEntregaPrevista);
+                  const multiDiaCab = Boolean(cronogramaJornada && cronogramaJornada.dataFimPrevista && cronogramaJornada.dataInicial && cronogramaJornada.dataFimPrevista !== cronogramaJornada.dataInicial);
                   return (
                     <p style={{ fontSize: '0.85rem', color: '#2a9d8f', fontWeight: 700, margin: '4px 0 0 0' }}>
-                      Início Previsto: {horaIniCab} • Fim Estimado: {dataFimBadge ? `${horaFimCab}${dataFimBadge}` : formatarHoraFimComData(horaIniCab, horaFimCab, formDataLote)} {!dataFimBadge && getTempoTotalTrânsito() && `• Em Trânsito: ${getTempoTotalTrânsito()}`}
+                      Início Previsto: {horaIniCab} • Fim Estimado: {retornoCab} {!multiDiaCab && getTempoTotalTrânsito() && `• Em Trânsito: ${getTempoTotalTrânsito()}`}
                     </p>
                   );
                 })()}
@@ -4567,18 +4579,24 @@ export default function Entregas() {
                         </tr>
                       );
                     })}
-                    {entregas.length > 0 && entregas[0].HoraRetornoPrevista && (
-                      <tr style={{ background: '#f8f9fa', borderBottom: '1px solid #eaeaea' }}>
-                        <td colSpan={9} style={{ padding: '14px 8px', fontSize: '0.85rem', fontWeight: 700, color: '#495057', textAlign: 'right' }}>
-                          Retorno ao Depósito (Fim da Rota)
-                        </td>
-                        <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#6c757d', fontWeight: 600 }}>—</td>
-                        <td style={{ padding: '14px 8px', fontSize: '0.85rem', color: '#2a9d8f', fontWeight: 600 }}>
-                          {formatarHoraFimComData(entregas[0].HoraSaidaPrevista, entregas[0].HoraRetornoPrevista, formDataLote)}
-                        </td>
-                        <td colSpan={2}></td>
-                      </tr>
-                    )}
+                    {entregas.length > 0 && (cronogramaJornada?.horaRetornoBasePrevista || entregas[0].HoraRetornoPrevista) && (() => {
+                      const tempoRetMin = cronogramaJornada?.tempoRetornoBaseMin;
+                      const tempoRetTxt =
+                        tempoRetMin && tempoRetMin > 0
+                          ? (tempoRetMin >= 60 ? `${Math.floor(tempoRetMin / 60)}h ${tempoRetMin % 60}m` : `${tempoRetMin} min`)
+                          : '—';
+                      return (
+                        <tr style={{ background: '#f8f9fa', borderBottom: '1px solid #eaeaea' }}>
+                          <td colSpan={9} style={{ padding: '12px 8px', fontSize: '0.84rem', fontWeight: 700, color: '#495057', textAlign: 'right' }}>
+                            Retorno ao Depósito (Fim da Rota)
+                          </td>
+                          <td style={{ padding: '12px 8px', fontSize: '0.84rem', color: '#6c757d', fontWeight: 600, whiteSpace: 'nowrap' }}>{tempoRetTxt}</td>
+                          <td colSpan={3} style={{ padding: '12px 8px', fontSize: '0.84rem', color: '#2a9d8f', fontWeight: 700, whiteSpace: 'nowrap' }}>
+                            {formatarRetornoPrevisto(entregas[0].HoraRetornoPrevista)}
+                          </td>
+                        </tr>
+                      );
+                    })()}
                   </tbody>
                 </table>
               </div>
@@ -4667,14 +4685,11 @@ export default function Entregas() {
           </h1>
           {entregas.length > 0 && (cronogramaJornada?.horaSaidaInicial || entregas[0].HoraSaidaPrevista) && (() => {
             const horaIniMob = cronogramaJornada?.horaSaidaInicial || entregas[0].HoraSaidaPrevista;
-            const horaFimMob = cronogramaJornada?.horaRetornoBasePrevista || entregas[0].HoraRetornoPrevista || entregas[entregas.length - 1].HoraEntregaPrevista;
-            const dataFimMob =
-              cronogramaJornada && cronogramaJornada.totalDias > 1 && cronogramaJornada.dataFimPrevista
-                ? ` (${formatarDataISO(cronogramaJornada.dataFimPrevista)})`
-                : '';
+            const retornoMob = formatarRetornoPrevisto(entregas[0].HoraRetornoPrevista || entregas[entregas.length - 1].HoraEntregaPrevista);
+            const multiDiaMob = Boolean(cronogramaJornada && cronogramaJornada.dataFimPrevista && cronogramaJornada.dataInicial && cronogramaJornada.dataFimPrevista !== cronogramaJornada.dataInicial);
             return (
               <p style={{ fontSize: '0.75rem', opacity: 0.9, margin: '2px 0 0 0', fontWeight: 600 }}>
-                Início: {horaIniMob} • Fim: {dataFimMob ? `${horaFimMob}${dataFimMob}` : formatarHoraFimComData(horaIniMob, horaFimMob, formDataLote)} {!dataFimMob && getTempoTotalTrânsito() && `• Trânsito: ${getTempoTotalTrânsito()}`}
+                Início: {horaIniMob} • Fim: {retornoMob} {!multiDiaMob && getTempoTotalTrânsito() && `• Trânsito: ${getTempoTotalTrânsito()}`}
               </p>
             );
           })()}

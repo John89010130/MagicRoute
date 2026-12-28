@@ -146,6 +146,7 @@ export interface ResultadoCronogramaJornada {
   distanciaTotalKm: number;
   distanciaEntregasKm: number;
   distanciaRetornoBaseKm: number;
+  tempoRetornoBaseMin: number;
   horaSaidaInicial: string;
   horaFimPrevista: string;
   horaRetornoBasePrevista: string;
@@ -632,6 +633,8 @@ export function calcularCronogramaComJornada(
     avancouDiaInicialInativo = true;
   }
 
+  const dataInicioSimulacaoISO = dataAtualISO;
+
   const inicioJornadaDia0Min = parseHHMM(diaConfig?.inicio) ?? 480;
   const inicioDia0Min =
     !avancouDiaInicialInativo && horaSaidaManualMin !== null && !isNaN(horaSaidaManualMin)
@@ -652,6 +655,7 @@ export function calcularCronogramaComJornada(
       distanciaTotalKm: 0,
       distanciaEntregasKm: 0,
       distanciaRetornoBaseKm: 0,
+      tempoRetornoBaseMin: 0,
       horaSaidaInicial,
       horaFimPrevista: horaSaidaInicial,
       horaRetornoBasePrevista: horaSaidaInicial,
@@ -1026,10 +1030,11 @@ export function calcularCronogramaComJornada(
     distanciaTotalKm,
     distanciaEntregasKm: Number(distanciaEntregasKm.toFixed(2)),
     distanciaRetornoBaseKm,
+    tempoRetornoBaseMin: Math.max(0, Math.round(tempoRetornoBaseMin)),
     horaSaidaInicial,
     horaFimPrevista,
     horaRetornoBasePrevista,
-    dataInicial: itens[0]?.dataPrevista || dataBaseISO,
+    dataInicial: dataInicioSimulacaoISO,
     dataFimPrevista: dataFimFinalISO,
     totalDias: diaIndex + 1,
   };
