@@ -182,7 +182,7 @@ export default function PainelMaster() {
 
   // Config global
   const [cfgWhatsapp, setCfgWhatsapp] = useState('');
-  const [cfgDiasAviso, setCfgDiasAviso] = useState('7');
+  const [cfgDiasAviso, setCfgDiasAviso] = useState('2');
   const [cfgDiasTrial, setCfgDiasTrial] = useState('15');
   const [salvandoCfg, setSalvandoCfg] = useState(false);
   const [verificandoNsu, setVerificandoNsu] = useState<string | null>(null);
@@ -208,7 +208,7 @@ export default function PainelMaster() {
       if (cfg) {
         setConfig(cfg);
         setCfgWhatsapp(cfg.whatsappSuporte || '');
-        setCfgDiasAviso(String(cfg.diasAvisoVencimento || 7));
+        setCfgDiasAviso(String(cfg.diasAvisoVencimento || 2));
         setCfgDiasTrial(String(cfg.diasTrialPadrao || 15));
       }
     } catch (err: any) {
@@ -410,7 +410,7 @@ export default function PainelMaster() {
     try {
       await masterSalvarConfig({
         whatsappSuporte: cfgWhatsapp,
-        diasAvisoVencimento: Number(cfgDiasAviso) || 7,
+        diasAvisoVencimento: Number(cfgDiasAviso) || 2,
         diasTrialPadrao: Number(cfgDiasTrial) || 15,
       });
       setMsg({ tipo: 'ok', texto: 'Configurações globais salvas!' });

@@ -378,7 +378,7 @@ export async function ensureSubscriptionSchema(): Promise<void> {
       IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.dbo.ConfiguracoesSistema WHERE Chave = 'WHATSAPP_SUPORTE')
         INSERT INTO startapp_magicroute.dbo.ConfiguracoesSistema (Chave, Valor) VALUES ('WHATSAPP_SUPORTE', N'');
       IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.dbo.ConfiguracoesSistema WHERE Chave = 'DIAS_AVISO_VENCIMENTO')
-        INSERT INTO startapp_magicroute.dbo.ConfiguracoesSistema (Chave, Valor) VALUES ('DIAS_AVISO_VENCIMENTO', N'7');
+        INSERT INTO startapp_magicroute.dbo.ConfiguracoesSistema (Chave, Valor) VALUES ('DIAS_AVISO_VENCIMENTO', N'2');
       IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.dbo.ConfiguracoesSistema WHERE Chave = 'DIAS_TRIAL_PADRAO')
         INSERT INTO startapp_magicroute.dbo.ConfiguracoesSistema (Chave, Valor) VALUES ('DIAS_TRIAL_PADRAO', N'15');
     `);
@@ -433,7 +433,7 @@ export async function ensureSubscriptionSchema(): Promise<void> {
 export async function getConfiguracoesSistema(): Promise<Record<string, string>> {
   const defaults: Record<string, string> = {
     WHATSAPP_SUPORTE: String(process.env.WHATSAPP_SUPORTE || '').trim(),
-    DIAS_AVISO_VENCIMENTO: '7',
+    DIAS_AVISO_VENCIMENTO: '2',
     DIAS_TRIAL_PADRAO: '15',
   };
   try {
@@ -630,7 +630,7 @@ export async function obterResumoAssinaturaEmpresa(idEmpresa: number): Promise<R
   const statusBanco = String(row.Status || 'active').toLowerCase();
   const diasRestantes = Number(row.DiasRestantes ?? 0);
   const expirou = Boolean(row.ExpirouAgora);
-  const diasAviso = Math.max(1, Number(configs.DIAS_AVISO_VENCIMENTO || 7) || 7);
+  const diasAviso = Math.max(1, Number(configs.DIAS_AVISO_VENCIMENTO || 2) || 2);
 
   let statusEfetivo = statusBanco;
   let bloqueada = false;

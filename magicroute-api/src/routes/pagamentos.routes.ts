@@ -958,7 +958,7 @@ router.get('/master/config', requireSuperAdmin, async (_req: Request, res: Respo
     const ip = getInfinitePayConfig();
     res.json({
       whatsappSuporte: configs.WHATSAPP_SUPORTE || '',
-      diasAvisoVencimento: Number(configs.DIAS_AVISO_VENCIMENTO || 7) || 7,
+      diasAvisoVencimento: Number(configs.DIAS_AVISO_VENCIMENTO || 2) || 2,
       diasTrialPadrao: Number(configs.DIAS_TRIAL_PADRAO || 15) || 15,
       infinitePay: {
         configurado: ip.configurado,
@@ -987,7 +987,7 @@ router.patch('/master/config', requireSuperAdmin, async (req: Request, res: Resp
       await setConfiguracaoSistema('WHATSAPP_SUPORTE', cleanPhone);
     }
     if (diasAvisoVencimento !== undefined) {
-      const dias = Math.max(1, Math.min(60, Number(diasAvisoVencimento) || 7));
+      const dias = Math.max(1, Math.min(60, Number(diasAvisoVencimento) || 2));
       await setConfiguracaoSistema('DIAS_AVISO_VENCIMENTO', String(dias));
     }
     if (diasTrialPadrao !== undefined) {
