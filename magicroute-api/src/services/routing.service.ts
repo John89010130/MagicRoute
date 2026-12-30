@@ -373,3 +373,60 @@ export function ordenarPorJanelasDeTempo(
 
   return melhorRota;
 }
+
+/**
+ * Refinamento 2-opt puro baseado em distância Haversine para circuito completo:
+ * origem -> paradas[0..n-1] -> destino.
+ * Elimina cruzamentos em X e reduz distância total quando não há janelas restritivas.
+ */
+export function otimizarSequenciaEspacial2Opt<T extends { lat: number; lng: number }>(
+  paradas: T[],
+  origem: { lat: number; lng: number },
+  destino: { lat: number; lng: number }
+): T[] {
+  if (paradas.length <= 2) return [...paradas];
+
+  const calcDistanciaCircuito = (seq: T[]): number => {
+    let total = calcularDistancia(origem, seq[0]);
+    for (let i = 0; i < seq.length - 1; i++) {
+      total += calcularDistancia(seq[i], seq[i + 1]);
+    }
+    total += calcularDistancia(seq[seq.length - 1], destino);
+    return total;
+  };
+
+  let melhor = [...paradas];
+  let melhorDist = calcDistanciaCircuito(melhor);
+  let melhorou = true;
+  let iter = 0;
+  const MAX_ITER = 300;
+
+  while (melhorou && iter < MAX_ITER) {
+    melhorou = false;
+    iter++;
+    for (let i = 0; i < melhor.length - 1; i++) {
+      for (let j = i + 1; j < melhor.length; j++) {
+        const candidata = [...melhor];
+        let l = i;
+        let r = j;
+        while (l < r) {
+          const tmp = candidata[l];
+          candidata[l] = candidata[r];
+          candidata[r] = tmp;
+          l++;
+          r--;
+        }
+        const distCand = calcDistanciaCircuito(candidata);
+        if (distCand + 1e-6 < melhorDist) {
+          melhor = candidata;
+          melhorDist = distCand;
+          melhorou = true;
+          break;
+        }
+      }
+      if (melhorou) break;
+    }
+  }
+
+  return melhor;
+}

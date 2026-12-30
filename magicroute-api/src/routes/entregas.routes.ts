@@ -4,7 +4,12 @@ import sql from 'mssql';
 import { getPool } from '../config/database';
 import { hashPassword, requireAdmin } from '../middleware/auth';
 import { getDirectionsETA } from '../services/google.service';
-import { ordenarPorJanelasDeTempo, EntregaParaRoteirizar, parseHoraRaw } from '../services/routing.service';
+import {
+  ordenarPorJanelasDeTempo,
+  otimizarSequenciaEspacial2Opt,
+  EntregaParaRoteirizar,
+  parseHoraRaw,
+} from '../services/routing.service';
 import {
   isLimitUnlimited,
   obterResumoAssinaturaEmpresa,
@@ -631,8 +636,9 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
               try {
                 const resGoogleTSP = await getDirectionsETA(origin, destination, waypoints, true);
                 if (resGoogleTSP && resGoogleTSP.waypoint_order && resGoogleTSP.waypoint_order.length > 0) {
-                  const repsOrdenados = resGoogleTSP.waypoint_order.map((idx: number) => representantes[idx]);
-                  for (const rep of repsOrdenados) {
+                  const repsGoogle: EntregaParaRoteirizar[] = resGoogleTSP.waypoint_order.map((idx: number) => representantes[idx]);
+                  const repsRefinados = otimizarSequenciaEspacial2Opt<EntregaParaRoteirizar>(repsGoogle, origin, destination);
+                  for (const rep of repsRefinados) {
                     const key = `${rep.lat.toFixed(4)},${rep.lng.toFixed(4)}`;
                     rotaOtimizada.push(...(gruposMap.get(key) || [rep]));
                   }
@@ -643,13 +649,16 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
             }
 
             if (rotaOtimizada.length === 0) {
-              const repsOtimizados = ordenarPorJanelasDeTempo(
+              const repsOtimizadosRaw = ordenarPorJanelasDeTempo(
                 representantes,
                 horaSaidaConfig,
                 tempoAtendimentoMin,
                 origemLat,
                 origemLng
               );
+              const repsOtimizados = !temJanelaHorario
+                ? otimizarSequenciaEspacial2Opt(repsOtimizadosRaw, origin, destination)
+                : repsOtimizadosRaw;
               for (const rep of repsOtimizados) {
                 const key = `${rep.lat.toFixed(4)},${rep.lng.toFixed(4)}`;
                 rotaOtimizada.push(...(gruposMap.get(key) || [rep]));
@@ -838,6 +847,18 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
           }
           const tempoAtendimentoSegundos = tempoAtendimentoMinutos * 60;
 
+          // Verifica uma única vez se HoraPrevistaEntrega existe em LotesEntregas
+          let hasHoraPrevistaCol = false;
+          try {
+            const colCheck = await pool.request().query(`
+              SELECT COUNT(*) AS Qtd
+              FROM startapp_magicroute.sys.columns
+              WHERE object_id = OBJECT_ID('startapp_magicroute.dbo.LotesEntregas')
+                AND name = 'HoraPrevistaEntrega'
+            `);
+            hasHoraPrevistaCol = Number(colCheck.recordset[0]?.Qtd || 0) > 0;
+          } catch {}
+
           for (let i = 0; i < paradas.length; i++) {
             if (legs[i]) {
               const duracaoSegundos = legs[i].duration.value;
@@ -906,7 +927,7 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
                 SET TempoPrevistoEntrega = @tempoPrev,
                     DistanciaPrevista = @distKm,
                     DataEntregaPrevista = @dataPrev,
-                    HoraEntregaPrevista = @horaPrev
+                    HoraEntregaPrevista = @horaPrev${hasHoraPrevistaCol ? ',\n                    HoraPrevistaEntrega = @horaPrev' : ''}
                 WHERE ${whereClause}
               `);
 
@@ -964,6 +985,66 @@ router.post('/roteirizar', async (req: Request, res: Response) => {
     }
   } catch (jErr: any) {
     console.warn('[ENTREGAS roteirizar] Aviso ao calcular/persistir cronogramaJornada:', jErr?.message);
+  }
+
+  // Atualiza StatusRoteirizacao = 'Roteirizado' em Lotes e (se a coluna existir) em LotesEntregas,
+  // e sincroniza HoraPrevistaEntrega com a horaChegada final do cronograma se a coluna existir.
+  try {
+    const statusColsRes = await pool.request().query(`
+      SELECT
+        (SELECT COUNT(*) FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute.dbo.Lotes') AND name = 'StatusRoteirizacao') AS HasLotesStatus,
+        (SELECT COUNT(*) FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute.dbo.LotesEntregas') AND name = 'StatusRoteirizacao') AS HasEntStatus,
+        (SELECT COUNT(*) FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute.dbo.LotesEntregas') AND name = 'HoraPrevistaEntrega') AS HasHoraPrevista
+    `);
+    const sc = statusColsRes.recordset[0] || {};
+    if (Number(sc.HasLotesStatus) > 0) {
+      await pool.request()
+        .input('statusRot', sql.NVarChar(50), 'Roteirizado')
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('idLote', sql.Int, idLote)
+        .query(`
+          UPDATE startapp_magicroute..Lotes
+          SET StatusRoteirizacao = @statusRot
+          WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+        `);
+    }
+    if (Number(sc.HasEntStatus) > 0) {
+      await pool.request()
+        .input('statusRot', sql.NVarChar(50), 'Roteirizado')
+        .input('idEmpresa', sql.Int, idEmpresa)
+        .input('idLote', sql.Int, idLote)
+        .query(`
+          UPDATE startapp_magicroute..LotesEntregas
+          SET StatusRoteirizacao = @statusRot
+          WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote
+        `);
+    }
+    if (Number(sc.HasHoraPrevista) > 0 && cronogramaJornada?.itens?.length > 0) {
+      for (const item of cronogramaJornada.itens) {
+        if (!item?.horaChegada) continue;
+        const rHp = pool.request()
+          .input('horaPrev', sql.VarChar(10), String(item.horaChegada))
+          .input('idEmpresa', sql.Int, idEmpresa)
+          .input('idLote', sql.Int, idLote);
+        let whereHp = 'IDEmpresa = @idEmpresa AND IDLote = @idLote';
+        if (item.numeroPedido) {
+          rHp.input('ped', sql.NVarChar(50), String(item.numeroPedido));
+          whereHp += ' AND NumeroPedido = @ped';
+        } else if (item.nrNotaFiscal) {
+          rHp.input('nf', sql.VarChar(50), String(item.nrNotaFiscal));
+          whereHp += ' AND NrNotaFiscal = @nf';
+        } else {
+          continue;
+        }
+        await rHp.query(`
+          UPDATE startapp_magicroute..LotesEntregas
+          SET HoraPrevistaEntrega = @horaPrev
+          WHERE ${whereHp}
+        `);
+      }
+    }
+  } catch (stErr: any) {
+    console.warn('[ENTREGAS roteirizar] Aviso ao atualizar StatusRoteirizacao/HoraPrevistaEntrega:', stErr?.message);
   }
 
   return res.json({ sucesso: true, mensagem: mensagemSucesso, cronogramaJornada });

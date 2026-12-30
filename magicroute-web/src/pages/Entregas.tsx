@@ -148,7 +148,7 @@ export default function Entregas() {
   const [draggedAlmocoDia, setDraggedAlmocoDia] = useState<number | null>(null);
   const jornadaInfoVersionRef = useRef<number>(0);
 
-  const MOTIVOS_PAUSA = ['Abastecimento', 'Alimentação', 'Descanso', 'Manutenção', 'Outro'];
+  const MOTIVOS_PAUSA = ['Abastecimento', 'Café / Lanche', 'Alimentação', 'Descanso', 'Manutenção', 'Outro'];
 
   const getEntregaKey = (ent: any, fallbackIdx?: number): string => {
     if (!ent) return String(fallbackIdx ?? '');
@@ -2145,13 +2145,17 @@ export default function Entregas() {
 
   const handleConfirmarPausa = async () => {
     if (!user || !idLote || pausaLoading) return;
-    const motivoLimpo = pausaMotivo.trim();
-    const descLimpa = pausaDescricao.trim();
+    const isCafeLanche = pausaMotivo === 'Café / Lanche';
+    const motivoLimpo = isCafeLanche ? 'Outro' : pausaMotivo.trim();
+    const descRaw = pausaDescricao.trim();
+    const descLimpa = isCafeLanche
+      ? (descRaw ? `Café / Lanche rápido — ${descRaw}` : 'Café / Lanche rápido')
+      : descRaw;
     if (!motivoLimpo) {
       alert('Selecione o motivo da pausa.');
       return;
     }
-    if (motivoLimpo.toLowerCase() === 'outro' && !descLimpa) {
+    if (!isCafeLanche && motivoLimpo.toLowerCase() === 'outro' && !descLimpa) {
       alert('Informe uma breve descrição para o motivo "Outro".');
       return;
     }
@@ -6467,6 +6471,10 @@ export default function Entregas() {
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
                 {MOTIVOS_PAUSA.map((motivo) => {
                   const selected = pausaMotivo === motivo;
+                  const labelMotivo =
+                    motivo === 'Alimentação'
+                      ? (permiteFinalizarAlmocoAntes ? 'Almoço' : 'Almoço (mín. 1h)')
+                      : motivo;
                   return (
                     <button
                       key={motivo}
@@ -6489,7 +6497,7 @@ export default function Entregas() {
                         transition: 'all 0.15s ease',
                       }}
                     >
-                      {motivo}
+                      {labelMotivo}
                     </button>
                   );
                 })}
