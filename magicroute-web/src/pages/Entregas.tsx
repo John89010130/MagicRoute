@@ -299,23 +299,12 @@ export default function Entregas() {
     const raw = String(isoStr || fallbackDate || '').trim();
     if (!raw) return '--:--';
     if (/^\d{2}:\d{2}$/.test(raw)) return raw;
-    // Se vier ISO com Z (UTC) ou offset explícito, converte para America/Sao_Paulo
-    if (/Z$|[+-]\d{2}:\d{2}$/.test(raw)) {
-      try {
-        const d = new Date(raw);
-        if (!isNaN(d.getTime())) {
-          return d.toLocaleTimeString('pt-BR', {
-            timeZone: 'America/Sao_Paulo',
-            hour: '2-digit',
-            minute: '2-digit',
-          });
-        }
-      } catch {}
-    }
-    const m = raw.match(/T(\d{2}:\d{2})/);
-    if (m) return m[1];
+    // ISO vindo do SQL Server (UTC): se não tiver Z nem offset explícito, trata como UTC (raw + 'Z') antes de converter para America/Sao_Paulo
+    const isoUtc = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(raw) && !/Z$|[+-]\d{2}:\d{2}$/.test(raw)
+      ? `${raw}Z`
+      : raw;
     try {
-      const d = new Date(raw);
+      const d = new Date(isoUtc);
       if (!isNaN(d.getTime())) {
         return d.toLocaleTimeString('pt-BR', {
           timeZone: 'America/Sao_Paulo',
@@ -324,6 +313,8 @@ export default function Entregas() {
         });
       }
     } catch {}
+    const m = raw.match(/T(\d{2}:\d{2})/);
+    if (m) return m[1];
     return '--:--';
   };
 
@@ -3991,7 +3982,7 @@ export default function Entregas() {
                   {pausaAtiva.NomeMotorista ? ` (${pausaAtiva.NomeMotorista})` : ''}
                 </div>
                 <div style={{ fontSize: '0.8rem', opacity: 0.9, marginTop: '2px' }}>
-                  Iniciada às {pausaAtiva.HoraInicioFuso || formatarHoraISO(pausaAtiva.DataInicioFusoISO || pausaAtiva.DataHoraInicioISO, pausaAtiva.DataHoraInicio)}
+                  Iniciada às {pausaAtiva.HoraInicioFuso || formatarHoraISO(pausaAtiva.DataHoraInicioISO, pausaAtiva.DataHoraInicio)}
                   {pausaAtiva.Descricao ? ` • ${pausaAtiva.Descricao}` : ''}
                 </div>
               </div>
@@ -4647,8 +4638,8 @@ export default function Entregas() {
                     })()}
                     {pausas.map((p: any) => {
                       const emAndamento = !p.DataHoraFim;
-                      const horaIni = p.HoraInicioFuso || formatarHoraISO(p.DataInicioFusoISO || p.DataHoraInicioISO, p.DataHoraInicio);
-                      const horaFim = emAndamento ? 'Em andamento' : (p.HoraFimFuso || formatarHoraISO(p.DataFimFusoISO || p.DataHoraFimISO, p.DataHoraFim));
+                      const horaIni = p.HoraInicioFuso || formatarHoraISO(p.DataHoraInicioISO, p.DataHoraInicio);
+                      const horaFim = emAndamento ? 'Em andamento' : (p.HoraFimFuso || formatarHoraISO(p.DataHoraFimISO, p.DataHoraFim));
                       const durTexto = emAndamento
                         ? formatarCronometro(pausaElapsedSec)
                         : formatarDuracaoMin(p.DuracaoMinutos);
@@ -5746,8 +5737,8 @@ export default function Entregas() {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' }}>
                 {pausas.map((p: any) => {
                   const emAndamento = !p.DataHoraFim;
-                  const horaIni = p.HoraInicioFuso || formatarHoraISO(p.DataInicioFusoISO || p.DataHoraInicioISO, p.DataHoraInicio);
-                  const horaFim = p.HoraFimFuso || formatarHoraISO(p.DataFimFusoISO || p.DataHoraFimISO, p.DataHoraFim);
+                  const horaIni = p.HoraInicioFuso || formatarHoraISO(p.DataHoraInicioISO, p.DataHoraInicio);
+                  const horaFim = p.HoraFimFuso || formatarHoraISO(p.DataHoraFimISO, p.DataHoraFim);
                   const minAtivo = Math.max(0, Math.floor(pausaElapsedSec / 60));
 
                   return (

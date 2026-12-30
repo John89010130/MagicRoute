@@ -61,10 +61,13 @@ function formatarDataHoraSP(
   };
 }
 
-function extrairHoraHHmmDeFusoISO(fusoIso: string | null | undefined): string | null {
-  if (!fusoIso) return null;
-  const m = String(fusoIso).match(/T(\d{2}:\d{2})/);
-  return m ? m[1] : null;
+function calcularHoraFusoPorSegundosDecorridos(
+  timeZone: string,
+  segundosDecorridos: number
+): string {
+  const sec = Math.max(0, Number(segundosDecorridos || 0));
+  const dt = new Date(Date.now() - sec * 1000);
+  return formatarDataHoraSP(dt, timeZone).horaSP;
 }
 
 // ==========================================
@@ -2855,17 +2858,20 @@ router.get('/pausas/:idLote', async (req: Request, res: Response) => {
       `);
 
     const pausasComFuso = (result.recordset || []).map((p: any) => {
+      const temFim =
+        p.DataHoraFim != null && p.SegundosDesdeFim !== null && p.SegundosDesdeFim !== undefined;
       const dataInicioFusoISO = calcularDataFusoPorSegundosDecorridos(fusoEmpresa, Number(p.SegundosDesdeInicio || 0));
-      const dataFimFusoISO =
-        p.DataHoraFim != null && p.SegundosDesdeFim !== null && p.SegundosDesdeFim !== undefined
-          ? calcularDataFusoPorSegundosDecorridos(fusoEmpresa, Number(p.SegundosDesdeFim || 0))
-          : null;
+      const dataFimFusoISO = temFim
+        ? calcularDataFusoPorSegundosDecorridos(fusoEmpresa, Number(p.SegundosDesdeFim || 0))
+        : null;
       return {
         ...p,
         DataInicioFusoISO: dataInicioFusoISO,
         DataFimFusoISO: dataFimFusoISO,
-        HoraInicioFuso: extrairHoraHHmmDeFusoISO(dataInicioFusoISO),
-        HoraFimFuso: extrairHoraHHmmDeFusoISO(dataFimFusoISO),
+        HoraInicioFuso: calcularHoraFusoPorSegundosDecorridos(fusoEmpresa, Number(p.SegundosDesdeInicio || 0)),
+        HoraFimFuso: temFim
+          ? calcularHoraFusoPorSegundosDecorridos(fusoEmpresa, Number(p.SegundosDesdeFim || 0))
+          : null,
       };
     });
 
