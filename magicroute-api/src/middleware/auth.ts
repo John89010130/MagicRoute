@@ -120,6 +120,7 @@ const PUBLIC_PATHS = new Set([
   '/UrlCliente',
   '/api/auth/url-cliente',
   '/api/auth/login',
+  '/api/auth/cadastrar-empresa',
   '/api/auth/empresa',
   '/api/auth/login-motorista',
   '/api/pagamentos/webhook/infinitepay',

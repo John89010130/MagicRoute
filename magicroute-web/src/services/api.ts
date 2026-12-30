@@ -105,9 +105,9 @@ async function apiRequest<T = any>(endpoint: string, options: RequestOptions = {
       } catch {}
     }
 
-    // Sessão expirada ou inválida (fora do endpoint de login): limpa estado e volta para o Login
+    // Sessão expirada ou inválida (fora dos endpoints públicos de auth): limpa estado e volta para o Login
     // Só derruba a sessão se a requisição realmente levou o mesmo token atualmente ativo (evita race condition pós-login)
-    if (response.status === 401 && !endpoint.includes('/auth/login')) {
+    if (response.status === 401 && !endpoint.includes('/auth/login') && !endpoint.includes('/auth/cadastrar-empresa')) {
       const currentToken = getAuthToken();
       if (token && (!currentToken || currentToken === token)) {
         try {
@@ -148,6 +148,21 @@ export async function loginUsuario(idEmpresa: string, tipoPessoa: string, codigo
     method: 'POST',
     json: true,
     body: { IdEmpresa: idEmpresa, TipoPessoa: tipoPessoa, Codigo: codigo, Senha: senha },
+  });
+}
+
+export async function cadastrarEmpresa(payload: {
+  nomeEmpresa: string;
+  cnpj: string;
+  nomeAdmin: string;
+  senha: string;
+  email?: string;
+  telefone?: string;
+}) {
+  return apiRequest('/api/auth/cadastrar-empresa', {
+    method: 'POST',
+    json: true,
+    body: payload,
   });
 }
 

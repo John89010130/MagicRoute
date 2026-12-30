@@ -110,6 +110,16 @@ const loginLimiter = rateLimit({
 });
 app.use('/api/auth/login', loginLimiter);
 
+// Rate limit específico para cadastro de novas empresas
+const registerLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { sucesso: false, mensagem: 'Muitas tentativas de cadastro. Aguarde alguns minutos e tente novamente.' },
+});
+app.use('/api/auth/cadastrar-empresa', registerLimiter);
+
 // Rate limit geral da API (generoso para polling de 10s + GPS de múltiplos motoristas)
 const generalLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -2056,12 +2066,18 @@ async function startServer() {
     // Migração de banco: Controle de Jornada do Motorista (Empresas, Usuarios, Lotes, LotesPausas)
     try {
       await pool.request().query(`
-        -- 1. Empresas: JornadaPadraoJson e FusoHorario
+        -- 1. Empresas: JornadaPadraoJson, FusoHorario, Email e Telefone
         IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Empresas') AND name = 'JornadaPadraoJson')
           ALTER TABLE startapp_magicroute..Empresas ADD JornadaPadraoJson NVARCHAR(MAX) NULL;
 
         IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Empresas') AND name = 'FusoHorario')
           ALTER TABLE startapp_magicroute..Empresas ADD FusoHorario NVARCHAR(60) NULL;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Empresas') AND name = 'Email')
+          ALTER TABLE startapp_magicroute..Empresas ADD Email NVARCHAR(150) NULL;
+
+        IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Empresas') AND name = 'Telefone')
+          ALTER TABLE startapp_magicroute..Empresas ADD Telefone NVARCHAR(30) NULL;
 
         -- 2. Usuarios: JornadaPersonalizada, JornadaJson, EnderecoResidencia, LatitudeResidencia, LongitudeResidencia
         IF NOT EXISTS (SELECT 1 FROM startapp_magicroute.sys.columns WHERE object_id = OBJECT_ID('startapp_magicroute..Usuarios') AND name = 'JornadaPersonalizada')
