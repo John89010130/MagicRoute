@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useSubscription } from '../contexts/SubscriptionContext';
-import { buscarEntregasPorLote, buscarInfoLote, alterarLiberacaoInicioLote, salvarConfiguracaoJornadaLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote, iniciarRetornoBase, motoristaFinalizarRota, buscarPausasLote, iniciarPausaLote, finalizarPausaLote } from '../services/api';
+import { buscarEntregasPorLote, buscarInfoLote, alterarLiberacaoInicioLote, salvarConfiguracaoJornadaLote, roteirizarLote, salvarHoraSaidaLote, salvarTempoAtendimentoLote, salvarDataLote, gravarEvento, registrarOcorrenciaEntrega, atualizarSequencia, adicionarEntrega, editarEntrega, excluirEntrega, criarLog, buscarLogs, buscarPontosGPS, importarEntregasLote, buscarConfiguracoes, finalizarLote, reabrirLote, listarMotoristas, alterarMotoristaLote, iniciarRetornoBase, motoristaFinalizarRota, buscarPausasLote, iniciarPausaLote, finalizarPausaLote } from '../services/api';
 import { ArrowLeft, Check, Navigation, Package, RefreshCw, Loader2, List, MapPin, CheckCircle2, RotateCcw, Edit, Trash2, Printer, Plus, Compass, History, Upload, XCircle, ArrowUp, ArrowDown, Pause, Play, Home, Clock, ArrowRight, Flag, Send, EyeOff, Utensils, Moon, Lock, AlertTriangle } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { adicionarGpsLog, ativarModoPiP, setEntregaAtivaPiP, abrirNavegacaoNativaComPiP } from '../hooks/useGpsTracker';
@@ -47,6 +47,16 @@ export default function Entregas() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [selectedEntrega, setSelectedEntrega] = useState<any>(null);
+
+  // Modal de ocorrência ("Não entreguei")
+  const [ocorrenciaEntrega, setOcorrenciaEntrega] = useState<any>(null);
+  const [ocorrenciaMotivo, setOcorrenciaMotivo] = useState('');
+  const [ocorrenciaObs, setOcorrenciaObs] = useState('');
+  const [salvandoOcorrencia, setSalvandoOcorrencia] = useState(false);
+
+  // Controle ViaCEP automático (evita chamadas duplicadas no onChange + onBlur)
+  const [buscandoCep, setBuscandoCep] = useState(false);
+  const ultimoCepBuscadoRef = useRef<string>('');
 
   // Form Fields
   const [formPedido, setFormPedido] = useState('');
@@ -288,12 +298,30 @@ export default function Entregas() {
   const formatarHoraISO = (isoStr?: string | null, fallbackDate?: any): string => {
     const raw = String(isoStr || fallbackDate || '').trim();
     if (!raw) return '--:--';
+    if (/^\d{2}:\d{2}$/.test(raw)) return raw;
+    // Se vier ISO com Z (UTC) ou offset explícito, converte para America/Sao_Paulo
+    if (/Z$|[+-]\d{2}:\d{2}$/.test(raw)) {
+      try {
+        const d = new Date(raw);
+        if (!isNaN(d.getTime())) {
+          return d.toLocaleTimeString('pt-BR', {
+            timeZone: 'America/Sao_Paulo',
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+        }
+      } catch {}
+    }
     const m = raw.match(/T(\d{2}:\d{2})/);
     if (m) return m[1];
     try {
       const d = new Date(raw);
       if (!isNaN(d.getTime())) {
-        return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+        return d.toLocaleTimeString('pt-BR', {
+          timeZone: 'America/Sao_Paulo',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
       }
     } catch {}
     return '--:--';
@@ -931,23 +959,42 @@ export default function Entregas() {
     }
   };
 
-  // Integração de busca automática por CEP (ViaCEP)
-  const handleCepBlur = async () => {
-    const cepLimpo = formCep.replace(/\D/g, '');
-    if (cepLimpo.length === 8) {
-      try {
-        const res = await fetch(`https://viacep.com.br/ws/${cepLimpo}/json/`);
-        const data = await res.json();
-        if (!data.erro) {
-          setFormEndereco(data.logradouro || '');
-          setFormBairro(data.bairro || '');
-          setFormCidade(data.localidade || '');
-          setFormUf(data.uf || 'SP');
-        }
-      } catch (err) {
-        console.error('Erro ao buscar CEP:', err);
+  // Integração de busca automática por CEP (ViaCEP) ao completar 8 dígitos ou sair do campo
+  const buscarCepViaCep = async (cepValor: string) => {
+    const cepLimpo = cepValor.replace(/\D/g, '');
+    if (cepLimpo.length !== 8 || ultimoCepBuscadoRef.current === cepLimpo) return;
+    ultimoCepBuscadoRef.current = cepLimpo;
+    setBuscandoCep(true);
+    try {
+      const res = await fetch(`https://viacep.com.br/ws/${cepLimpo}/json/`);
+      const data = await res.json();
+      if (!data.erro) {
+        setFormEndereco(data.logradouro || '');
+        setFormBairro(data.bairro || '');
+        setFormCidade(data.localidade || '');
+        setFormUf(data.uf || 'SP');
       }
+    } catch (err) {
+      console.error('Erro ao buscar CEP:', err);
+      ultimoCepBuscadoRef.current = '';
+    } finally {
+      setBuscandoCep(false);
     }
+  };
+
+  const handleCepChange = (valor: string) => {
+    const formatted = formatCEP(valor);
+    setFormCep(formatted);
+    const digits = formatted.replace(/\D/g, '');
+    if (digits.length < 8) {
+      ultimoCepBuscadoRef.current = '';
+    } else if (digits.length === 8) {
+      buscarCepViaCep(formatted);
+    }
+  };
+
+  const handleCepBlur = async () => {
+    await buscarCepViaCep(formCep);
   };
 
   const handleOpenAdd = () => {
@@ -2763,6 +2810,108 @@ export default function Entregas() {
     }
   };
 
+  const handleAbrirModalOcorrencia = (entrega: any) => {
+    setOcorrenciaEntrega(entrega);
+    setOcorrenciaMotivo('');
+    setOcorrenciaObs('');
+  };
+
+  const handleConfirmarOcorrencia = async () => {
+    if (!user || !ocorrenciaEntrega || salvandoOcorrencia) return;
+    if (!ocorrenciaMotivo) {
+      alert('Selecione o motivo da não entrega.');
+      return;
+    }
+    if (ocorrenciaMotivo === 'Outro' && !ocorrenciaObs.trim()) {
+      alert('Descreva o motivo na observação.');
+      return;
+    }
+
+    setSalvandoOcorrencia(true);
+    try {
+      if (pausaAtivaRef.current) {
+        encerrarPausaSilenciosa();
+      }
+
+      const res = await registrarOcorrenciaEntrega({
+        IDLote: idLote,
+        NumeroPedido: String(ocorrenciaEntrega.NumeroPedido || '').trim() || undefined,
+        NrNotaFiscal: String(ocorrenciaEntrega.NrNotaFiscal || ocorrenciaEntrega.NRDOCUMENTO || '').trim() || undefined,
+        Motivo: ocorrenciaMotivo,
+        Observacao: ocorrenciaObs.trim() || undefined,
+      });
+
+      const motivoSalvo = res?.observacoes || `${ocorrenciaMotivo}${ocorrenciaObs.trim() ? ` — ${ocorrenciaObs.trim()}` : ''}`;
+      const horaFinalSalva = res?.horaFinalEntrega || '';
+
+      const listaAnterior = entregasRef.current;
+      const idxAtual = listaAnterior.findIndex((e) => isSameEntrega(e, ocorrenciaEntrega));
+      const listaAtualizada = listaAnterior.map((e) =>
+        isSameEntrega(e, ocorrenciaEntrega)
+          ? {
+              ...e,
+              StatusEntrega: 'Não Entregue',
+              SITUACAOENTREGA: 'Não Entregue',
+              Observacoes: motivoSalvo,
+              ...(horaFinalSalva ? { HoraFinalEntrega: horaFinalSalva } : {}),
+            }
+          : e
+      );
+
+      fetchVersionRef.current++;
+      entregasRef.current = listaAtualizada;
+      setEntregas(listaAtualizada);
+
+      if (entregaEmTransporte && isSameEntrega(entregaEmTransporte, ocorrenciaEntrega)) {
+        setEntregaEmTransporte(null);
+      }
+
+      const entregaTratada = ocorrenciaEntrega;
+      setOcorrenciaEntrega(null);
+      setOcorrenciaMotivo('');
+      setOcorrenciaObs('');
+
+      // Oferecer próxima parada pendente ou retorno à base se todas tratadas
+      const sitLote = listaAtualizada[0]?.SituacaoLote || 'Em Aberto';
+      const pendentesNormais = listaAtualizada.filter(
+        (e: any) => !isStatusTratada(e.StatusEntrega || e.SITUACAOENTREGA)
+      );
+      if (pendentesNormais.length === 0) {
+        if (!isLoteConcluido(sitLote)) {
+          setShowCelebration(true);
+        }
+      } else {
+        const isPend = (e: any) => !isStatusTratada(e.StatusEntrega || e.SITUACAOENTREGA);
+        const proxima =
+          (idxAtual >= 0 ? listaAtualizada.slice(idxAtual + 1).find(isPend) : null) ||
+          listaAtualizada.find(isPend) ||
+          null;
+        if (proxima) {
+          if (!isAdm && (estadoExpediente.codigo === 'POS_EXPEDIENTE' || estadoExpediente.codigo === 'DIA_SEM_EXPEDIENTE')) {
+            setDescansoNavDestino(null);
+            setShowDescansoModal(true);
+          } else {
+            const qtdNaoEnt = listaAtualizada.filter((e: any) => isStatusNaoEntregue(e.StatusEntrega || e.SITUACAOENTREGA)).length;
+            setProximaEntregaModal({
+              concluida: entregaTratada,
+              proxima,
+              restantes: pendentesNormais.length,
+              somenteNaoEntregues: false,
+              qtdNaoEntregues: qtdNaoEnt,
+            });
+          }
+        }
+      }
+
+      await fetchEntregas(true);
+      fetchLoteLogs(true);
+    } catch (err: any) {
+      alert(err?.data?.mensagem || err?.message || 'Não foi possível registrar a ocorrência. Tente novamente.');
+    } finally {
+      setSalvandoOcorrencia(false);
+    }
+  };
+
   const handleReabrirEntrega = async (entrega: any) => {
     if (!user) return;
     const chave = buildEntregaChave(entrega);
@@ -3202,11 +3351,16 @@ export default function Entregas() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', boxSizing: 'border-box' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 2fr 0.8fr', gap: '12px', width: '100%', boxSizing: 'border-box' }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', boxSizing: 'border-box' }}>
-                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: '#495057' }}>CEP (Auto-preenche ao sair)</label>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: '#495057', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <span>CEP</span>
+                    {buscandoCep && (
+                      <span style={{ fontSize: '0.68rem', color: '#8c2cf5', fontWeight: 600 }}>Buscando...</span>
+                    )}
+                  </label>
                   <input 
                     type="text" 
                     value={formCep} 
-                    onChange={(e) => setFormCep(formatCEP(e.target.value))}
+                    onChange={(e) => handleCepChange(e.target.value)}
                     onBlur={handleCepBlur}
                     placeholder="Ex: 13400-000"
                     style={{ width: '100%', boxSizing: 'border-box', padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #ced4da', outline: 'none', background: '#ffffff', fontSize: '0.85rem' }}
@@ -3837,7 +3991,7 @@ export default function Entregas() {
                   {pausaAtiva.NomeMotorista ? ` (${pausaAtiva.NomeMotorista})` : ''}
                 </div>
                 <div style={{ fontSize: '0.8rem', opacity: 0.9, marginTop: '2px' }}>
-                  Iniciada às {formatarHoraISO(pausaAtiva.DataHoraInicioISO, pausaAtiva.DataHoraInicio)}
+                  Iniciada às {pausaAtiva.HoraInicioFuso || formatarHoraISO(pausaAtiva.DataInicioFusoISO || pausaAtiva.DataHoraInicioISO, pausaAtiva.DataHoraInicio)}
                   {pausaAtiva.Descricao ? ` • ${pausaAtiva.Descricao}` : ''}
                 </div>
               </div>
@@ -4203,9 +4357,31 @@ export default function Entregas() {
                               )}
                             </td>
                             <td style={{ padding: '14px 8px' }}>
-                              <span style={{ background: badgeBg, color: badgeColor, fontSize: '0.75rem', fontWeight: 600, padding: '4px 10px', borderRadius: '20px' }}>
-                                {statusText}
-                              </span>
+                              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '3px' }}>
+                                <span style={{ background: badgeBg, color: badgeColor, fontSize: '0.75rem', fontWeight: 600, padding: '4px 10px', borderRadius: '20px', whiteSpace: 'nowrap' }}>
+                                  {statusText}
+                                </span>
+                                {(ent.HoraInicioEntrega || ent.HoraFinalEntrega) && (
+                                  <span style={{ fontSize: '0.71rem', color: '#64748b', fontWeight: 500, whiteSpace: 'nowrap' }}>
+                                    {ent.HoraInicioEntrega && ent.HoraFinalEntrega
+                                      ? `${ent.HoraInicioEntrega} → ${ent.HoraFinalEntrega}`
+                                      : (ent.HoraFinalEntrega || ent.HoraInicioEntrega)}
+                                  </span>
+                                )}
+                                {statusText === 'Não Entregue' && ent.Observacoes && (
+                                  <span
+                                    title={ent.Observacoes}
+                                    style={{
+                                      fontSize: '0.71rem',
+                                      color: '#991b1b',
+                                      maxWidth: '190px',
+                                      lineHeight: 1.3,
+                                    }}
+                                  >
+                                    {ent.Observacoes}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td style={{ padding: '14px 8px', textAlign: 'center' }}>
                               <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
@@ -4471,8 +4647,8 @@ export default function Entregas() {
                     })()}
                     {pausas.map((p: any) => {
                       const emAndamento = !p.DataHoraFim;
-                      const horaIni = formatarHoraISO(p.DataHoraInicioISO, p.DataHoraInicio);
-                      const horaFim = emAndamento ? 'Em andamento' : formatarHoraISO(p.DataHoraFimISO, p.DataHoraFim);
+                      const horaIni = p.HoraInicioFuso || formatarHoraISO(p.DataInicioFusoISO || p.DataHoraInicioISO, p.DataHoraInicio);
+                      const horaFim = emAndamento ? 'Em andamento' : (p.HoraFimFuso || formatarHoraISO(p.DataFimFusoISO || p.DataHoraFimISO, p.DataHoraFim));
                       const durTexto = emAndamento
                         ? formatarCronometro(pausaElapsedSec)
                         : formatarDuracaoMin(p.DuracaoMinutos);
@@ -5151,9 +5327,9 @@ export default function Entregas() {
                       transition: 'all 0.2s ease',
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                       {/* Detalhes da Entrega */}
-                      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
                         {/* Linha 1: Pedido, NF e Badge de Sequência */}
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
                           <h3 style={{ fontSize: '0.92rem', fontWeight: 700, color: '#1e293b', margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
@@ -5177,12 +5353,22 @@ export default function Entregas() {
                         </div>
 
                         {/* Linha 2: Cliente */}
-                        <p style={{ fontSize: '0.85rem', color: '#8c2cf5', fontWeight: 800, margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+                        <p style={{ fontSize: '0.86rem', color: '#8c2cf5', fontWeight: 800, margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
                           {entrega.NomeCliente || entrega.NOMECLIENTE || 'Cliente'}
                         </p>
 
-                        {/* Linha 3: Endereço completo */}
-                        <p style={{ fontSize: '0.8rem', color: '#334155', fontWeight: 600, margin: 0, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+                        {/* Linha 3: Endereço completo (até 2 linhas) */}
+                        <p style={{
+                          fontSize: '0.8rem',
+                          color: '#334155',
+                          fontWeight: 600,
+                          margin: 0,
+                          lineHeight: 1.35,
+                          display: '-webkit-box',
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: 'vertical',
+                          overflow: 'hidden',
+                        }}>
                           {entrega.EnderecoEntrega || entrega.ENDERECO || 'Não informado'}, {entrega.Bairro || entrega.BAIRRO || ''} - {entrega.Cidade || entrega.CIDADE || ''}/{entrega.UFEntrega || entrega.UF || ''}
                         </p>
 
@@ -5206,151 +5392,257 @@ export default function Entregas() {
                           })() : ''}
                         </p>
 
-                        {isEntregue && (
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '8px', borderTop: '1px dashed #eaeaea', paddingTop: '6px' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#2a9d8f', fontWeight: 600, fontSize: '0.85rem' }}>
-                              <CheckCircle2 size={16} /> Entrega Realizada
-                            </div>
-                            {!loteConcluido && (
-                              <button
-                                onClick={() => handleReabrirEntrega(entrega)}
-                                style={{
-                                  background: 'none',
-                                  border: 'none',
-                                  color: '#e63946',
-                                  fontSize: '0.8rem',
-                                  fontWeight: 700,
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  cursor: 'pointer',
-                                  padding: '4px 8px',
-                                  borderRadius: '6px',
-                                  transition: 'all 0.15s ease',
-                                }}
-                                title="Reabrir Entrega"
-                              >
-                                <RotateCcw size={12} />
-                                Reabrir
-                              </button>
-                            )}
-                          </div>
+                        {/* Motivo discreto quando Não Entregue */}
+                        {isNaoEntregue && entrega.Observacoes && (
+                          <p style={{ fontSize: '0.76rem', color: '#991b1b', margin: '2px 0 0 0', lineHeight: 1.35 }}>
+                            Motivo: {entrega.Observacoes}
+                          </p>
                         )}
                       </div>
 
-                      {/* 3 Botões Empilhados à Direita */}
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '12px' }}>
-                        {!isEntregue ? (
-                          <>
-                            {isEmTransporte ? (
-                              <button
-                                onClick={() => handleCancelarInicio(entrega)}
-                                disabled={isFinalizandoEste}
-                                style={{
-                                  background: '#e63946',
-                                  color: 'white',
-                                  border: 'none',
-                                  width: '36px',
-                                  height: '36px',
-                                  borderRadius: '8px',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  cursor: isFinalizandoEste ? 'not-allowed' : 'pointer',
-                                  opacity: isFinalizandoEste ? 0.6 : 1,
-                                  boxShadow: '0 2px 5px rgba(230, 57, 70, 0.2)',
-                                }}
-                                title="Cancelar início de entrega"
-                              >
-                                <XCircle size={16} />
-                              </button>
-                            ) : (
-                              <button
-                                onClick={() => handleIniciarEntrega(entrega)}
-                                disabled={isFinalizandoEste || iniciandoKey === cardKey || bloqueadoIniciarEste}
-                                style={{
-                                  background: bloqueadoIniciarEste
-                                    ? '#cbd5e1'
-                                    : 'linear-gradient(135deg, #8c2cf5 0%, #6e1ac9 100%)',
-                                  color: bloqueadoIniciarEste ? '#475569' : 'white',
-                                  border: 'none',
-                                  width: '36px',
-                                  height: '36px',
-                                  borderRadius: '8px',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  cursor: (isFinalizandoEste || iniciandoKey === cardKey || bloqueadoIniciarEste) ? 'not-allowed' : 'pointer',
-                                  opacity: isFinalizandoEste ? 0.6 : 1,
-                                  boxShadow: bloqueadoIniciarEste ? 'none' : '0 2px 5px rgba(140, 44, 245, 0.25)',
-                                }}
-                                title={
-                                  bloqueadoIniciarEste
-                                    ? (estadoExpediente.codigo === 'ANTES_DO_EXPEDIENTE'
-                                        ? `Expediente inicia às ${estadoExpediente.inicioHora}`
-                                        : estadoExpediente.codigo === 'POS_EXPEDIENTE'
-                                          ? 'Fim de expediente atingido'
-                                          : 'Aguarde liberação da jornada')
-                                    : 'Iniciar transporte para esta entrega'
-                                }
-                              >
-                                {iniciandoKey === cardKey ? (
-                                  <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
-                                ) : bloqueadoIniciarEste ? (
-                                  <Lock size={16} />
-                                ) : (
-                                  <Navigation size={18} />
-                                )}
-                              </button>
-                            )}
-
-                            {/* Botão Verde Finalizar (SEMPRE liberado quando Em Transporte; bloqueado se Pendente fora de expediente/almoço) */}
+                      {/* Barra Inferior Clean de Ações (minHeight 44px com rótulos claros) */}
+                      {!isEntregue && !isNaoEntregue ? (
+                        <div style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                          gap: '6px',
+                          paddingTop: '8px',
+                          borderTop: '1px solid #f1f3f5',
+                        }}>
+                          {isEmTransporte ? (
                             <button
-                              onClick={() => handleFinalizarEntrega(entrega)}
-                              disabled={isFinalizandoEste || bloqueadoFinalizarEste}
+                              onClick={() => handleCancelarInicio(entrega)}
+                              disabled={isFinalizandoEste}
                               style={{
-                                background: (isFinalizandoEste || bloqueadoFinalizarEste) ? '#cbd5e1' : '#2a9d8f',
-                                color: bloqueadoFinalizarEste ? '#475569' : 'white',
-                                border: 'none',
-                                width: '36px',
-                                height: '36px',
-                                borderRadius: '8px',
+                                minHeight: '44px',
+                                background: '#fee2e2',
+                                color: '#b91c1c',
+                                border: '1px solid #fecaca',
+                                borderRadius: '10px',
                                 display: 'flex',
                                 alignItems: 'center',
                                 justifyContent: 'center',
-                                cursor: isFinalizandoEste ? 'wait' : bloqueadoFinalizarEste ? 'not-allowed' : 'pointer',
-                                boxShadow: bloqueadoFinalizarEste ? 'none' : '0 2px 5px rgba(42, 157, 143, 0.2)',
+                                gap: '4px',
+                                fontSize: '0.74rem',
+                                fontWeight: 700,
+                                cursor: isFinalizandoEste ? 'not-allowed' : 'pointer',
+                                opacity: isFinalizandoEste ? 0.6 : 1,
+                                padding: '0 6px',
                               }}
-                              title={bloqueadoFinalizarEste ? 'Aguarde liberação da jornada para realizar esta entrega' : 'Entrega Realizada'}
+                              title="Cancelar início de entrega"
                             >
-                              {isFinalizandoEste ? (
-                                <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
-                              ) : (
-                                <Check size={18} />
-                              )}
+                              <XCircle size={15} />
+                              <span>Cancelar</span>
                             </button>
-                          </>
-                        ) : null}
+                          ) : (
+                            <button
+                              onClick={() => handleIniciarEntrega(entrega)}
+                              disabled={isFinalizandoEste || iniciandoKey === cardKey || bloqueadoIniciarEste}
+                              style={{
+                                minHeight: '44px',
+                                background: bloqueadoIniciarEste ? '#e2e8f0' : '#8c2cf5',
+                                color: bloqueadoIniciarEste ? '#475569' : '#ffffff',
+                                border: 'none',
+                                borderRadius: '10px',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                gap: '4px',
+                                fontSize: '0.74rem',
+                                fontWeight: 700,
+                                cursor: (isFinalizandoEste || iniciandoKey === cardKey || bloqueadoIniciarEste) ? 'not-allowed' : 'pointer',
+                                opacity: isFinalizandoEste ? 0.6 : 1,
+                                padding: '0 6px',
+                              }}
+                              title={
+                                bloqueadoIniciarEste
+                                  ? (estadoExpediente.codigo === 'ANTES_DO_EXPEDIENTE'
+                                      ? `Expediente inicia às ${estadoExpediente.inicioHora}`
+                                      : estadoExpediente.codigo === 'POS_EXPEDIENTE'
+                                        ? 'Fim de expediente atingido'
+                                        : 'Aguarde liberação da jornada')
+                                  : 'Iniciar transporte para esta entrega'
+                              }
+                            >
+                              {iniciandoKey === cardKey ? (
+                                <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+                              ) : bloqueadoIniciarEste ? (
+                                <Lock size={15} />
+                              ) : (
+                                <Navigation size={15} />
+                              )}
+                              <span>Iniciar</span>
+                            </button>
+                          )}
 
-                        <button
-                          onClick={() => handleAbrirMapa(entrega)}
-                          style={{
-                            background: '#f1f3f5',
-                            color: '#495057',
-                            border: '1.5px solid #ced4da',
-                            width: '36px',
-                            height: '36px',
-                            borderRadius: '8px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            cursor: 'pointer',
-                          }}
-                          title="Visualizar Mapa"
-                        >
-                          <List size={16} />
-                        </button>
-                      </div>
+                          <button
+                            onClick={() => handleFinalizarEntrega(entrega)}
+                            disabled={isFinalizandoEste || bloqueadoFinalizarEste}
+                            style={{
+                              minHeight: '44px',
+                              background: (isFinalizandoEste || bloqueadoFinalizarEste) ? '#e2e8f0' : '#16a34a',
+                              color: bloqueadoFinalizarEste ? '#475569' : '#ffffff',
+                              border: 'none',
+                              borderRadius: '10px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: '4px',
+                              fontSize: '0.74rem',
+                              fontWeight: 700,
+                              cursor: isFinalizandoEste ? 'wait' : bloqueadoFinalizarEste ? 'not-allowed' : 'pointer',
+                              padding: '0 6px',
+                            }}
+                            title={bloqueadoFinalizarEste ? 'Aguarde liberação da jornada para realizar esta entrega' : 'Entrega Realizada'}
+                          >
+                            {isFinalizandoEste ? (
+                              <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+                            ) : (
+                              <Check size={15} />
+                            )}
+                            <span>Entreguei</span>
+                          </button>
+
+                          <button
+                            onClick={() => handleAbrirModalOcorrencia(entrega)}
+                            disabled={isFinalizandoEste}
+                            style={{
+                              minHeight: '44px',
+                              background: '#fff5f5',
+                              color: '#b91c1c',
+                              border: '1px solid #fecaca',
+                              borderRadius: '10px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: '3px',
+                              fontSize: '0.7rem',
+                              fontWeight: 700,
+                              cursor: isFinalizandoEste ? 'not-allowed' : 'pointer',
+                              padding: '0 4px',
+                              lineHeight: 1.15,
+                              textAlign: 'center',
+                            }}
+                            title="Registrar ocorrência / Não entregue"
+                          >
+                            <span>Não entr.</span>
+                          </button>
+
+                          <button
+                            onClick={() => handleAbrirMapa(entrega)}
+                            style={{
+                              minHeight: '44px',
+                              background: '#f8fafc',
+                              color: '#334155',
+                              border: '1px solid #cbd5e1',
+                              borderRadius: '10px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: '4px',
+                              fontSize: '0.74rem',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              padding: '0 6px',
+                            }}
+                            title="Visualizar no Mapa"
+                          >
+                            <MapPin size={15} />
+                            <span>Mapa</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                          paddingTop: '8px',
+                          borderTop: '1px dashed #e2e8f0',
+                        }}>
+                          {isEntregue ? (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#15803d', fontWeight: 700, fontSize: '0.82rem' }}>
+                              <CheckCircle2 size={16} /> Entrega Realizada
+                            </div>
+                          ) : (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#b91c1c', fontWeight: 700, fontSize: '0.82rem' }}>
+                              <XCircle size={16} /> Não Entregue
+                            </div>
+                          )}
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            {isEntregue && !loteConcluido && (
+                              <button
+                                onClick={() => handleReabrirEntrega(entrega)}
+                                style={{
+                                  minHeight: '38px',
+                                  background: 'none',
+                                  border: '1px solid #fecaca',
+                                  color: '#dc2626',
+                                  fontSize: '0.76rem',
+                                  fontWeight: 700,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  cursor: 'pointer',
+                                  padding: '0 10px',
+                                  borderRadius: '8px',
+                                }}
+                                title="Reabrir Entrega"
+                              >
+                                <RotateCcw size={13} />
+                                Reabrir
+                              </button>
+                            )}
+                            {isNaoEntregue && !loteConcluido && (
+                              <button
+                                onClick={() => handleIniciarEntrega(entrega)}
+                                disabled={bloqueadoIniciarEste}
+                                style={{
+                                  minHeight: '38px',
+                                  background: bloqueadoIniciarEste ? '#e2e8f0' : '#f3e8ff',
+                                  border: '1px solid #d8b4fe',
+                                  color: bloqueadoIniciarEste ? '#64748b' : '#7e22ce',
+                                  fontSize: '0.76rem',
+                                  fontWeight: 700,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  cursor: bloqueadoIniciarEste ? 'not-allowed' : 'pointer',
+                                  padding: '0 10px',
+                                  borderRadius: '8px',
+                                }}
+                                title="Retentar entrega"
+                              >
+                                <Navigation size={13} />
+                                Retentar
+                              </button>
+                            )}
+                            <button
+                              onClick={() => handleAbrirMapa(entrega)}
+                              style={{
+                                minHeight: '38px',
+                                background: '#f8fafc',
+                                color: '#334155',
+                                border: '1px solid #cbd5e1',
+                                borderRadius: '8px',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                gap: '4px',
+                                fontSize: '0.76rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                padding: '0 10px',
+                              }}
+                              title="Visualizar no Mapa"
+                            >
+                              <MapPin size={15} />
+                              Mapa
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* Sub-card amarelo embutido dentro do card da entrega N ({N}.1 Pausa Almoço) */}
@@ -5454,8 +5746,8 @@ export default function Entregas() {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' }}>
                 {pausas.map((p: any) => {
                   const emAndamento = !p.DataHoraFim;
-                  const horaIni = formatarHoraISO(p.DataHoraInicioISO, p.DataHoraInicio);
-                  const horaFim = formatarHoraISO(p.DataHoraFimISO, p.DataHoraFim);
+                  const horaIni = p.HoraInicioFuso || formatarHoraISO(p.DataInicioFusoISO || p.DataHoraInicioISO, p.DataHoraInicio);
+                  const horaFim = p.HoraFimFuso || formatarHoraISO(p.DataFimFusoISO || p.DataHoraFimISO, p.DataHoraFim);
                   const minAtivo = Math.max(0, Math.floor(pausaElapsedSec / 60));
 
                   return (
@@ -6881,20 +7173,145 @@ export default function Entregas() {
         );
       })()}
       
-      {/* Indicador de versão imperceptível no rodapé para controle do cache PWA */}
-      <div style={{
-        textAlign: 'center',
-        fontSize: '0.62rem',
-        color: '#94a3b8',
-        padding: '12px 0 20px 0',
-        opacity: 0.35,
-        fontFamily: 'monospace',
-        pointerEvents: 'none',
-        userSelect: 'none',
-        width: '100%'
-      }}>
-        Versão: 1.0.9 - Atualização Instantânea
-      </div>
+      {/* Modal Simples de Ocorrência ("Não entreguei") */}
+      {ocorrenciaEntrega && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+            zIndex: 9999,
+          }}
+          onClick={() => !salvandoOcorrencia && setOcorrenciaEntrega(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '420px',
+              background: '#ffffff',
+              borderRadius: '18px',
+              padding: '20px',
+              boxShadow: '0 20px 45px rgba(15, 23, 42, 0.2)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+            }}
+          >
+            <div>
+              <h3 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 700, color: '#1e293b' }}>
+                Registrar Não Entrega
+              </h3>
+              <p style={{ margin: '4px 0 0 0', fontSize: '0.82rem', color: '#64748b' }}>
+                Pedido {ocorrenciaEntrega.NumeroPedido || 'N/A'} — {ocorrenciaEntrega.NomeCliente || 'Cliente'}
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+              {[
+                'Cliente ausente',
+                'Estabelecimento fechado',
+                'Endereço não encontrado',
+                'Recusado pelo cliente',
+                'Avaria / Falta de mercadoria',
+                'Outro',
+              ].map((motivoOpt) => {
+                const selected = ocorrenciaMotivo === motivoOpt;
+                return (
+                  <button
+                    key={motivoOpt}
+                    type="button"
+                    onClick={() => setOcorrenciaMotivo(motivoOpt)}
+                    style={{
+                      padding: '8px 12px',
+                      borderRadius: '10px',
+                      border: selected ? '1.5px solid #dc2626' : '1px solid #cbd5e1',
+                      background: selected ? '#fef2f2' : '#f8fafc',
+                      color: selected ? '#b91c1c' : '#334155',
+                      fontSize: '0.8rem',
+                      fontWeight: selected ? 700 : 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {motivoOpt}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <label style={{ fontSize: '0.78rem', fontWeight: 600, color: '#475569' }}>
+                Observação {ocorrenciaMotivo === 'Outro' ? '(obrigatória)' : '(opcional)'}
+              </label>
+              <textarea
+                rows={2}
+                value={ocorrenciaObs}
+                onChange={(e) => setOcorrenciaObs(e.target.value)}
+                maxLength={200}
+                placeholder="Detalhes adicionais sobre a ocorrência..."
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: '1.5px solid #cbd5e1',
+                  fontSize: '0.86rem',
+                  fontFamily: 'inherit',
+                  outline: 'none',
+                  resize: 'vertical',
+                }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '4px' }}>
+              <button
+                type="button"
+                disabled={salvandoOcorrencia}
+                onClick={() => setOcorrenciaEntrega(null)}
+                style={{
+                  minHeight: '42px',
+                  padding: '0 16px',
+                  borderRadius: '10px',
+                  border: '1px solid #cbd5e1',
+                  background: '#ffffff',
+                  color: '#475569',
+                  fontWeight: 600,
+                  fontSize: '0.86rem',
+                  cursor: salvandoOcorrencia ? 'not-allowed' : 'pointer',
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={salvandoOcorrencia || !ocorrenciaMotivo}
+                onClick={handleConfirmarOcorrencia}
+                style={{
+                  minHeight: '42px',
+                  padding: '0 18px',
+                  borderRadius: '10px',
+                  border: 'none',
+                  background: !ocorrenciaMotivo ? '#cbd5e1' : '#dc2626',
+                  color: '#ffffff',
+                  fontWeight: 700,
+                  fontSize: '0.86rem',
+                  cursor: salvandoOcorrencia || !ocorrenciaMotivo ? 'not-allowed' : 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                }}
+              >
+                {salvandoOcorrencia && <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />}
+                Confirmar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── Modal de Seleção de Navegador (Popup Discreto Fundo Branco) ─────── */}
       {showNavModal && navModalEntrega && (() => {

@@ -1,4 +1,5 @@
 import type { ResultadoCronogramaJornada } from './jornada';
+import { isStatusEntregue, isStatusNaoEntregue } from './statusEntrega';
 
 export interface DadosRomaneioImpressao {
   idLote: string;
@@ -75,6 +76,13 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
   const situacao = dados.situacaoLote || primeira.SituacaoLote || 'Em Aberto';
 
   const valorTotal = entregas.reduce((acc, e) => acc + Number(e.ValorRecebido || 0), 0);
+  const valorEntregue = entregas
+    .filter((e) => isStatusEntregue(e.StatusEntrega))
+    .reduce((acc, e) => acc + Number(e.ValorRecebido || 0), 0);
+  const valorNaoEntregue = entregas
+    .filter((e) => isStatusNaoEntregue(e.StatusEntrega))
+    .reduce((acc, e) => acc + Number(e.ValorRecebido || 0), 0);
+
   const cronograma = dados.cronogramaJornada || null;
   const usarTimeline = Boolean(
     cronograma &&
@@ -87,8 +95,9 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
   const kmTotal = usarTimeline && cronograma && cronograma.distanciaTotalKm > 0
     ? cronograma.distanciaTotalKm
     : entregas.reduce((acc, e) => acc + Number(e.DistanciaPrevista || 0), 0);
-  const qtdEntregues = entregas.filter((e) => String(e.StatusEntrega || '').toLowerCase() === 'entregue').length;
-  const qtdPendentes = entregas.length - qtdEntregues;
+  const qtdEntregues = entregas.filter((e) => isStatusEntregue(e.StatusEntrega)).length;
+  const qtdNaoEntregues = entregas.filter((e) => isStatusNaoEntregue(e.StatusEntrega)).length;
+  const qtdPendentes = Math.max(0, entregas.length - qtdEntregues - qtdNaoEntregues);
 
   // Agrupamento financeiro por Forma de Pagamento
   const resumoPagtoMap = new Map<string, { qtd: number; valor: number }>();
@@ -140,13 +149,14 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
     const pagto = String(ent.TipoPagamento || 'A Faturar').trim();
     const valor = Number(ent.ValorRecebido || 0);
     const status = String(ent.StatusEntrega || 'Pendente').trim();
-    const isEntregue = status.toLowerCase() === 'entregue';
+    const isEntregue = isStatusEntregue(status);
+    const isNaoEntregue = isStatusNaoEntregue(status);
     const docRec = String(ent.DocumentoRecebedor || '').trim();
     const horaFim = String(ent.HoraFinalEntrega || '').trim();
     const almocoEmbutido = cronItem?.pausaAlmocoEmbutida || null;
 
     let html = `
-      <tr class="${isEntregue ? 'row-entregue' : ''}">
+      <tr class="${isEntregue ? 'row-entregue' : isNaoEntregue ? 'row-nao-entregue' : ''}">
         <td class="col-seq">
           <div class="seq-badge">${seqRot}</div>
           ${seqDiff ? `<div class="seq-orig">orig. ${seqOrig}</div>` : ''}
@@ -180,6 +190,9 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
             isEntregue
               ? `<div class="status-ok">ENTREGUE${horaFim ? ` (${esc(horaFim)})` : ''}</div>
                  ${docRec ? `<div class="sub-line">Doc: ${esc(docRec)}</div>` : ''}`
+              : isNaoEntregue
+              ? `<div class="status-fail">NÃO ENTREGUE${horaFim ? ` (${esc(horaFim)})` : ''}</div>
+                 ${obs ? `<div class="sub-line">${esc(obs)}</div>` : ''}`
               : `<div class="checks-row">
                    <span>&#9744; Din</span>
                    <span>&#9744; PIX</span>
@@ -783,6 +796,16 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
       border-bottom: none;
     }
 
+    tr.row-nao-entregue td {
+      background: #fef2f2;
+    }
+
+    .status-fail {
+      color: #b91c1c;
+      font-weight: 800;
+      font-size: 7.6pt;
+    }
+
     .obs-box {
       border: 1px solid #cbd5e1;
       border-radius: 6px;
@@ -852,7 +875,7 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
     <div class="header-right">
       <div class="meta-right">
         <div><strong>Data da Rota:</strong> ${esc(dataLoteBR)}</div>
-        <div><strong>Situação:</strong> ${esc(situacao)} (${qtdEntregues}/${entregas.length} concl.)</div>
+        <div><strong>Situação:</strong> ${esc(situacao)} (${qtdEntregues} entr.${qtdNaoEntregues > 0 ? ` • ${qtdNaoEntregues} não entr.` : ''}${qtdPendentes > 0 ? ` • ${qtdPendentes} pend.` : ''})</div>
         <div><strong>Emissão:</strong> ${esc(emissaoStr)}</div>
       </div>
       <div class="lote-box">
@@ -870,7 +893,10 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
     </div>
     <div class="info-card">
       <div class="info-card-title">Totais da Carga</div>
-      <div class="info-line"><strong>Entregas:</strong> ${entregas.length} (${qtdPendentes} pend.) • <strong>Valor:</strong> ${esc(fmtMoeda(valorTotal))}</div>
+      <div class="info-line"><strong>Entregas:</strong> ${entregas.length} (${qtdEntregues} entr. • ${qtdNaoEntregues} não entr. • ${qtdPendentes} pend.)</div>
+      <div class="info-line">
+        <strong>Previsto:</strong> ${esc(fmtMoeda(valorTotal))} • <strong>Entregue:</strong> ${esc(fmtMoeda(valorEntregue))}${valorNaoEntregue > 0 ? ` • <strong>Não Entr.:</strong> ${esc(fmtMoeda(valorNaoEntregue))}` : ''}
+      </div>
       <div class="info-line">
         <strong>Previsão:</strong> ${horaSaida ? esc(horaSaida) : '—'}${horaRetorno ? ` → ${esc(horaRetorno)}` : ''}
         ${kmTotal > 0 ? ` • <strong>Dist.:</strong> ${kmTotal.toFixed(1).replace('.', ',')} km` : ''}
@@ -920,9 +946,19 @@ export function gerarHtmlRomaneio(dados: DadosRomaneioImpressao): string {
           <tbody>
             ${linhasResumoPagto}
             <tr class="total-row">
-              <td>TOTAL GERAL DA CARGA</td>
+              <td>PREVISTO TOTAL DA CARGA</td>
               <td class="num">${entregas.length}</td>
               <td class="num-right">${esc(fmtMoeda(valorTotal))}</td>
+            </tr>
+            <tr>
+              <td>Entregue</td>
+              <td class="num">${qtdEntregues}</td>
+              <td class="num-right" style="color:#15803d;">${esc(fmtMoeda(valorEntregue))}</td>
+            </tr>
+            <tr>
+              <td>Não Entregue</td>
+              <td class="num">${qtdNaoEntregues}</td>
+              <td class="num-right" style="color:${qtdNaoEntregues > 0 ? '#b91c1c' : '#475569'};">${esc(fmtMoeda(valorNaoEntregue))}</td>
             </tr>
           </tbody>
         </table>

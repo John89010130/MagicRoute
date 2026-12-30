@@ -33,6 +33,40 @@ import {
 const router = Router();
 const DB_NAME_REGEX = /^[a-zA-Z0-9_]+$/;
 
+function formatarDataHoraSP(
+  date: Date = new Date(),
+  timeZone: string = DEFAULT_FUSO_HORARIO
+): { dataSP: string; horaSP: string } {
+  const tz = sanitizarFusoHorario(timeZone || DEFAULT_FUSO_HORARIO);
+  const parts = new Intl.DateTimeFormat('pt-BR', {
+    timeZone: tz,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+
+  const day = parts.find((p) => p.type === 'day')?.value || '01';
+  const month = parts.find((p) => p.type === 'month')?.value || '01';
+  const year = parts.find((p) => p.type === 'year')?.value || String(date.getFullYear());
+  const rawHour = parts.find((p) => p.type === 'hour')?.value || '00';
+  const hour = rawHour === '24' ? '00' : rawHour;
+  const minute = parts.find((p) => p.type === 'minute')?.value || '00';
+
+  return {
+    dataSP: `${day}/${month}/${year}`,
+    horaSP: `${hour}:${minute}`,
+  };
+}
+
+function extrairHoraHHmmDeFusoISO(fusoIso: string | null | undefined): string | null {
+  if (!fusoIso) return null;
+  const m = String(fusoIso).match(/T(\d{2}:\d{2})/);
+  return m ? m[1] : null;
+}
+
 // ==========================================
 // ENTREGAS - MagicRoute (startapp_magicroute)
 // ==========================================
@@ -104,8 +138,9 @@ router.get('/por-data', async (req: Request, res: Response) => {
         lot.HoraSaidaPrevista,
         lot.HoraRetornoPrevista,
         MAX(lot.Observacoes) AS Observacoes,
-        COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) = 'PENDENTE' THEN ent.NumeroPedido END) AS Pendente,
+        COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('PENDENTE', '') THEN ent.NumeroPedido END) AS Pendente,
         COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('ENTREGUE', 'CONCLUIDO', 'CONCLUÍDO', 'FINALIZADA', 'ENTREGA REALIZADA') THEN ent.NumeroPedido END) AS Entregue,
+        COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('NAO ENTREGUE', 'NÃO ENTREGUE', 'NAO REALIZADA', 'NÃO REALIZADA', 'INSUCESSO', 'DEVOLVIDA', 'RECUSADA') THEN ent.NumeroPedido END) AS NaoEntregue,
         COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('EM TRANSPORTE', 'EM_ROTA', 'EM ROTA', 'EM PROGRESSO', 'EM ANDAMENTO') THEN ent.NumeroPedido END) AS EmTransporte,
         COUNT(DISTINCT ent.NumeroPedido) AS Total,
         ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
@@ -959,6 +994,7 @@ router.post('/gravar-evento', async (req: Request, res: Response) => {
       .query(`
         SELECT TOP 1
           le.IDEmpresa, le.IDLote, le.NumeroPedido, le.NrNotaFiscal, le.NomeCliente, le.StatusEntrega,
+          le.DataInicioEntrega, le.HoraInicioEntrega,
           l.CodigoMotorista
         FROM startapp_magicroute..LotesEntregas le
         INNER JOIN startapp_magicroute..Lotes l ON l.IDEmpresa = le.IDEmpresa AND l.IDLote = le.IDLote
@@ -971,6 +1007,9 @@ router.post('/gravar-evento', async (req: Request, res: Response) => {
     }
 
     const del = deliveryRes.recordset[0];
+    const tinhaDataInicioAntes = Boolean(String(del.DataInicioEntrega ?? '').trim());
+    const tinhaHoraInicioAntes = Boolean(String(del.HoraInicioEntrega ?? '').trim());
+    const { dataSP, horaSP } = formatarDataHoraSP();
 
     if (isMotoristaSessao && Number(del.CodigoMotorista) !== Number(req.auth?.codigo)) {
       return res.status(403).json({ sucesso: false, mensagem: 'Você não tem permissão para alterar entregas deste lote.' });
@@ -1061,12 +1100,18 @@ router.post('/gravar-evento', async (req: Request, res: Response) => {
         }
         try {
           const { r: rDt } = buildMatchedReq();
-          await rDt.query(`
-            UPDATE startapp_magicroute..LotesEntregas
-            SET DataInicioEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(DataInicioEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(10), GETDATE(), 103) ELSE DataInicioEntrega END,
-                HoraInicioEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(HoraInicioEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(5), GETDATE(), 108) ELSE HoraInicioEntrega END
-            WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
-          `);
+          rDt.input('dataSP', sql.VarChar(20), dataSP);
+          rDt.input('horaSP', sql.VarChar(10), horaSP);
+          const setsDt: string[] = [];
+          if (!tinhaDataInicioAntes) setsDt.push('DataInicioEntrega = @dataSP');
+          if (!tinhaHoraInicioAntes) setsDt.push('HoraInicioEntrega = @horaSP');
+          if (setsDt.length > 0) {
+            await rDt.query(`
+              UPDATE startapp_magicroute..LotesEntregas
+              SET ${setsDt.join(', ')}
+              WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
+            `);
+          }
         } catch (dtErr: any) {
           console.warn('[gravar-evento] Aviso ao preencher Data/HoraInicioEntrega:', dtErr?.message);
         }
@@ -1080,10 +1125,17 @@ router.post('/gravar-evento', async (req: Request, res: Response) => {
         statusEntrega = 'Entregue';
         try {
           const { r: rDt } = buildMatchedReq();
+          rDt.input('dataSP', sql.VarChar(20), dataSP);
+          rDt.input('horaSP', sql.VarChar(10), horaSP);
+          const setsDt: string[] = [
+            'DataFinalEntrega = @dataSP',
+            'HoraFinalEntrega = @horaSP',
+          ];
+          if (!tinhaDataInicioAntes) setsDt.push('DataInicioEntrega = @dataSP');
+          if (!tinhaHoraInicioAntes) setsDt.push('HoraInicioEntrega = @horaSP');
           await rDt.query(`
             UPDATE startapp_magicroute..LotesEntregas
-            SET DataFinalEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(DataFinalEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(10), GETDATE(), 103) ELSE DataFinalEntrega END,
-                HoraFinalEntrega = CASE WHEN NULLIF(LTRIM(RTRIM(CAST(HoraFinalEntrega AS VARCHAR(50)))), '') IS NULL THEN CONVERT(VARCHAR(5), GETDATE(), 108) ELSE HoraFinalEntrega END
+            SET ${setsDt.join(', ')}
             WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereMatch}
           `);
         } catch (dtErr: any) {
@@ -1159,10 +1211,170 @@ router.post('/gravar-evento', async (req: Request, res: Response) => {
       numeroPedido: del.NumeroPedido,
       nrNotaFiscal: del.NrNotaFiscal,
       idLote: Number(del.IDLote),
+      ...(tipoEvento === 'InicioEntrega' ? { dataInicioEntrega: tinhaDataInicioAntes ? del.DataInicioEntrega : dataSP, horaInicioEntrega: tinhaHoraInicioAntes ? del.HoraInicioEntrega : horaSP } : {}),
+      ...(tipoEvento === 'FimEntrega' ? { dataFinalEntrega: dataSP, horaFinalEntrega: horaSP } : {}),
     });
   } catch (err: any) {
     console.error('[ERRO gravar-evento]', err?.message);
     res.status(500).json({ sucesso: false, mensagem: 'Erro ao gravar evento da entrega.' });
+  }
+});
+
+/**
+ * POST /api/entregas/registrar-ocorrencia
+ * Registra uma entrega como "Não Entregue" com motivo/observação (Motorista dono do lote liberado ou Admin)
+ */
+router.post('/registrar-ocorrencia', async (req: Request, res: Response) => {
+  const idEmpresa = Number(req.auth?.idEmpresa);
+  const isMotoristaSessao = req.auth?.tipoPessoaAtivo === 'Motorista' || String(req.auth?.tipoPessoa || '').toUpperCase() === 'M';
+  const idLote = Number(req.body.IDLote ?? req.body.idLote);
+  const numeroPedido = String(req.body.NumeroPedido ?? req.body.numeroPedido ?? '').trim().slice(0, 50);
+  const nrNotaFiscal = String(req.body.NrNotaFiscal ?? req.body.nrNotaFiscal ?? '').trim().slice(0, 50);
+  const motivo = String(req.body.Motivo ?? req.body.motivo ?? '').trim();
+  const observacao = String(req.body.Observacao ?? req.body.observacao ?? '').trim();
+
+  if (!idEmpresa || isNaN(idEmpresa)) {
+    return res.status(401).json({ sucesso: false, mensagem: 'Sessão inválida.' });
+  }
+  if (!idLote || isNaN(idLote) || (!numeroPedido && !nrNotaFiscal)) {
+    return res.status(400).json({ sucesso: false, mensagem: 'Informe IDLote e NumeroPedido/NrNotaFiscal.' });
+  }
+  if (!motivo) {
+    return res.status(400).json({ sucesso: false, mensagem: 'Informe o motivo da não entrega.' });
+  }
+
+  const motivoFinal = `${motivo}${observacao ? ` — ${observacao}` : ''}`.slice(0, 255);
+
+  try {
+    const pool = await getPool();
+    const rFind = pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote);
+
+    let whereMatch = '';
+    if (numeroPedido && nrNotaFiscal) {
+      rFind.input('numeroPedido', sql.NVarChar(50), numeroPedido);
+      rFind.input('nrNotaFiscal', sql.VarChar(50), nrNotaFiscal);
+      whereMatch = 'le.NumeroPedido = @numeroPedido AND le.NrNotaFiscal = @nrNotaFiscal';
+    } else if (numeroPedido) {
+      rFind.input('numeroPedido', sql.NVarChar(50), numeroPedido);
+      whereMatch = 'le.NumeroPedido = @numeroPedido';
+    } else {
+      rFind.input('nrNotaFiscal', sql.VarChar(50), nrNotaFiscal);
+      whereMatch = 'le.NrNotaFiscal = @nrNotaFiscal';
+    }
+
+    const foundRes = await rFind.query(`
+      SELECT TOP 1
+        le.IDEmpresa, le.IDLote, le.NumeroPedido, le.NrNotaFiscal, le.NomeCliente, le.StatusEntrega,
+        le.DataInicioEntrega, le.HoraInicioEntrega,
+        l.CodigoMotorista, CAST(ISNULL(l.LiberadoInicio, 0) AS INT) AS LiberadoInicio
+      FROM startapp_magicroute..LotesEntregas le
+      INNER JOIN startapp_magicroute..Lotes l ON l.IDEmpresa = le.IDEmpresa AND l.IDLote = le.IDLote
+      WHERE le.IDEmpresa = @idEmpresa AND le.IDLote = @idLote AND ${whereMatch}
+    `);
+
+    if (foundRes.recordset.length === 0) {
+      return res.status(404).json({ sucesso: false, mensagem: 'Entrega não encontrada para esta empresa.' });
+    }
+
+    const del = foundRes.recordset[0];
+
+    if (isMotoristaSessao) {
+      if (Number(del.CodigoMotorista) !== Number(req.auth?.codigo)) {
+        return res.status(403).json({ sucesso: false, mensagem: 'Você não tem permissão para alterar entregas deste lote.' });
+      }
+      if (Number(del.LiberadoInicio) !== 1) {
+        return res.status(403).json({ sucesso: false, mensagem: 'Este lote não está liberado para operação.' });
+      }
+    }
+
+    const stNorm = String(del.StatusEntrega || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+    const isNaoEnt =
+      stNorm.includes('nao entregue') ||
+      stNorm.includes('nao realizad') ||
+      stNorm.includes('insucesso') ||
+      stNorm.includes('devolvid') ||
+      stNorm.includes('recusad');
+    const jaEntregue =
+      !isNaoEnt &&
+      (stNorm === 'entregue' || stNorm.includes('concluid') || stNorm.includes('finalizad') || stNorm.includes('realizad'));
+
+    if (jaEntregue) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem: 'Esta entrega já foi finalizada como Entregue e não pode ser marcada como Não Entregue.',
+      });
+    }
+
+    const { dataSP, horaSP } = formatarDataHoraSP();
+    const tinhaDataInicio = Boolean(String(del.DataInicioEntrega ?? '').trim());
+    const tinhaHoraInicio = Boolean(String(del.HoraInicioEntrega ?? '').trim());
+
+    const rUp = pool.request()
+      .input('idEmpresa', sql.Int, idEmpresa)
+      .input('idLote', sql.Int, idLote)
+      .input('status', sql.VarChar(50), 'Não Entregue')
+      .input('obs', sql.NVarChar(255), motivoFinal)
+      .input('dataSP', sql.VarChar(20), dataSP)
+      .input('horaSP', sql.VarChar(10), horaSP);
+
+    let whereUp = '';
+    const pedDel = String(del.NumeroPedido || '').trim();
+    const nfDel = String(del.NrNotaFiscal || '').trim();
+    if (pedDel && nfDel) {
+      rUp.input('numeroPedido', sql.NVarChar(50), pedDel);
+      rUp.input('nrNotaFiscal', sql.VarChar(50), nfDel);
+      whereUp = 'NumeroPedido = @numeroPedido AND NrNotaFiscal = @nrNotaFiscal';
+    } else if (pedDel) {
+      rUp.input('numeroPedido', sql.NVarChar(50), pedDel);
+      whereUp = 'NumeroPedido = @numeroPedido';
+    } else {
+      rUp.input('nrNotaFiscal', sql.VarChar(50), nfDel);
+      whereUp = 'NrNotaFiscal = @nrNotaFiscal';
+    }
+
+    const sets = [
+      'StatusEntrega = @status',
+      'Observacoes = @obs',
+      'DataFinalEntrega = @dataSP',
+      'HoraFinalEntrega = @horaSP',
+    ];
+    if (!tinhaDataInicio) sets.push('DataInicioEntrega = @dataSP');
+    if (!tinhaHoraInicio) sets.push('HoraInicioEntrega = @horaSP');
+
+    await rUp.query(`
+      UPDATE startapp_magicroute..LotesEntregas
+      SET ${sets.join(', ')}
+      WHERE IDEmpresa = @idEmpresa AND IDLote = @idLote AND ${whereUp}
+    `);
+
+    try {
+      await registrarLogInterno({
+        idEmpresa,
+        idLote,
+        usuario: req.auth?.nomeUsuario || (isMotoristaSessao ? `Motorista #${req.auth?.codigo}` : 'Admin'),
+        tipoAcao: 'NAO_ENTREGUE',
+        descricao: `Registrou NÃO ENTREGUE no pedido ${del.NumeroPedido} (Cliente: ${del.NomeCliente}). Motivo: ${motivoFinal}`,
+      });
+    } catch (logErr) {
+      console.error('[registrar-ocorrencia] Erro ao gerar log:', logErr);
+    }
+
+    return res.json({
+      sucesso: true,
+      statusEntrega: 'Não Entregue',
+      dataFinalEntrega: dataSP,
+      horaFinalEntrega: horaSP,
+      observacoes: motivoFinal,
+    });
+  } catch (err: any) {
+    console.error('[ERRO registrar-ocorrencia]', err?.message);
+    return res.status(500).json({ sucesso: false, mensagem: 'Erro ao registrar ocorrência na entrega.' });
   }
 });
 
@@ -2629,6 +2841,10 @@ router.get('/pausas/:idLote', async (req: Request, res: Response) => {
             ELSE DATEDIFF(SECOND, DataHoraInicio, DataHoraFim)
           END AS DuracaoSegundosAtual,
           DATEDIFF(SECOND, DataHoraInicio, GETDATE()) AS SegundosDesdeInicio,
+          CASE
+            WHEN DataHoraFim IS NULL THEN NULL
+            ELSE DATEDIFF(SECOND, DataHoraFim, GETDATE())
+          END AS SegundosDesdeFim,
           Latitude,
           Longitude,
           DestinoDescanso,
@@ -2638,10 +2854,20 @@ router.get('/pausas/:idLote', async (req: Request, res: Response) => {
         ORDER BY DataHoraInicio ASC, ID ASC
       `);
 
-    const pausasComFuso = (result.recordset || []).map((p: any) => ({
-      ...p,
-      DataInicioFusoISO: calcularDataFusoPorSegundosDecorridos(fusoEmpresa, Number(p.SegundosDesdeInicio || 0)),
-    }));
+    const pausasComFuso = (result.recordset || []).map((p: any) => {
+      const dataInicioFusoISO = calcularDataFusoPorSegundosDecorridos(fusoEmpresa, Number(p.SegundosDesdeInicio || 0));
+      const dataFimFusoISO =
+        p.DataHoraFim != null && p.SegundosDesdeFim !== null && p.SegundosDesdeFim !== undefined
+          ? calcularDataFusoPorSegundosDecorridos(fusoEmpresa, Number(p.SegundosDesdeFim || 0))
+          : null;
+      return {
+        ...p,
+        DataInicioFusoISO: dataInicioFusoISO,
+        DataFimFusoISO: dataFimFusoISO,
+        HoraInicioFuso: extrairHoraHHmmDeFusoISO(dataInicioFusoISO),
+        HoraFimFuso: extrairHoraHHmmDeFusoISO(dataFimFusoISO),
+      };
+    });
 
     return res.json(pausasComFuso);
   } catch (err: any) {

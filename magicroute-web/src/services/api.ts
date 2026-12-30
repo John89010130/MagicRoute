@@ -322,6 +322,23 @@ export async function gravarEvento(
   });
 }
 
+export async function registrarOcorrenciaEntrega(payload: {
+  IDLote: string | number;
+  NumeroPedido?: string;
+  NrNotaFiscal?: string;
+  Motivo: string;
+  Observacao?: string;
+}) {
+  return apiRequest('/api/entregas/registrar-ocorrencia', {
+    method: 'POST',
+    json: true,
+    body: {
+      ...payload,
+      IDLote: Number(payload.IDLote),
+    },
+  });
+}
+
 // ==========================================
 // Lotes e Entregas Pendentes (App Rotas)
 // ==========================================

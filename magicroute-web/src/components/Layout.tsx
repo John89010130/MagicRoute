@@ -218,7 +218,7 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
         }}
       >
         {/* Logo */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 16px', marginBottom: '24px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 16px', marginBottom: '20px' }}>
           <div style={{
             width: '36px',
             height: '36px',
@@ -227,10 +227,31 @@ export default function Layout({ children }: { children?: React.ReactNode }) {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
+            flexShrink: 0,
           }}>
             <RouteIcon size={20} color="white" />
           </div>
-          <span style={{ fontSize: '1.15rem', fontWeight: 700, color: 'var(--text-primary)' }}>Magic Route</span>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontSize: '1.12rem', fontWeight: 700, color: 'var(--text-primary)', lineHeight: 1.2 }}>
+              Magic Route
+            </div>
+            {user?.nomeEmpresa && (
+              <div
+                title={user.nomeEmpresa}
+                style={{
+                  fontSize: '0.74rem',
+                  fontWeight: 500,
+                  color: 'var(--text-secondary)',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  marginTop: '2px',
+                }}
+              >
+                {user.nomeEmpresa}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Links de Navegação */}

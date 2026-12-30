@@ -18,7 +18,7 @@ import {
 } from './services/subscription.service';
 import authRoutes from './routes/auth.routes';
 import entregasRoutes from './routes/entregas.routes';
-import dashboardRoutes from './routes/dashboard.routes';
+import dashboardRoutes, { obterDadosDashboardEmpresa } from './routes/dashboard.routes';
 import configuracoesRoutes from './routes/configuracoes.routes';
 import logsRoutes, { registrarLogInterno } from './routes/logs.routes';
 import gpsRoutes from './routes/gps.routes';
@@ -338,8 +338,9 @@ app.get('/BuscaEntregasData', async (req: Request, res: Response) => {
         lot.HoraSaidaPrevista,
         lot.HoraRetornoPrevista,
         MAX(lot.Observacoes) AS Observacoes,
-        COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) = 'PENDENTE' THEN ent.NumeroPedido END) AS Pendente,
+        COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('PENDENTE', '') THEN ent.NumeroPedido END) AS Pendente,
         COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('ENTREGUE', 'CONCLUIDO', 'CONCLUÍDO', 'FINALIZADA', 'ENTREGA REALIZADA') THEN ent.NumeroPedido END) AS Entregue,
+        COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('NAO ENTREGUE', 'NÃO ENTREGUE', 'NAO REALIZADA', 'NÃO REALIZADA', 'INSUCESSO', 'DEVOLVIDA', 'RECUSADA') THEN ent.NumeroPedido END) AS NaoEntregue,
         COUNT(DISTINCT CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(ent.StatusEntrega, '')))) IN ('EM TRANSPORTE', 'EM_ROTA', 'EM ROTA', 'EM PROGRESSO', 'EM ANDAMENTO') THEN ent.NumeroPedido END) AS EmTransporte,
         COUNT(DISTINCT ent.NumeroPedido) AS Total,
         ISNULL(lot.Situacao, 'Em Aberto') AS SituacaoLote,
@@ -606,11 +607,8 @@ app.post('/AtualizaSequencia', async (req: Request, res: Response) => {
 app.get('/Dashboard', requireAdmin, async (req: Request, res: Response) => {
   try {
     const idEmpresa = Number(req.auth?.idEmpresa);
-    const pool = await getPool();
-    const result = await pool.request()
-      .input('idEmpresa', sql.Int, idEmpresa)
-      .query(`SELECT * FROM startapp_magicroute..DadosDashBoard(@idEmpresa)`);
-    res.json(result.recordset);
+    const dados = await obterDadosDashboardEmpresa(idEmpresa);
+    res.json(dados);
   } catch (err: any) {
     console.error('[Dashboard]', err?.message);
     res.status(500).json({ mensagem: 'Erro ao carregar dashboard.' });
@@ -1076,7 +1074,7 @@ app.post('/AdicionarEntrega', requireAdmin, async (req: Request, res: Response) 
   }
 });
 
-app.post('/EditarEntrega', async (req: Request, res: Response) => {
+app.post('/EditarEntrega', requireAdmin, async (req: Request, res: Response) => {
   const idEmpresa = Number(req.auth?.idEmpresa);
   const idLote = Number(req.body.IDLote);
   const nrNotaFiscal = String(req.body.NrNotaFiscal || '').trim().slice(0, 50);

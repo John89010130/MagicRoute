@@ -203,15 +203,16 @@ export default function Inicio() {
           <div style={{ textAlign: 'center', padding: '40px 20px', color: '#868e96' }}>
             <Package size={48} style={{ opacity: 0.3, marginBottom: '12px' }} />
             <h3 style={{ fontSize: '1.1rem', color: '#495057', marginBottom: '6px' }}>Nenhum lote aqui</h3>
-            <p style={{ fontSize: '0.85rem' }}>Não existem lotes de entrega cadastrados nesta categoria para hoje.</p>
+            <p style={{ fontSize: '0.85rem' }}>Não há lotes nesta categoria no momento.</p>
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
             {lotesFiltrados.map((lote, index) => {
               const pendente = Number(lote.Pendente || 0);
               const entregue = Number(lote.Entregue || 0);
+              const naoEntregue = Number(lote.NaoEntregue || 0);
               const emTransporte = Number(lote.EmTransporte || 0);
-              const total = Number(lote.Total || (pendente + entregue + emTransporte));
+              const total = Number(lote.Total || (pendente + entregue + naoEntregue + emTransporte));
 
               return (
                 <div
@@ -269,10 +270,15 @@ export default function Inicio() {
                       <h3 style={{ fontSize: '0.92rem', fontWeight: 800, color: '#1e293b', margin: 0 }}>
                         Lote {lote.IDLote}
                       </h3>
-                      <div style={{ display: 'flex', gap: '4px', flexShrink: 0 }}>
+                      <div style={{ display: 'flex', gap: '4px', flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                         <span style={{ fontSize: '0.7rem', background: '#e2f9f3', color: '#10b981', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
                           {entregue}/{total} Feito
                         </span>
+                        {naoEntregue > 0 && (
+                          <span style={{ fontSize: '0.7rem', background: '#fef2f2', color: '#dc2626', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
+                            {naoEntregue} Não Entr.
+                          </span>
+                        )}
                         {pendente > 0 && (
                           <span style={{ fontSize: '0.7rem', background: '#fff3e0', color: '#e67700', fontWeight: 700, padding: '2px 8px', borderRadius: '12px' }}>
                             {pendente} Pend.

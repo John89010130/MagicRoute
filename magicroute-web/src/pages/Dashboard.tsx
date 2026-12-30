@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { buscarDashboard, buscarEntregasPorData } from '../services/api';
+import { isLoteConcluido } from '../utils/statusEntrega';
 import { useNavigate } from 'react-router-dom';
 import {
   Package,
@@ -309,6 +310,11 @@ export default function Dashboard() {
               <h3 style={{ fontSize: '1.65rem', fontWeight: 800, color: '#1a1d20', margin: 0 }}>
                 {entregasFinalizadasDia} / {entregasDia}
               </h3>
+              {Number(data?.NaoEntregueDia || 0) > 0 && (
+                <p style={{ margin: '4px 0 0 0', fontSize: '0.74rem', fontWeight: 600, color: '#dc2626' }}>
+                  {data.NaoEntregueDia} não entregue(s) hoje
+                </p>
+              )}
             </div>
             {/* Gráfico circular */}
             <div style={{ width: '90px', height: '90px', position: 'relative' }}>
@@ -342,14 +348,19 @@ export default function Dashboard() {
             </div>
           </div>
 
-          {/* Taxa de Conclusão no Mês (dados reais, contraste compatível com Light e Dark Mode) */}
+          {/* Taxa de Conclusão no Mês (dados reais, sem contar Não Entregue como entregue) */}
           {(() => {
             const totalMes = Number(data?.EntregasMes ?? 0);
             const abertasMes = Number(data?.EntregasEmAbertas ?? 0);
-            const concluidasMes = Math.max(0, totalMes - abertasMes);
-            const pctMes = totalMes > 0 ? Math.round((concluidasMes / totalMes) * 100) : 0;
+            const naoEntregueMes = Number(data?.NaoEntregueMes ?? 0);
+            const entreguesMes =
+              data?.EntregasRealizadasMes !== undefined
+                ? Number(data.EntregasRealizadasMes || 0)
+                : Math.max(0, totalMes - abertasMes - naoEntregueMes);
+            const restanteMes = Math.max(0, totalMes - entreguesMes);
+            const pctMes = totalMes > 0 ? Math.round((entreguesMes / totalMes) * 100) : 0;
             const pieData = totalMes > 0
-              ? [{ value: concluidasMes }, { value: Math.max(0, abertasMes) }]
+              ? [{ value: entreguesMes }, { value: restanteMes }]
               : [{ value: 0 }, { value: 1 }];
             return (
               <div className="dashboard-card" style={{
@@ -363,7 +374,7 @@ export default function Dashboard() {
                   Conclusão no Mês
                 </h4>
                 <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', width: '100%', textAlign: 'left', margin: '0 0 8px 0', fontWeight: 500 }}>
-                  Proporção real de entregas concluídas sobre o total do mês.
+                  Proporção real de entregas realizadas sobre o total do mês.
                 </p>
 
                 <div style={{ width: '150px', height: '150px', position: 'relative' }}>
@@ -393,11 +404,19 @@ export default function Dashboard() {
                   </div>
                 </div>
 
-                <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '8px 0 0 0', lineHeight: '1.4' }}>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '8px 0 0 0', lineHeight: '1.45' }}>
                   <strong style={{ color: 'var(--text-primary)', fontWeight: 700 }}>
-                    {concluidasMes} de {totalMes} entregas concluídas
+                    {entreguesMes} de {totalMes} entregues
                   </strong><br />
-                  {abertasMes} entrega(s) ainda em aberto no mês atual.
+                  {abertasMes} em aberto
+                  {naoEntregueMes > 0 && (
+                    <>
+                      {' • '}
+                      <span style={{ color: '#dc2626', fontWeight: 600 }}>
+                        {naoEntregueMes} não entregue(s)
+                      </span>
+                    </>
+                  )}
                 </p>
               </div>
             );
@@ -463,17 +482,23 @@ export default function Dashboard() {
                     const veiculoNome = lote.Veiculo || lote.veiculo || 'Veículo não informado';
                     const placaVei = lote.PlacaEntrega || '';
                     
-                    // Situação atual calculada pelos contadores do banco
+                    // Situação atual calculada pelos contadores do banco + SituacaoLote
                     const pendente = Number(lote.Pendente || 0);
                     const entregue = Number(lote.Entregue || 0);
+                    const naoEntregue = Number(lote.NaoEntregue || 0);
                     const emTransporte = Number(lote.EmTransporte || 0);
-                    const total = Number(lote.Total || (pendente + entregue + emTransporte));
+                    const total = Number(lote.Total || (pendente + entregue + naoEntregue + emTransporte));
+                    const loteConcluido = isLoteConcluido(lote.SituacaoLote || lote.Situacao);
 
                     let statusTexto = 'A iniciar';
                     let badgeBg = 'rgba(108, 117, 125, 0.1)';
                     let badgeColor = '#495057';
 
-                    if (total > 0) {
+                    if (loteConcluido) {
+                      statusTexto = 'Concluída';
+                      badgeBg = 'rgba(40, 167, 69, 0.1)';
+                      badgeColor = '#28a745';
+                    } else if (total > 0) {
                       if (entregue === total) {
                         statusTexto = 'Entregue';
                         badgeBg = 'rgba(40, 167, 69, 0.1)';
@@ -482,15 +507,17 @@ export default function Dashboard() {
                         statusTexto = 'Em Andamento';
                         badgeBg = 'rgba(16, 185, 129, 0.14)';
                         badgeColor = '#059669';
-                      } else if (entregue > 0) {
+                      } else if (entregue > 0 || naoEntregue > 0) {
                         statusTexto = 'Em Andamento';
                         badgeBg = 'rgba(54, 162, 235, 0.12)';
                         badgeColor = '#0284c7';
                       }
                     }
 
+                    const podeVerAoVivo = !loteConcluido && emTransporte > 0;
+
                     return (
-                      <tr key={idx} onClick={() => navigate(`/mapa?idLote=${lote.IDLote}${emTransporte > 0 ? '&focarMotorista=true' : ''}`)} style={{ cursor: 'pointer' }}>
+                      <tr key={idx} onClick={() => navigate(`/mapa?idLote=${lote.IDLote}${podeVerAoVivo ? '&focarMotorista=true' : ''}`)} style={{ cursor: 'pointer' }}>
                         <td style={{ fontWeight: 700, color: '#495057' }}>
                           <div>#{lote.IDLote}</div>
                           {lote.Observacoes && (
@@ -512,48 +539,72 @@ export default function Dashboard() {
                             </div>
                           </div>
                         </td>
-                        <td style={{ fontWeight: 500, color: '#495057' }}>{entregue}/{total} entregas</td>
+                        <td style={{ fontWeight: 500, color: '#495057' }}>
+                          <div>{entregue}/{total} entregas</div>
+                          {naoEntregue > 0 && (
+                            <div style={{ fontSize: '0.72rem', color: '#dc2626', fontWeight: 600, marginTop: '2px' }}>
+                              ({naoEntregue} não entr.)
+                            </div>
+                          )}
+                        </td>
                         <td>
-                          <span style={{
-                            background: badgeBg,
-                            color: badgeColor,
-                            fontSize: '0.75rem',
-                            fontWeight: 700,
-                            padding: '5px 12px',
-                            borderRadius: '20px',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '6px'
-                          }}>
-                            {emTransporte > 0 && (
-                              <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#10b981', display: 'inline-block' }} />
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '3px' }}>
+                            <span style={{
+                              background: badgeBg,
+                              color: badgeColor,
+                              fontSize: '0.75rem',
+                              fontWeight: 700,
+                              padding: '5px 12px',
+                              borderRadius: '20px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px'
+                            }}>
+                              {podeVerAoVivo && (
+                                <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#10b981', display: 'inline-block' }} />
+                              )}
+                              {statusTexto}
+                            </span>
+                            {loteConcluido && naoEntregue > 0 && (
+                              <span style={{ fontSize: '0.7rem', color: '#dc2626', fontWeight: 600, paddingLeft: '4px' }}>
+                                {naoEntregue} não entr.
+                              </span>
                             )}
-                            {statusTexto}
-                          </span>
+                          </div>
                         </td>
                         <td style={{ textAlign: 'center' }}>
                           <div style={{ display: 'flex', gap: '6px', justifyContent: 'center', flexWrap: 'wrap' }}>
-                            <button
-                              onClick={(e) => { e.stopPropagation(); navigate(`/mapa?idLote=${lote.IDLote}&focarMotorista=true`); }}
-                              style={{
-                                background: '#10b981',
-                                border: 'none',
-                                color: '#ffffff',
-                                padding: '6px 10px',
-                                borderRadius: '6px',
-                                fontSize: '0.75rem',
-                                fontWeight: 700,
-                                cursor: 'pointer',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '5px',
-                                boxShadow: '0 2px 6px rgba(16, 185, 129, 0.25)'
-                              }}
-                              title="Abrir mapa já focado no motorista ao vivo"
-                            >
-                              <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#ffffff', display: 'inline-block' }} />
-                              Ver ao vivo
-                            </button>
+                            {!loteConcluido ? (
+                              <button
+                                onClick={(e) => { e.stopPropagation(); navigate(`/mapa?idLote=${lote.IDLote}&focarMotorista=true`); }}
+                                style={{
+                                  background: '#10b981',
+                                  border: 'none',
+                                  color: '#ffffff',
+                                  padding: '6px 10px',
+                                  borderRadius: '6px',
+                                  fontSize: '0.75rem',
+                                  fontWeight: 700,
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  boxShadow: '0 2px 6px rgba(16, 185, 129, 0.25)'
+                                }}
+                                title="Abrir mapa já focado no motorista ao vivo"
+                              >
+                                <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#ffffff', display: 'inline-block' }} />
+                                Ver ao vivo
+                              </button>
+                            ) : (
+                              <button
+                                onClick={(e) => { e.stopPropagation(); navigate(`/mapa?idLote=${lote.IDLote}`); }}
+                                style={{ background: '#e3fafc', border: 'none', color: '#0c8599', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer' }}
+                                title="Visualizar trajeto da rota concluída"
+                              >
+                                Ver Rota
+                              </button>
+                            )}
                             <button 
                               onClick={(e) => { e.stopPropagation(); navigate(`/entregas?idLote=${lote.IDLote}`); }}
                               style={{ background: '#f3f0ff', border: 'none', color: '#8c2cf5', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer' }}

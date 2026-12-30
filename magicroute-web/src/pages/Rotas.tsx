@@ -205,14 +205,17 @@ export default function Rotas() {
 
     const pendente = Number(rota.Pendente || 0);
     const entregue = Number(rota.Entregue || 0);
+    const naoEntregue = Number(rota.NaoEntregue || 0);
     const emTransporte = Number(rota.EmTransporte || 0);
-    const total = Number(rota.Total || (pendente + entregue + emTransporte));
+    const total = Number(rota.Total || (pendente + entregue + naoEntregue + emTransporte));
 
     let statusCalculado = 'A iniciar';
-    if (total > 0) {
+    if (isBaixada) {
+      statusCalculado = 'Concluída';
+    } else if (total > 0) {
       if (entregue === total) {
         statusCalculado = 'Entregue';
-      } else if (entregue > 0 || emTransporte > 0) {
+      } else if (entregue > 0 || emTransporte > 0 || naoEntregue > 0) {
         statusCalculado = 'Em Andamento';
       }
     }
@@ -220,6 +223,7 @@ export default function Rotas() {
     const matchStatus =
       statusFiltro === 'Todos' ||
       statusCalculado === statusFiltro ||
+      (statusFiltro === 'Entregue' && statusCalculado === 'Concluída') ||
       (statusFiltro === 'Em Transporte' && statusCalculado === 'Em Andamento');
 
     return matchBusca && matchBaixa && matchStatus;
@@ -527,14 +531,20 @@ export default function Rotas() {
 
                   const pendente = Number(rota.Pendente || 0);
                   const entregue = Number(rota.Entregue || 0);
+                  const naoEntregue = Number(rota.NaoEntregue || 0);
                   const emTransporte = Number(rota.EmTransporte || 0);
-                  const total = Number(rota.Total || (pendente + entregue + emTransporte));
+                  const total = Number(rota.Total || (pendente + entregue + naoEntregue + emTransporte));
+                  const loteConcluido = isLoteConcluido(rota.SituacaoLote || rota.Situacao);
 
                   let statusTexto = 'A iniciar';
                   let badgeBg = '#f1f3f5';
                   let badgeColor = '#495057';
 
-                  if (total > 0) {
+                  if (loteConcluido) {
+                    statusTexto = 'Concluída';
+                    badgeBg = 'rgba(40, 167, 69, 0.1)';
+                    badgeColor = '#28a745';
+                  } else if (total > 0) {
                     if (entregue === total) {
                       statusTexto = 'Entregue';
                       badgeBg = 'rgba(40, 167, 69, 0.1)';
@@ -543,7 +553,7 @@ export default function Rotas() {
                       statusTexto = 'Em Andamento';
                       badgeBg = 'rgba(16, 185, 129, 0.14)';
                       badgeColor = '#059669';
-                    } else if (entregue > 0) {
+                    } else if (entregue > 0 || naoEntregue > 0) {
                       statusTexto = 'Em Andamento';
                       badgeBg = 'rgba(54, 162, 235, 0.12)';
                       badgeColor = '#0284c7';
@@ -574,7 +584,12 @@ export default function Rotas() {
                         </div>
                       </td>
                       <td style={{ padding: '16px 8px', fontSize: '0.85rem', color: '#495057' }}>
-                        {entregue}/{total} entregas
+                        <div>{entregue}/{total} entregas</div>
+                        {naoEntregue > 0 && (
+                          <div style={{ fontSize: '0.72rem', color: '#dc2626', fontWeight: 600, marginTop: '2px' }}>
+                            ({naoEntregue} não entr.)
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: '16px 8px' }}>
                         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
@@ -589,6 +604,11 @@ export default function Rotas() {
                           }}>
                             {statusTexto}
                           </span>
+                          {loteConcluido && naoEntregue > 0 && (
+                            <span style={{ fontSize: '0.7rem', color: '#dc2626', fontWeight: 600, paddingLeft: '4px' }}>
+                              {naoEntregue} não entr.
+                            </span>
+                          )}
                           <span style={{
                             background: Number(rota.LiberadoInicio) === 1 ? 'rgba(2, 132, 199, 0.1)' : '#f8f9fa',
                             color: Number(rota.LiberadoInicio) === 1 ? '#0369a1' : '#868e96',
@@ -605,7 +625,7 @@ export default function Rotas() {
                       </td>
                       <td style={{ padding: '16px 8px', textAlign: 'center' }}>
                         <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
-                          {emTransporte > 0 && (
+                          {!loteConcluido && emTransporte > 0 && (
                             <button
                               onClick={(e) => { e.stopPropagation(); navigate(`/mapa?idLote=${rota.IDLote}&focarMotorista=true`); }}
                               style={{ background: '#10b981', border: 'none', color: '#ffffff', padding: '6px 10px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
