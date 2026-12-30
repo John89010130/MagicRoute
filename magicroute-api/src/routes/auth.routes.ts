@@ -310,11 +310,11 @@ router.post('/cadastrar-empresa', async (req: Request, res: Response) => {
         .input('nome', sql.NVarChar(100), nomeAdmin)
         .input('situacao', sql.VarChar(20), 'Ativo')
         .input('senha', sql.VarChar(200), senhaHash)
-        .input('cpf', sql.VarChar(30), '0')
-        .input('rg', sql.VarChar(30), '0')
-        .input('cnh', sql.VarChar(30), '0')
-        .input('validadeCnh', sql.VarChar(30), '0')
-        .input('categoriaCnh', sql.VarChar(10), '0')
+        .input('cpf', sql.VarChar(30), '')
+        .input('rg', sql.VarChar(30), '')
+        .input('cnh', sql.VarChar(30), '')
+        .input('validadeCnh', sql.VarChar(30), '')
+        .input('categoriaCnh', sql.VarChar(10), '')
         .input('urlFoto', sql.NVarChar(sql.MAX), '')
         .query(`
           INSERT INTO startapp_magicroute.dbo.Usuarios (

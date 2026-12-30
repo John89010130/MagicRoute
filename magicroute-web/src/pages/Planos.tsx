@@ -538,9 +538,16 @@ export default function Planos() {
               <h2 style={{ margin: '4px 0 0 0', fontSize: '1.35rem', fontWeight: 800, color: 'var(--text-primary)' }}>
                 {assinatura.plano.NomeExibicao}{' '}
                 <span style={{ fontSize: '0.95rem', fontWeight: 600, color: '#8c2cf5' }}>
-                  ({formatarCentavos(assinatura.plano.PrecoCentavos)}/mês)
+                  {assinatura.statusEfetivo === 'trial' && !bloqueada && !assinatura.cortesiaVitalicia
+                    ? '(Avaliação gratuita)'
+                    : `(${formatarCentavos(assinatura.plano.PrecoCentavos)}/mês)`}
                 </span>
               </h2>
+              {assinatura.statusEfetivo === 'trial' && !bloqueada && !assinatura.cortesiaVitalicia && (
+                <p style={{ margin: '4px 0 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                  Período de avaliação ativo — todos os recursos (roteirização, App do Motorista, GPS ao vivo e Excel) estão liberados para teste.
+                </p>
+              )}
             </div>
 
             <div style={{ textAlign: 'right' }}>

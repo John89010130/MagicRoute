@@ -1326,11 +1326,11 @@ app.post('/AdicionarUsuario', requireAdmin, async (req: Request, res: Response) 
   const tipoPessoa = String(req.body.TipoPessoa || 'M').trim().slice(0, 10);
   const situacao = String(req.body.Situacao || 'Ativo').trim().slice(0, 20);
   const senhaPlain = String(req.body.Senha || '');
-  const cpf = String(req.body.CPF || '0').trim().slice(0, 30);
-  const rg = String(req.body.RG || '0').trim().slice(0, 30);
-  const cnh = String(req.body.CNH || '0').trim().slice(0, 30);
-  const validadeCnh = String(req.body.ValidadeCNH || '0').trim().slice(0, 30);
-  const categoriaCnh = String(req.body.CategoriaCNH || '0').trim().slice(0, 10);
+  const cpf = String(req.body.CPF ?? '').trim().slice(0, 30);
+  const rg = String(req.body.RG ?? '').trim().slice(0, 30);
+  const cnh = String(req.body.CNH ?? '').trim().slice(0, 30);
+  const validadeCnh = String(req.body.ValidadeCNH ?? '').trim().slice(0, 30);
+  const categoriaCnh = String(req.body.CategoriaCNH ?? '').trim().slice(0, 10);
   const urlFoto = req.body.UrlFoto ? String(req.body.UrlFoto) : '';
 
   const rawJornadaPers = req.body.JornadaPersonalizada;
@@ -1463,11 +1463,11 @@ app.post('/EditarUsuario', requireAdmin, async (req: Request, res: Response) => 
   const tipoPessoa = String(req.body.TipoPessoa || tipoPessoaOriginal).trim().slice(0, 10);
   const situacao = String(req.body.Situacao || 'Ativo').trim().slice(0, 20);
   const senhaPlain = String(req.body.Senha || '').trim();
-  const cpf = String(req.body.CPF || '0').trim().slice(0, 30);
-  const rg = String(req.body.RG || '0').trim().slice(0, 30);
-  const cnh = String(req.body.CNH || '0').trim().slice(0, 30);
-  const validadeCnh = String(req.body.ValidadeCNH || '0').trim().slice(0, 30);
-  const categoriaCnh = String(req.body.CategoriaCNH || '0').trim().slice(0, 10);
+  const cpf = String(req.body.CPF ?? '').trim().slice(0, 30);
+  const rg = String(req.body.RG ?? '').trim().slice(0, 30);
+  const cnh = String(req.body.CNH ?? '').trim().slice(0, 30);
+  const validadeCnh = String(req.body.ValidadeCNH ?? '').trim().slice(0, 30);
+  const categoriaCnh = String(req.body.CategoriaCNH ?? '').trim().slice(0, 10);
 
   if (isNaN(codigoOriginal) || !tipoPessoaOriginal) {
     return res.status(400).json({ sucesso: false, erro: 'CodigoOriginal e TipoPessoaOriginal são obrigatórios.' });
@@ -1885,7 +1885,12 @@ app.post('/AdicionarVeiculo', requireAdmin, async (req: Request, res: Response) 
         INSERT INTO startapp_magicroute..Veiculos (IdEmpresa, CodigoVeiculo, Veiculo, TipoCombustivel, PlacaEntrega, UrlVeiculo)
         VALUES (@idEmpresa, @nextCode, @veiculo, @tipoCombustivel, @placaEntrega, @urlVeiculo)
       `);
-    res.json({ sucesso: true, mensagem: 'Veículo adicionado com sucesso.' });
+    res.json({
+      sucesso: true,
+      CodigoVeiculo: nextCode,
+      codigoVeiculo: nextCode,
+      mensagem: 'Veículo adicionado com sucesso.',
+    });
   } catch (err: any) {
     console.error('Erro ao adicionar veículo:', err?.message);
     res.status(500).json({ sucesso: false, erro: 'Erro ao adicionar veículo.' });

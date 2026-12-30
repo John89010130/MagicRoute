@@ -507,7 +507,7 @@ export async function garantirAssinaturaEmpresa(idEmpresa: number): Promise<void
         INSERT INTO startapp_magicroute..EmpresasAssinaturas
           (IDEmpresa, CodigoPlano, Status, DataInicio, DataVencimento, CortesiaVitalicia, ObservacoesAdmin)
         VALUES
-          (@idEmpresa, 'basico', 'trial', GETDATE(), DATEADD(DAY, @diasTrial, GETDATE()), 0, N'Trial automático inicial');
+          (@idEmpresa, 'ouro', 'trial', GETDATE(), DATEADD(DAY, @diasTrial, GETDATE()), 0, N'Trial automático inicial');
       END
     `);
 }
@@ -663,7 +663,7 @@ export async function obterResumoAssinaturaEmpresa(idEmpresa: number): Promise<R
   // Empresas vinculadas não recebem banner de cobrança individual (a cobrança é responsabilidade da titular)
   const avisoVencimento = !ehEmpresaVinculada && !cortesia && !bloqueada && diasRestantes <= diasAviso;
 
-  const plano: PlanoAssinatura = row.NomeExibicao
+  let plano: PlanoAssinatura = row.NomeExibicao
     ? mapPlanoRow(row)
     : {
         CodigoPlano: String(row.CodigoPlano || 'basico'),
@@ -684,6 +684,31 @@ export async function obterResumoAssinaturaEmpresa(idEmpresa: number): Promise<R
         Destaque: false,
         Ativo: true,
       };
+
+  // Durante o período Trial ativo (não vencido/bloqueado), garante acesso completo aos recursos de avaliação (plano Ouro),
+  // inclusive para empresas já criadas anteriormente com CodigoPlano = 'basico'.
+  if (!cortesia && !bloqueada && statusEfetivo === 'trial' && !['ouro', 'diamante'].includes(plano.CodigoPlano.toLowerCase())) {
+    const planoOuro = await obterPlanoPorCodigo('ouro');
+    if (planoOuro) {
+      plano = planoOuro;
+    } else {
+      plano = {
+        ...plano,
+        CodigoPlano: 'ouro',
+        NomeExibicao: 'Ouro',
+        MaxMotoristas: 40,
+        MaxAdmins: 10,
+        MaxVeiculos: 40,
+        MaxRotasMes: -1,
+        PermiteRoteirizacao: true,
+        PermiteGpsAoVivo: true,
+        PermiteImportacaoExcel: true,
+        PermiteAcessoApp: true,
+        PermiteIntegracaoApi: true,
+        MaxCnpjsAdicionais: 2,
+      };
+    }
+  }
 
   return {
     idEmpresa,

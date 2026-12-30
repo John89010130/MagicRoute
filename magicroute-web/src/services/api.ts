@@ -38,8 +38,8 @@ async function apiRequest<T = any>(endpoint: string, options: RequestOptions = {
 
   const baseUrl = (
     localStorage.getItem('CUSTOM_API_URL')?.trim() ||
-    (isLocalDev ? 'http://localhost:3001' : import.meta.env.VITE_API_URL) ||
-    'https://api.startapp.net.br'
+    import.meta.env.VITE_API_URL?.trim() ||
+    (isLocalDev ? 'http://localhost:3001' : 'https://api.startapp.net.br')
   ).replace(/\/$/, '');
   let url = `${baseUrl}${endpoint}`;
 
